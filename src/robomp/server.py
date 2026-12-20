@@ -923,13 +923,18 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
 
         collected = await asyncio.to_thread(_collect)
         inflight = await pool.inflight_snapshot()
+        # What the served repos actually run with: per-manifest `[agent]` and
+        # per-repo overrides replace the global defaults.
+        repos = sorted(cfg.repo_allowlist)
+        models = dict.fromkeys(model for repo in repos for model in cfg.model_pool_for_repo(repo))
+        thinking = dict.fromkeys(cfg.thinking_for_repo(repo) for repo in repos)
         return {
             "runtime": {
                 "bot_login": cfg.bot_login,
                 "repo_allowlist": sorted(cfg.repo_allowlist),
                 "max_concurrency": cfg.max_concurrency,
-                "model": cfg.model,
-                "thinking_level": cfg.thinking_level,
+                "model": ",".join(models) or cfg.model,
+                "thinking_level": ",".join(thinking) or cfg.thinking_level,
                 "uptime_seconds": max(0.0, time.time() - started),
                 "forge_web_url": cfg.forge_web_url,
                 "brand_name": cfg.brand_name,
