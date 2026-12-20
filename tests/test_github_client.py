@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import hashlib
 import json
+from collections.abc import Callable
 
 import httpx
 import pytest
@@ -672,133 +671,70 @@ def test_ensure_repo_label_forgejo_patches_by_id() -> None:
 
 # ---- upload_image ----
 
-_PNG = b"\x89PNG\r\n\x1a\n" + b"pixels"
-_PNG_SHA = hashlib.sha256(_PNG).hexdigest()
-_PNG_PATH = f"{_PNG_SHA[:2]}/{_PNG_SHA}.png"
+_PNG = b"\x89PNG\r\n\x1a\n" + b"\x00\xffpixels"
+_ASSET_URL = "https://github.com/user-attachments/assets/0b5e2c1a-7f3d-4c9e-9a51-2f6c8d1e4b70"
 
 
-class _MediaRepo:
-    """Fake GitHub git-data + contents API for one repo's media branch."""
-
-    def __init__(self, *, head: str | None = None, files: tuple[str, ...] = (), put_statuses: tuple[int, ...] = ()):
-        self.head = head
-        self.files = set(files)
-        self.put_statuses = list(put_statuses)
-        self.calls: list[tuple[str, str, dict[str, str], object]] = []
-        self._commits = 0
-
-    def __call__(self, request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content) if request.content else None
-        path = request.url.path
-        self.calls.append((request.method, path, dict(request.url.params), body))
-        if request.method == "GET" and path == "/repos/o/r/git/ref/heads/robomp-assets":
-            if self.head is None:
-                return httpx.Response(404, json={"message": "Not Found"})
-            return httpx.Response(200, json={"object": {"sha": self.head, "type": "commit"}})
-        if request.method == "POST" and path == "/repos/o/r/git/trees":
-            return httpx.Response(201, json={"sha": "tree-1"})
-        if request.method == "POST" and path == "/repos/o/r/git/commits":
-            return httpx.Response(201, json={"sha": "orphan-1"})
-        if request.method == "POST" and path == "/repos/o/r/git/refs":
-            self.head = body["sha"]
-            return httpx.Response(201, json={"ref": body["ref"], "object": {"sha": body["sha"]}})
-        if request.method == "GET" and path.startswith("/repos/o/r/contents/"):
-            directory = path.removeprefix("/repos/o/r/contents/")
-            names = [f.split("/", 1)[1] for f in self.files if f.startswith(f"{directory}/")]
-            if not names:
-                return httpx.Response(404, json={"message": "Not Found"})
-            return httpx.Response(200, json=[{"name": n, "type": "file"} for n in names])
-        if request.method == "PUT" and path.startswith("/repos/o/r/contents/"):
-            if self.put_statuses:
-                status = self.put_statuses.pop(0)
-                self.head = f"moved-{len(self.put_statuses)}"
-                return httpx.Response(status, json={"message": "is at x but expected y"})
-            self._commits += 1
-            self.head = f"commit-{self._commits}"
-            self.files.add(path.removeprefix("/repos/o/r/contents/"))
-            return httpx.Response(201, json={"content": {"path": path}, "commit": {"sha": self.head}})
-        raise AssertionError(f"unexpected {request.method} {path}")
-
-
-def test_upload_image_creates_orphan_branch_then_pins_url_to_put_commit() -> None:
-    repo = _MediaRepo()
-    client = GitHubClient("tok", transport=httpx.MockTransport(repo))
-
-    url = _run_async(client.upload_image("o/r", name="after.PNG", content=_PNG, branch="robomp-assets"))
-
-    assert url == f"https://github.com/o/r/blob/commit-1/{_PNG_PATH}?raw=true"
-    by_path = {(m, p): b for m, p, _, b in repo.calls}
-    tree = by_path[("POST", "/repos/o/r/git/trees")]
-    assert "base_tree" not in tree and [e["path"] for e in tree["tree"]] == ["README.md"]
-    assert by_path[("POST", "/repos/o/r/git/commits")]["parents"] == []
-    assert by_path[("POST", "/repos/o/r/git/refs")] == {"ref": "refs/heads/robomp-assets", "sha": "orphan-1"}
-    put = by_path[("PUT", f"/repos/o/r/contents/{_PNG_PATH}")]
-    assert put["branch"] == "robomp-assets"
-    assert base64.b64decode(put["content"]) == _PNG
-
-
-def test_upload_image_reuses_existing_file_pinned_to_branch_head() -> None:
-    repo = _MediaRepo(head="head-7", files=(_PNG_PATH,))
-    client = GitHubClient("tok", transport=httpx.MockTransport(repo))
-
-    url = _run_async(client.upload_image("o/r", name="x.png", content=_PNG, branch="robomp-assets"))
-
-    assert url == f"https://github.com/o/r/blob/head-7/{_PNG_PATH}?raw=true"
-    assert not [c for c in repo.calls if c[0] in ("PUT", "POST")]
-    listing = next(c for c in repo.calls if c[1].startswith("/repos/o/r/contents/"))
-    assert listing[2] == {"ref": "head-7"}
-
-
-def test_upload_image_retries_put_after_branch_moved() -> None:
-    repo = _MediaRepo(head="head-1", put_statuses=(409,))
-    client = GitHubClient("tok", transport=httpx.MockTransport(repo))
-
-    url = _run_async(client.upload_image("o/r", name="x.png", content=_PNG, branch="robomp-assets"))
-
-    assert url == f"https://github.com/o/r/blob/commit-1/{_PNG_PATH}?raw=true"
-    assert [c[0] for c in repo.calls if c[0] == "PUT"] == ["PUT", "PUT"]
-
-
-def test_upload_image_gives_up_after_repeated_conflicts() -> None:
-    repo = _MediaRepo(head="head-1", put_statuses=(409,) * 10)
-    client = GitHubClient("tok", transport=httpx.MockTransport(repo))
-
-    with pytest.raises(GitHubError) as exc:
-        _run_async(client.upload_image("o/r", name="x.png", content=_PNG, branch="robomp-assets"))
-    assert exc.value.status == 409
-
-
-def test_upload_image_tolerates_branch_creation_race() -> None:
-    created_by_other = {"done": False}
+def _attachments_api(
+    api_host: str, upload: Callable[[httpx.Request], httpx.Response]
+) -> tuple[httpx.MockTransport, list[httpx.Request]]:
+    """Fake repo lookup on `api_host`; every other request goes to `upload`."""
+    requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        if path == "/repos/o/r/git/ref/heads/robomp-assets":
-            if created_by_other["done"]:
-                return httpx.Response(200, json={"object": {"sha": "theirs"}})
-            return httpx.Response(404, json={"message": "Not Found"})
-        if path == "/repos/o/r/git/trees":
-            return httpx.Response(201, json={"sha": "t"})
-        if path == "/repos/o/r/git/commits":
-            return httpx.Response(201, json={"sha": "mine"})
-        if path == "/repos/o/r/git/refs":
-            created_by_other["done"] = True
-            return httpx.Response(422, json={"message": "Reference already exists"})
-        if request.method == "GET":
-            assert request.url.params["ref"] == "theirs"
-            return httpx.Response(200, json=[{"name": f"{_PNG_SHA}.png"}])
-        raise AssertionError(f"unexpected {request.method} {path}")
+        requests.append(request)
+        if request.method == "GET" and request.url.host == api_host and request.url.path.endswith("/repos/o/r"):
+            return httpx.Response(200, json={"id": 4242, "full_name": "o/r"})
+        return upload(request)
 
-    client = GitHubClient("tok", transport=httpx.MockTransport(handler))
-    url = _run_async(client.upload_image("o/r", name="x.png", content=_PNG, branch="robomp-assets"))
-    assert url == f"https://github.com/o/r/blob/theirs/{_PNG_PATH}?raw=true"
+    return httpx.MockTransport(handler), requests
 
 
-def test_upload_image_unsupported_on_forgejo() -> None:
+@pytest.mark.parametrize(
+    ("base_url", "upload_host"),
+    [("https://api.github.com", "uploads.github.com"), ("https://api.acme.ghe.com", "uploads.acme.ghe.com")],
+)
+def test_upload_image_posts_raw_bytes_scoped_to_repo_id(base_url: str, upload_host: str) -> None:
+    transport, requests = _attachments_api(
+        httpx.URL(base_url).host, lambda _req: httpx.Response(201, json={"url": _ASSET_URL})
+    )
+    client = GitHubClient("tok", base_url=base_url, transport=transport)
+
+    url = _run_async(client.upload_image("o/r", name="after.PNG", content=_PNG))
+
+    assert url == _ASSET_URL
+    upload = requests[-1]
+    assert (upload.method, upload.url.host, upload.url.path) == ("POST", upload_host, "/user-attachments/assets")
+    assert dict(upload.url.params) == {"name": "after.PNG", "content_type": "image/png", "repository_id": "4242"}
+    assert upload.content == _PNG
+    assert upload.headers["authorization"] == "Bearer tok"
+
+
+@pytest.mark.parametrize(
+    ("platform", "base_url"), [("forgejo", "https://codeberg.org/api/v1"), ("github", "https://ghe.corp/api/v3")]
+)
+def test_upload_image_unsupported_without_upload_host(platform: str, base_url: str) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        raise AssertionError("forgejo upload must not reach the API")
+        raise AssertionError("an unsupported forge must not be contacted")
 
-    client = GitHubClient("tok", transport=httpx.MockTransport(handler), platform="forgejo")
+    client = GitHubClient("tok", base_url=base_url, transport=httpx.MockTransport(handler), platform=platform)
     with pytest.raises(GitHubError) as exc:
-        _run_async(client.upload_image("o/r", name="x.png", content=_PNG, branch="robomp-assets"))
+        _run_async(client.upload_image("o/r", name="x.png", content=_PNG))
     assert exc.value.status == 501
+
+
+@pytest.mark.parametrize(
+    ("response", "status"),
+    [
+        # The endpoint answers 404 when the token may not upload to the repository.
+        (httpx.Response(404, json={"message": "Not Found"}), 404),
+        (httpx.Response(201, json={"id": 1}), 502),
+    ],
+)
+def test_upload_image_failed_upload_raises(response: httpx.Response, status: int) -> None:
+    transport, _ = _attachments_api("api.github.com", lambda _req: response)
+    client = GitHubClient("tok", transport=transport)
+
+    with pytest.raises(GitHubError) as exc:
+        _run_async(client.upload_image("o/r", name="x.png", content=_PNG))
+    assert exc.value.status == status

@@ -312,14 +312,13 @@ class GitHubProxyClient:
         )
         return _comment_from(data)
 
-    async def upload_image(self, repo: str, *, name: str, content: bytes, branch: str) -> str:
+    async def upload_image(self, repo: str, *, name: str, content: bytes) -> str:
         data = await self._request(
             "POST",
             "/gh/v1/upload_image",
             json_body={
                 "repo": repo,
                 "name": name,
-                "branch": branch,
                 "content_b64": base64.b64encode(content).decode("ascii"),
             },
         )

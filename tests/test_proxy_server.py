@@ -1703,9 +1703,9 @@ class _UploadStub:
     def __init__(self) -> None:
         self.calls: list[dict[str, object]] = []
 
-    async def upload_image(self, repo: str, *, name: str, content: bytes, branch: str) -> str:
-        self.calls.append({"repo": repo, "name": name, "content": content, "branch": branch})
-        return f"https://github.com/{repo}/blob/abc/x.png?raw=true"
+    async def upload_image(self, repo: str, *, name: str, content: bytes) -> str:
+        self.calls.append({"repo": repo, "name": name, "content": content})
+        return "https://github.com/user-attachments/assets/abc"
 
 
 def _upload_app(cfg: Settings) -> tuple[object, _UploadStub]:
@@ -1722,7 +1722,6 @@ def _upload_body(**overrides: object) -> bytes:
     payload: dict[str, object] = {
         "repo": "octo/widget",
         "name": "after.png",
-        "branch": "robomp-assets",
         "content_b64": base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"z" * 2048).decode(),
     }
     payload.update(overrides)
@@ -1737,15 +1736,8 @@ async def test_upload_image_round_trip_uses_its_own_body_cap(proxy_settings: Set
     resp = await _post_signed(app, "/gh/v1/upload_image", _upload_body())
 
     assert resp.status_code == 200, resp.text
-    assert resp.json() == {"url": "https://github.com/octo/widget/blob/abc/x.png?raw=true"}
-    assert stub.calls == [
-        {
-            "repo": "octo/widget",
-            "name": "after.png",
-            "content": b"\x89PNG\r\n\x1a\n" + b"z" * 2048,
-            "branch": "robomp-assets",
-        }
-    ]
+    assert resp.json() == {"url": "https://github.com/user-attachments/assets/abc"}
+    assert stub.calls == [{"repo": "octo/widget", "name": "after.png", "content": b"\x89PNG\r\n\x1a\n" + b"z" * 2048}]
     other = await _post_signed(
         app, "/gh/v1/post_comment", b'{"repo":"octo/widget","number":1,"body":"' + b"y" * 512 + b'"}'
     )
@@ -1773,9 +1765,6 @@ async def test_upload_image_rejects_body_over_32_mib(proxy_settings: Settings) -
         {"name": "shots/after.png"},
         {"name": "after.svg"},
         {"name": ""},
-        {"branch": "a..b"},
-        {"branch": "-x"},
-        {"branch": "assets/"},
         {"content_b64": "not base64!"},
         {"content_b64": "iVBORw0KGgo=\n"},
     ],

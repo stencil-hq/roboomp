@@ -28,7 +28,6 @@ from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse
-from pydantic import ValidationError
 
 from robomp.config import Settings
 from robomp.git_ops import (
@@ -56,7 +55,6 @@ from robomp.git_ops import (
 )
 from robomp.github_client import IMAGE_EXTENSIONS, REACTION_CONTENTS, REACTION_SUBJECTS, GitHubClient, GitHubError
 from robomp.proxy_hmac import HEADER_SIGNATURE, HEADER_TIMESTAMP, verify
-from robomp.repo_config import MediaConfig
 from robomp.sandbox import _safe_directory_env, _slot_subprocess_kwargs
 from robomp.sandbox import workspace_key as compute_workspace_key
 
@@ -157,15 +155,6 @@ def _require_image_name(value: Any) -> str:
     if PurePosixPath(name).suffix.lower() not in IMAGE_EXTENSIONS:
         raise HTTPException(400, f"invalid 'name': extension must be one of {', '.join(sorted(IMAGE_EXTENSIONS))}")
     return name
-
-
-def _require_media_branch(value: Any) -> str:
-    branch = _require_str(value, "branch")
-    try:
-        MediaConfig(branch=branch)
-    except ValidationError as exc:
-        raise HTTPException(400, "invalid 'branch'") from exc
-    return branch
 
 
 def _require_base64(value: Any, field: str) -> bytes:
@@ -826,11 +815,10 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         repo = _require_str(data.get("repo"), "repo")
         _validate_repo_name(repo)
         name = _require_image_name(data.get("name"))
-        branch = _require_media_branch(data.get("branch"))
         content = _require_base64(data.get("content_b64"), "content_b64")
         github: GitHubClient = request.app.state.github
         try:
-            url = await github.upload_image(repo, name=name, content=content, branch=branch)
+            url = await github.upload_image(repo, name=name, content=content)
         except GitHubError as exc:
             return _gh_error_response(exc)
         return JSONResponse({"url": url})
