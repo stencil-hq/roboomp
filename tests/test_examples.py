@@ -336,6 +336,14 @@ def test_tern_profile_inherits_rust_cargo_and_layers_workspace_gates() -> None:
     assert profile.triage.platform_labels
     assert {"agent", "gpu"} <= set(profile.triage.custom_dimensions)
 
+    assert profile.pr_template.required_sections == (
+        "## What changed",
+        "## Repro",
+        "## Cause",
+        "## Fix",
+        "## Verification",
+    )
+
     assert not profile.release.enabled
     assert profile.release.commit_prefix == "docs(tern): cut the "
     assert profile.release.tag_prefix == "v"
@@ -382,9 +390,14 @@ def test_tern_prompts_render_philosophy_triage_review_and_release() -> None:
     assert "# Repository philosophy & things to avoid" in triage
     assert "# Repository philosophy & things to avoid" in review_system
     assert "app/tern/CHANGELOG.md" in triage
+    assert "## What changed" in triage
     review = review_system + kickoff
     assert "parking_lot" in review
     assert "stencil_thread" in review
+    for prompt in (triage, review):
+        assert "Visual comparison" in prompt
+        assert "just tern-shots" in prompt
+        assert "TERN_SHOT_OUT" in prompt
     assert "macos-test" in release_out
     assert "just clippy" in release_out
 

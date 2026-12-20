@@ -19,6 +19,7 @@ Tern conventions (bar; see `AGENTS.md`, `clippy.toml`, `rustfmt.toml`, `.omp/rul
 - `lib/` never depends on or mentions `app/` (`just boundary`).
 - Zero `bun run lint` violations (`tools/css/{shadows,exits,controls,color-lint,stripes}.ts`); no UI bans from the philosophy above.
 - UI changes verified in light, dark, and mobile renders via `just tern-shots` or headless `tern serve` + `tern ctl shot` — never OS screenshot hacks.
+- Contributor PR changing rendered UI (layout, style, motion, new/removed element) without a filled `## Visual comparison` table (Before `main` | After this branch), or with shots that do not show the claimed change or differ in size/theme/state: finding. Verify by rendering the PR head's affected scenarios (`app/tern/goldens/<name>.txt`) with `just tern-shots <scenario> [--theme dark]` (`TERN_SHOT_OUT` under the worktree's `target/`) and reading the PNGs.
 
 ## Tests
 - Zero retries: flaky = broken.

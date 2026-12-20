@@ -109,7 +109,7 @@ Tools are installed by `mise` into `/data/toolchains` (`Settings.toolchains_root
 
 ## Configuration
 
-Resolution of the config file: `--config`, then `ROBOMP_CONFIG`, then `./robomp.toml`, then `/config/robomp.toml`.
+Resolution of the config file: `--config`, then `ROBOMP_CONFIG` (`os.pathsep`-separated list), then `./robomp.toml`, then `/config/robomp.toml`, then every `/config/*/robomp.toml` (see [Several manifests, one deployment](#several-manifests-one-deployment)).
 
 Per-repo policy layers, later wins: global top-level tables → `[profiles.<name>]` → `[repos."owner/repo"]` (select a profile with `profile = "<name>"`). Secrets stay in `.env` (see `.env.example`); `ROBOMP_*` env vars override file values.
 
@@ -129,7 +129,17 @@ Global sections (not overridable per repo):
 | `[sandbox]` | `group`, `uid_base`, `isolation` |
 | `[gateway]` | see [Model gateway](#model-gateway-gateway) |
 
-Per-repo policy (global, profile or repo level): `workspace`, `gates`, `artifact_caches`, `toolchains`, `agent`, `maintainers`, `reviewer_bots`, `triage`, `pr_review`, `pr_template`, `release`, `prompts`, `prompts_dir`.
+Per-repo policy (global, profile or repo level): `workspace`, `gates`, `artifact_caches`, `toolchains`, `agent`, `maintainers`, `reviewer_bots`, `triage`, `pr_review`, `pr_template`, `media`, `release`, `prompts`, `prompts_dir`.
+
+### Images in PR and comment bodies (`[media]`)
+
+`gh_open_pr` and `gh_post_comment` publish worktree images the body references — `![alt](path)` or `<img src="path">` with a relative path — and rewrite the links before posting. Files are uploaded content-addressed to the `robomp-assets` orphan branch (created on first use with a README; never merge it) and linked as `https://github.com/<repo>/blob/<sha>/<path>?raw=true`, which renders in private repos too. Paths must stay inside the worktree, be regular `.png`/`.jpg`/`.jpeg`/`.gif`/`.webp` files whose bytes match the extension, and fit `max_image_bytes`; otherwise the tool fails and nothing is posted. GitHub only (Forgejo returns an error).
+
+```toml
+[media]
+branch = "robomp-assets"        # default
+max_image_bytes = 8388608       # default: 8 MiB
+```
 
 **Security invariant:** `robomp.toml` and the prompt directories are operator-owned. robomp never reads policy, gates or prompts from the target repository, so a PR cannot change what commands run or what the agent is told.
 
@@ -197,6 +207,21 @@ enabled = false        # keep the table, drop from the allowlist
 ```
 
 Per-repo overrides: `enabled`, `agent` (`model`, `provider`, `thinking`), `maintainers`, `reviewer_bots`, `toolchains`, plus every per-repo policy section.
+
+## Several manifests, one deployment
+
+One robomp process can serve several projects from separate manifests while sharing the process, gh-proxy, data volume, caches, toolchains, gateway and slot pool. List them with `ROBOMP_CONFIG=a/robomp.toml:b/robomp.toml`, or mount one directory per project and let discovery pick up every `/config/<name>/robomp.toml`:
+
+```text
+config/
+├── oh-my-pi/robomp.toml   # + prompts/, …
+└── tern/robomp.toml
+```
+
+- **Lanes.** Each manifest is a lane named by its top-level `name` (default: its directory name). `[runtime].max_concurrency` in a manifest caps that lane's in-flight tasks, so one busy project cannot starve the other; a manifest without it shares the pool uncapped. `ROBOMP_MAX_CONCURRENCY` is the total slot count and must be at least the sum of lane caps.
+- **Scoped per manifest:** `[agent]` `model`/`provider`/`thinking`, `[bot]` `maintainers`/`reviewer_bots`, and every profile/repo table — they apply only to that manifest's repos.
+- **Shared:** every other global key (`[bot]` login, `[github]`, `[paths]`, `[server]`, `[gateway]`, …) is deployment-wide. Manifests that set the same key must agree; startup fails naming both manifests otherwise. A repo may be declared in only one manifest, lane names must be unique, and `home_files` at the same path must have identical content.
+- A single manifest behaves exactly as before.
 
 ## Prompt & taxonomy customization
 
