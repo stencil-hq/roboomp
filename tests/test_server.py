@@ -1240,6 +1240,38 @@ def test_webhook_delivery_populates_issue_index(settings: Settings) -> None:
     assert [e.number for e in pr_row] == [502]
 
 
+def test_webhook_acknowledges_accepted_deliveries_on_arrival(settings: Settings) -> None:
+    app = _create_app(settings)
+
+    def post(delivery: str, event: str, payload: dict[str, object]) -> None:
+        body = json.dumps({**payload, "repository": {"full_name": "octo/widget"}}).encode()
+        resp = client.post(
+            "/webhook/github",
+            content=body,
+            headers=_signed_headers("test-webhook-secret", body, event=event, delivery=delivery),
+        )
+        assert resp.status_code == 202, resp.text
+
+    opened = {"action": "opened", "issue": {"number": 7, "user": {"login": "alice"}, "author_association": "NONE"}}
+    with TestClient(app) as client:
+        post("ack-1", "issues", opened)
+        post("ack-1", "issues", opened)  # GitHub redelivery: already queued
+        post(
+            "ack-2",
+            "issue_comment",
+            {
+                "action": "created",
+                "issue": {"number": 8, "user": {"login": "bob"}},
+                "comment": {"id": 801, "body": "me too", "user": {"login": "bob"}, "author_association": "NONE"},
+            },
+        )
+        acks = app.state.bag["pool"].acks
+    close_database()
+
+    # The comment lands on an issue robomp never triaged, so its handler drops it: no 👀.
+    assert acks == [("octo/widget", "issue", 7)]
+
+
 def test_webhook_contributor_gets_higher_cap(rate_limited_settings: Settings) -> None:
     app = _create_app(rate_limited_settings)
     with TestClient(app) as client:

@@ -18,9 +18,11 @@ from robomp.github_client import (
     GitHubError,
     IssueInfo,
     PullRequestInfo,
+    ReactionSubject,
     RepoInfo,
     parse_issue_payload,
 )
+from robomp.github_events import RouteDecision
 from robomp.sandbox import GitTransport, SandboxManager
 from robomp.worker import DirectiveInfo, ReleaseTaskContext, TaskInputs, ThreadMessage, run_task
 
@@ -74,6 +76,53 @@ def _comment_from_payload(payload: Mapping[str, Any]) -> CommentInfo:
         body=str(c.get("body") or ""),
         created_at=str(c.get("created_at") or ""),
     )
+
+
+_FINALIZED_STATES: frozenset[str] = frozenset({"merged", "closed", "abandoned"})
+"""Issue states with no live work; a follow-up needs a maintainer directive to restart."""
+
+
+def pickup_reaction_target(
+    decision: RouteDecision, payload: Mapping[str, Any], db: Database
+) -> tuple[ReactionSubject, int] | None:
+    """Where a newly queued webhook gets its 👀: the issue, PR or comment its handler will act on.
+
+    The webhook receiver reacts on arrival, before a slot frees, so this
+    predicts the handlers' silent drops from local state: a comment on an
+    issue robomp never triaged (unless it carries a directive), a follow-up on
+    a closed duplicate, a PR whose review is already submitted, and a comment
+    on a PR under contributor review. Handlers that answer with a canned
+    reply still count. Lifecycle and release events get none.
+    """
+    repo = decision.repo
+    if repo is None or decision.issue_key is None:
+        return None
+    has_directive = decision.directive and bool((decision.directive_body or "").strip())
+    if decision.task == "triage_issue":
+        number = (payload.get("issue") or {}).get("number")
+        return ("issue", number) if isinstance(number, int) else None
+    if decision.task == "review_pr":
+        number = (payload.get("pull_request") or {}).get("number")
+        if not isinstance(number, int) or db.has_successful_tool_call(issue_key(repo, number), "submit_pr_review"):
+            return None
+        return "issue", number
+    if decision.task == "handle_comment":
+        row = db.get_issue(decision.issue_key)
+        if not has_directive and (
+            row is None or (row.state in _FINALIZED_STATES and row.classification == "duplicate")
+        ):
+            return None
+    elif decision.task == "handle_pr_conversation":
+        number = (payload.get("issue") or {}).get("number")
+        row = db.find_issue_by_pr(repo, number) if isinstance(number, int) else None
+        if row is not None and row.state == "reviewing":
+            return None
+    elif decision.task != "handle_review":
+        return None
+    comment_id = (payload.get("comment") or {}).get("id")
+    if not isinstance(comment_id, int):
+        return None
+    return ("review_comment" if decision.task == "handle_review" else "issue_comment"), comment_id
 
 
 def _directive_from_payload(payload: Mapping[str, Any]) -> DirectiveInfo | None:
@@ -515,7 +564,7 @@ async def triage_issue(
                 extra={"key": key, "prs": list(closing_prs)},
             )
             return
-    elif existing.state in ("merged", "closed", "abandoned"):
+    elif existing.state in _FINALIZED_STATES:
         # Reopen of a finalized issue (issues.reopened): the prior branch is
         # stale (merged/deleted), so tear the workspace down and branch afresh
         # from default — the same teardown the maintainer directive-reopen uses.
@@ -734,10 +783,10 @@ async def handle_comment(
             artifact_cache=sandbox.artifact_cache,
         )
         directive = await _attach_thread(github, directive, repo.full_name, issue.number, is_pr=False)
-        await run_task(task_kind="triage_issue", inputs=inputs, comment=comment, directive=directive)
+        await run_task(task_kind="triage_issue", inputs=inputs, directive=directive)
         return
 
-    if existing.state in ("merged", "closed", "abandoned"):
+    if existing.state in _FINALIZED_STATES:
         if directive is None:
             log.info("skip: comment on finalized issue", extra={"key": key, "state": existing.state})
             if existing.classification == "duplicate":
@@ -899,7 +948,6 @@ async def handle_review(
     comment = payload.get("comment") or {}
     user = comment.get("user") or {}
     review_payload = {
-        "comment_id": comment.get("id"),
         "author": str(user.get("login") or ""),
         "body": str(comment.get("body") or ""),
         "path": str(comment.get("path") or ""),
@@ -970,7 +1018,7 @@ async def handle_pr_conversation(
     if issue_row is not None and issue_row.state == "reviewing":
         log.info("skip: incoming PR conversation unsupported", extra={"key": issue_row.key, "pr": pr_number})
         return
-    if issue_row is not None and issue_row.state in ("merged", "closed", "abandoned"):
+    if issue_row is not None and issue_row.state in _FINALIZED_STATES:
         if directive is None:
             log.info("skip: pr-conversation on finalized issue", extra={"key": issue_row.key, "state": issue_row.state})
             # Still acknowledge so the reporter knows the bot saw it.

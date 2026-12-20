@@ -9,11 +9,14 @@ import traceback
 from collections.abc import Callable
 from contextlib import suppress
 
+import httpx
+
 from robomp import tasks
 from robomp.cancellation import clear_current_event, set_current_event
 from robomp.config import Settings
 from robomp.db import Database, EventRow
 from robomp.github_backend import GitHubBackend
+from robomp.github_client import GitHubError, ReactionSubject
 from robomp.sandbox import GitTransport, SandboxManager, _reap_slot
 from robomp.slot_pool import SlotPool
 
@@ -74,10 +77,30 @@ class WorkerPool:
         # unrelated dispatch failure during the drain window would be
         # silently masked and requeued as if nothing went wrong.
         self._shutdown_cancelled: set[str] = set()
+        # Pending 👀 reactions from `acknowledge`; referenced until done so they aren't collected.
+        self._acks: set[asyncio.Task[None]] = set()
 
     def wake(self) -> None:
         """Signal that new work is available."""
         self._wakeup.set()
+
+    def acknowledge(self, repo: str, subject: ReactionSubject, subject_id: int) -> None:
+        """React 👀 on an accepted delivery's issue, PR or comment now, without waiting for a slot.
+
+        Called by the webhook receiver after queueing. Best-effort: a failed
+        reaction is logged, and `stop()` cancels the ones still pending.
+        """
+        task = asyncio.create_task(self._react_eyes(repo, subject, subject_id), name="robomp-ack")
+        self._acks.add(task)
+        task.add_done_callback(self._acks.discard)
+
+    async def _react_eyes(self, repo: str, subject: ReactionSubject, subject_id: int) -> None:
+        try:
+            await self.github.add_reaction(repo, subject=subject, subject_id=subject_id, content="eyes")
+        except (GitHubError, httpx.HTTPError) as exc:
+            log.warning(
+                "pickup reaction failed", extra={"repo": repo, "subject": subject, "id": subject_id, "err": str(exc)}
+            )
 
     async def inflight_snapshot(self) -> list[str]:
         """Return a stable, sorted snapshot of currently in-flight issue keys."""
@@ -119,6 +142,8 @@ class WorkerPool:
         self._shutting_down = True
         self._stop.set()
         self._wakeup.set()
+        for ack in self._acks:
+            ack.cancel()
         # 1. Let the dispatcher finish any in-progress claim. Cancelling it
         #    here could orphan a running row while the SQLite thread commits.
         for worker in self._workers:

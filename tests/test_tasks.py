@@ -6,7 +6,68 @@ from types import SimpleNamespace
 import pytest
 
 from robomp import tasks
+from robomp.db import Database, issue_key
 from robomp.github_client import IssueInfo, RepoInfo
+from robomp.github_events import RouteDecision
+
+
+def _seed(db: Database, state: str, *, classification: str | None = None, pr_number: int | None = None) -> None:
+    db.upsert_issue(key=issue_key("octo/widget", 7), repo="octo/widget", number=7, state=state, pr_number=pr_number)
+    if classification:
+        db.set_issue_classification(issue_key("octo/widget", 7), classification)
+
+
+_COMMENT = {"issue": {"number": 7}, "comment": {"id": 801}}
+_PR_COMMENT = {"issue": {"number": 12}, "comment": {"id": 801}}
+
+
+@pytest.mark.parametrize(
+    ("task", "payload", "directive", "seed", "expected"),
+    [
+        ("triage_issue", {"issue": {"number": 7}}, None, None, ("issue", 7)),
+        ("review_pr", {"pull_request": {"number": 12}}, None, None, ("issue", 12)),
+        ("review_pr", {"pull_request": {"number": 12}}, None, "reviewed", None),
+        # Comment on an issue robomp never triaged: dropped unless it is a directive.
+        ("handle_comment", _COMMENT, None, None, None),
+        ("handle_comment", _COMMENT, "", None, None),  # bare @mention
+        ("handle_comment", _COMMENT, "fix it", None, ("issue_comment", 801)),
+        ("handle_comment", _COMMENT, None, "fixing", ("issue_comment", 801)),
+        # Closed issues get a canned reply, except duplicates, whose close comment already asked.
+        ("handle_comment", _COMMENT, None, "closed", ("issue_comment", 801)),
+        ("handle_comment", _COMMENT, None, "closed-duplicate", None),
+        ("handle_comment", _COMMENT, "reopen", "closed-duplicate", ("issue_comment", 801)),
+        ("handle_pr_conversation", _PR_COMMENT, None, "opened", ("issue_comment", 801)),
+        ("handle_pr_conversation", _PR_COMMENT, None, "reviewing", None),
+        ("handle_review", {"pull_request": {"number": 12}, "comment": {"id": 99}}, None, None, ("review_comment", 99)),
+        ("cleanup_workspace", {"issue": {"number": 7}}, None, None, None),
+    ],
+)
+def test_pickup_reaction_target_follows_the_handler_that_will_act(
+    db: Database,
+    task: str,
+    payload: dict[str, object],
+    directive: str | None,
+    seed: str | None,
+    expected: tuple[str, int] | None,
+) -> None:
+    if seed == "reviewed":
+        db.log_tool_call(issue_key="octo/widget#12", tool="submit_pr_review", args={})
+    elif seed == "closed-duplicate":
+        _seed(db, "closed", classification="duplicate")
+    elif seed is not None:
+        _seed(db, seed, pr_number=12)
+    decision = RouteDecision(
+        "queue",
+        task,
+        "octo/widget",
+        issue_key("octo/widget", 7),
+        "test",
+        directive=directive is not None,
+        directive_body=directive,
+        directive_author="can1357" if directive is not None else None,
+    )
+
+    assert tasks.pickup_reaction_target(decision, payload, db) == expected
 
 
 async def test_triage_issue_keeps_event_loop_live_while_workspace_setup_blocks(db, settings, monkeypatch, tmp_path):

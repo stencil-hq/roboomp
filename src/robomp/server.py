@@ -30,7 +30,7 @@ from robomp.db import (
     issue_key as make_issue_key,
 )
 from robomp.github_backend import GitHubBackend
-from robomp.github_client import GitHubClient, GitHubError, IssueSummary
+from robomp.github_client import GitHubClient, GitHubError, IssueSummary, ReactionSubject
 from robomp.issue_index import IssueIndexSync
 from robomp.manual_triage import (
     InvalidIssueRef,
@@ -43,6 +43,7 @@ from robomp.proxy_client import GitHubProxyClient, ProxyGitTransport
 from robomp.queue import WorkerPool
 from robomp.repo_config import RepoProfile
 from robomp.sandbox import GitTransport, LocalGitTransport, SandboxManager
+from robomp.tasks import pickup_reaction_target
 
 log = logging.getLogger(__name__)
 
@@ -53,6 +54,8 @@ class _AppPool(Protocol):
     async def stop(self, *, drain_timeout: float = 25.0, kill_timeout: float = 5.0) -> None: ...
 
     def wake(self) -> None: ...
+
+    def acknowledge(self, repo: str, subject: ReactionSubject, subject_id: int) -> None: ...
 
     async def cancel_event(self, delivery_id: str) -> bool: ...
 
@@ -567,6 +570,9 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
         if inserted:
             pool: _AppPool = bag["pool"]
             pool.wake()
+            target = pickup_reaction_target(decision, payload, db)
+            if target is not None and decision.repo is not None:
+                pool.acknowledge(decision.repo, *target)
             log.info(
                 "queued", extra={"event": x_github_event, "delivery": x_github_delivery, "key": decision.issue_key}
             )

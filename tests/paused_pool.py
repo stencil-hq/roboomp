@@ -14,6 +14,8 @@ class PausedPool:
         self.started = False
         self.stopped = False
         self.inflight = list(inflight or [])
+        # `(repo, subject, subject_id)` per `acknowledge` call: the 👀 reactions the pool was asked for.
+        self.acks: list[tuple[str, str, int]] = []
 
     async def start(self) -> None:
         self.started = True
@@ -23,6 +25,9 @@ class PausedPool:
 
     def wake(self) -> None:
         pass
+
+    def acknowledge(self, repo: str, subject: str, subject_id: int) -> None:
+        self.acks.append((repo, subject, subject_id))
 
     async def cancel_event(self, delivery_id: str) -> bool:
         return False
