@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -55,6 +56,31 @@ def _make_default_pool(settings: Settings, db: Database) -> WorkerPool:
         sandbox=_StubSandbox(),  # type: ignore[arg-type]
         git_transport=_StubGitTransport(),  # type: ignore[arg-type]
     )
+
+
+@pytest.mark.parametrize("status", [201, 403])
+async def test_acknowledge_reacts_eyes_without_failing_on_errors(settings: Settings, db: Database, status: int) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(status, json={"message": "Resource not accessible by integration"})
+
+    pool = WorkerPool(
+        settings=settings,
+        db=db,
+        github=GitHubClient("tok", transport=httpx.MockTransport(handler)),
+        sandbox=_StubSandbox(),  # type: ignore[arg-type]
+        git_transport=_StubGitTransport(),  # type: ignore[arg-type]
+        slot_pool=SlotPool(),
+    )
+
+    pool.acknowledge("octo/widget", "issue_comment", 801)
+    await asyncio.gather(*pool._acks)
+
+    assert [(r.method, r.url.path, json.loads(r.content)) for r in requests] == [
+        ("POST", "/repos/octo/widget/issues/comments/801/reactions", {"content": "eyes"})
+    ]
 
 
 def test_disabled_slot_isolation_uses_semaphore_even_as_root(
