@@ -153,6 +153,8 @@ _GO = PolicyOverrides(
             SharedCacheSpec(name="go-mod", path="/data/cache/go-mod", env="GOMODCACHE"),
             SharedCacheSpec(name="go-build", path="/data/cache/go-build", env="GOCACHE"),
         ),
+        # Module dirs default to 0444; slots run as different UIDs sharing GOMODCACHE.
+        env={"GOFLAGS": "-modcacherw"},
     ),
     gates=(
         GateSpec(

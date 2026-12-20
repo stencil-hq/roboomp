@@ -9,6 +9,35 @@ Self-hosted GitHub / Forgejo bot that triages issues, fixes bugs, reviews pull r
 
 Flow: webhook (HMAC-verified) → durable SQLite queue → async dispatcher → per-issue git worktree → `omp` RPC subprocess + audited host tools (the only surface allowed to mutate the forge).
 
+## Quickstart: manifest-attached Docker distribution
+
+Zero `Dockerfile` required — pull the prebuilt image and attach your manifest:
+
+| Image | Contents | Use for |
+|---|---|---|
+| `ghcr.io/stencil-hq/roboomp:latest` | `base`: roboomp + prebuilt `omp` + `mise` | pure-script, Go, Python, Bun, Node repos |
+| `ghcr.io/stencil-hq/roboomp:dev` | `dev`: `base` + C/native build headers and compilers | Rust N-API, CGO, Cython and other native builds |
+
+One read-only mount, `./config:/config:ro`, is shared by `robomp` and `gh-proxy`:
+
+```text
+config/
+├── robomp.toml        # auto-discovered at /config/robomp.toml
+├── prompts/           # optional: fragments/, template overrides, *.append.md
+└── agent/             # optional: /config/agent/.agent/{AGENTS.md,rules/}
+```
+
+```sh
+curl -O https://raw.githubusercontent.com/stencil-hq/roboomp/main/docker-compose.dist.yml
+curl -O https://raw.githubusercontent.com/stencil-hq/roboomp/main/.env.example
+cp .env.example .env                       # fill in secrets + provider keys
+mkdir -p config && $EDITOR config/robomp.toml   # e.g. [repos."owner/repo"] profile = "builtin:python-uv"
+docker compose -f docker-compose.dist.yml up -d
+docker compose -f docker-compose.dist.yml exec robomp robomp doctor --online
+```
+
+On start, `entrypoint.sh` runs `robomp provision` (toolchains, gateway `models.yml`, home files) and then `robomp serve`. Both containers ship healthchecks. See `examples/oh-my-pi/compose.yml` for a complete zero-Dockerfile deployment.
+
 ## Quickstart (local, direct mode)
 
 ```sh
@@ -34,22 +63,55 @@ The shipped `docker-compose.yml` runs two hardened containers:
 
 Each concurrent task runs under its own Linux UID slot (`[sandbox] group`, `uid_base`, `isolation`), so agents cannot read each other's workspaces or the orchestrator's state. State lives in the `robomp_data` volume (`/data`).
 
-Target-repo toolchains belong in a derived image:
-
-```dockerfile
-FROM robomp:latest
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*
-# + uv / rustup / node / … as your gates and bootstrap steps require
-```
+Target-repo toolchains are declared in `[toolchains]` and installed by `robomp provision`; no derived image is needed. Use the `:dev` image when native headers are required. Releases are published to GHCR by `.github/workflows/release.yml`; `docker-compose.dist.yml` consumes the published image, `docker-compose.yml` builds locally.
 
 ```sh
 docker compose up -d --build
 docker compose exec robomp robomp status
 ```
 
+## Model gateway (`[gateway]`)
+
+`[gateway]` is rendered into omp's `models.yml` by `robomp provision`. Keys: `type`, `url`, `token_env` (name of the env var holding the token), `provider`, `providers`, `discovery` (`openai-models-list` | `proxy` | `litellm` | `none`), `models`, `headers`, `models_file`.
+
+| `type` | Use |
+|---|---|
+| `omp-gateway` | omp's pi-native gateway; models discovered from the gateway |
+| `openai-compat` | any OpenAI-compatible endpoint (LiteLLM, vLLM, OpenRouter, …) |
+| `anthropic-compat` | Anthropic-compatible endpoint |
+| `omp-broker` | omp credential broker; restrict with `providers` |
+| `models-file` | ship your own `models.yml` via `models_file` (e.g. under `/config`) |
+
+```toml
+[gateway]
+type = "openai-compat"
+url = "https://llm.internal/v1"
+token_env = "LLM_GATEWAY_TOKEN"
+provider = "internal"
+discovery = "litellm"
+```
+
+Without `[gateway]`, omp uses direct provider API keys from `.env` (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, …).
+
+## Toolchains (`[toolchains]`)
+
+```toml
+[toolchains]
+tools = { node = "22", bun = "1.2", python = "3.12", uv = "latest" }   # installed via mise
+rustup = true                                    # rustup + toolchain from rust-toolchain.toml
+prepend_shims = { python = "uv run python" }     # shadow anything on PATH
+append_shims = { make = "gmake" }                # only fill gaps on PATH
+```
+
+Tools are installed by `mise` into `/data/toolchains` (`Settings.toolchains_root`) during `robomp provision` and put on the agent/gate `PATH`. A name may not appear in both shim tables. Toolchains can be set globally, per profile or per repo.
+
+**Security invariant:** only the operator manifest decides toolchains — roboomp never trusts a PR's `.mise.toml` / `.tool-versions`.
+
+`[workspace.home_files]` stages files into the agent's `$AGENT_HOME` (relative path → content; no `..`), e.g. `.npmrc` or `.cargo/config.toml`.
+
 ## Configuration
 
-Resolution of the config file: `--config`, then `ROBOMP_CONFIG`, then `./robomp.toml`.
+Resolution of the config file: `--config`, then `ROBOMP_CONFIG`, then `./robomp.toml`, then `/config/robomp.toml`.
 
 Per-repo policy layers, later wins: global top-level tables → `[profiles.<name>]` → `[repos."owner/repo"]` (select a profile with `profile = "<name>"`). Secrets stay in `.env` (see `.env.example`); `ROBOMP_*` env vars override file values.
 
@@ -67,8 +129,9 @@ Global sections (not overridable per repo):
 | `[question_autoclose]` | `enabled`, `hours`, `scan_seconds` |
 | `[issue_index]` | `sync_seconds` |
 | `[sandbox]` | `group`, `uid_base`, `isolation` |
+| `[gateway]` | see [Model gateway](#model-gateway-gateway) |
 
-Per-repo policy (global, profile or repo level): `workspace`, `gates`, `artifact_caches`, `triage`, `pr_review`, `pr_template`, `release`, `prompts`, `prompts_dir`.
+Per-repo policy (global, profile or repo level): `workspace`, `gates`, `artifact_caches`, `toolchains`, `agent`, `maintainers`, `reviewer_bots`, `triage`, `pr_review`, `pr_template`, `release`, `prompts`, `prompts_dir`.
 
 **Security invariant:** `robomp.toml` and the prompt directories are operator-owned. roboomp never reads policy, gates or prompts from the target repository, so a PR cannot change what commands run or what the agent is told.
 
@@ -100,7 +163,7 @@ Read-only gates (`mutates = false`) block publishing on failure. The agent may p
 - `reclaim_dirs` / `reclaim_max_depth` — directories deleted when a workspace is released.
 - `env` — extra environment for bootstrap, gates and the agent.
 
-`[[artifact_caches]]` restore expensive build outputs keyed by file content:
+`[[artifact_caches]]` restore expensive build outputs keyed by file content. With `build_command` (+ `build_on_miss = true`) a miss is rebuilt automatically; `robomp cache warm` prebuilds every missing cache:
 
 ```toml
 [[profiles.rs.artifact_caches]]
@@ -111,11 +174,47 @@ required_globs = ["*.node"]              # also: required_files
 include_target_triple = true
 max_entries_per_repo = 8
 max_bytes = 4294967296
+build_command = ["bun", "run", "build:native"]
+build_on_miss = true
 ```
+
+## Profiles & multi-repo
+
+Built-in profiles: `builtin:python-uv`, `builtin:rust-cargo`, `builtin:node-bun`, `builtin:go`. Any profile may `extends` another (built-in or yours); chains resolve base-first.
+
+```toml
+[profiles.mine]
+extends = "builtin:python-uv"
+
+[repos."owner/api"]
+profile = "mine"
+maintainers = ["alice"]
+reviewer_bots = ["coderabbitai"]
+agent = { model = "anthropic/claude-sonnet-4-5", thinking = "high" }
+toolchains = { tools = { python = "3.13" } }
+
+[repos."owner/legacy"]
+profile = "builtin:go"
+enabled = false        # keep the table, drop from the allowlist
+```
+
+Per-repo overrides: `enabled`, `agent` (`model`, `provider`, `thinking`), `maintainers`, `reviewer_bots`, `toolchains`, plus every per-repo policy section.
 
 ## Prompt & taxonomy customization
 
 **Tier 1 — additive.** `prompts/fragments/<name>.md` is exposed to every template as `{{custom.<name>}}` (inline overrides: `[prompts] fragments = { name = "…" }`). `<dir>/<template>.append.md` appends to a bundled template.
+
+Standard fragment slots:
+
+| Fragment | Injected into |
+|---|---|
+| `philosophy.md` | project philosophy and **things to avoid** — BOTH issue triage/fix (`system_append.md`) AND PR review (`system_append_pr_review.md`) |
+| `merit_gate.md` | whether a request/PR merits work |
+| `triage_rules.md` | issue triage |
+| `pr_review_rubric.md` | PR review ranking |
+| `release_notes.md` | release sentinel |
+
+Agent-level context goes in `/config/agent/.agent/AGENTS.md` and `/config/agent/.agent/rules/`.
 
 **Tier 2 — overrides.** `<dir>/<template>.md` replaces the bundled template (first match across repo → profile → global prompt dirs). `host_tools.toml` deep-merges tables; `todo_phases.toml` replaces whole task kinds.
 
@@ -130,18 +229,22 @@ Taxonomy:
 
 ## Reference profiles
 
-- `examples/python-uv/` — uv + ruff + pytest.
-- `examples/rust-cargo/` — cargo fmt / clippy / test.
-- `examples/oh-my-pi/` — full monorepo setup: Bun + Rust natives, artifact caches, prompt fragments and a derived `Dockerfile`.
+- `examples/python-uv/` — extends `builtin:python-uv` (uv + ruff + pytest).
+- `examples/rust-cargo/` — extends `builtin:rust-cargo` (cargo fmt / clippy / test).
+- `examples/oh-my-pi/` — full monorepo setup on the `:dev` image: Bun + Rust natives via `[toolchains]`, artifact caches with `build_on_miss`, `philosophy` / things-to-avoid and other prompt fragments, and a zero-Dockerfile `compose.yml`.
 
-Copy the `[profiles.*]` block into your `robomp.toml` and point `[repos."owner/repo"]` at it.
+Copy the example into `./config/` (or its `[profiles.*]` block into your `robomp.toml`) and point `[repos."owner/repo"]` at it.
 
 ## CLI
 
 | Command | Purpose |
 |---|---|
-| `robomp init` | Scaffold config, `.env.example`, fragments, Docker files |
+| `robomp init` | Scaffold config, `.env.example`, fragments, compose file |
 | `robomp config check [--json]` | Validate config and resolved per-repo profiles |
+| `robomp provision` | Install toolchains, render gateway `models.yml`, stage home files (run by `entrypoint.sh`) |
+| `robomp doctor [--online]` | Diagnose config, toolchains, prompts and caches; `--online` also checks forge + gateway reachability |
+| `robomp labels sync [--dry-run]` | Create/update the configured taxonomy labels on every repo |
+| `robomp cache warm` | Build missing `[[artifact_caches]]` entries via `build_command` |
 | `robomp serve` | Run the webhook server and worker pool |
 | `robomp triage owner/repo#N` | Enqueue a manual triage |
 | `robomp replay <delivery_id>` | Re-run a recorded webhook delivery |

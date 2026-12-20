@@ -1,13 +1,22 @@
 # syntax=docker/dockerfile:1
 #
-# Standalone robomp image: the Python orchestrator + gh-proxy, the bundled web
-# console, and the prebuilt `omp` CLI. No target-repo toolchains (Rust, Bun,
-# Node, ...) are baked in — layer those on top for the repos you automate
-# (see examples/*/Dockerfile).
+# robomp image: the Python orchestrator + gh-proxy, the bundled web console,
+# the prebuilt `omp` CLI and a static `mise`. Target-repo toolchains (Rust,
+# Bun, Node, uv, ...) are NOT baked in: declare them in robomp.toml
+# `[toolchains]` and `robomp provision` (run by the entrypoint) installs them
+# into /data/toolchains on first boot.
 #
-#     docker build -t robomp:latest .
-#     docker build -t robomp:latest --build-arg OMP_VERSION=19.7.1 .
-#     docker build -t robomp:latest --build-arg OMP_VERSION=skip .   # bring your own omp
+# Targets:
+#   base  minimal runtime                         → ghcr.io/<owner>/roboomp:latest
+#   dev   base + C/C++ toolchain and -dev headers → ghcr.io/<owner>/roboomp:dev
+#         (default target; repos with native builds, e.g. oh-my-pi, need no
+#         custom Dockerfile)
+#
+#     docker build -t robomp:dev .                                   # = --target dev
+#     docker build -t robomp:latest --target base .
+#     docker build -t robomp:dev --build-arg OMP_VERSION=19.7.1 .
+#     docker build -t robomp:dev --build-arg OMP_VERSION=skip .      # bring your own omp
+#     docker build -t robomp:dev --build-arg MISE_VERSION=latest .
 
 # ─── Stage 1: web console bundle ────────────────────────────────────────────
 FROM oven/bun:1.4.5-slim AS web-builder
@@ -18,8 +27,8 @@ RUN bun install --frozen-lockfile
 COPY web/ ./
 RUN bun run build
 
-# ─── Stage 2: runtime ───────────────────────────────────────────────────────
-FROM python:3.12-slim-bookworm AS runtime
+# ─── Stage 2: base runtime ──────────────────────────────────────────────────
+FROM python:3.12-slim-bookworm AS base
 
 ARG TARGETARCH
 # `omp` CLI install:
@@ -30,11 +39,18 @@ ARG TARGETARCH
 # OMP_INSTALL_URL points at the installer script (override for mirrors).
 ARG OMP_VERSION=latest
 ARG OMP_INSTALL_URL=https://omp.sh/install.sh
+# `mise` (installs robomp.toml `[toolchains]` at boot):
+#   MISE_VERSION=<x.y.z>  pinned release
+#   MISE_VERSION=latest   whatever https://mise.run currently ships
+#   MISE_VERSION=skip     install nothing (`[toolchains]` then needs your own mise)
+ARG MISE_VERSION=2025.4.12
+ARG MISE_INSTALL_URL=https://mise.run
 # pip requirement spec for the omp RPC client library.
 ARG OMP_RPC_SPEC=omp-rpc>=0.1.0
 
-# Container-fixed paths shared by the entrypoint (which provisions them) and
-# robomp's Settings, so a plain `docker run` agrees with compose.
+# Container-fixed paths shared by the entrypoint / `robomp provision` (which
+# prepare them) and robomp's Settings, so a plain `docker run` agrees with
+# compose.
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
@@ -42,12 +58,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     ROBOMP_SQLITE_PATH=/data/robomp.sqlite \
     ROBOMP_LOG_DIR=/data/logs \
     ROBOMP_ARTIFACT_CACHE_ROOT=/data/artifact-cache \
+    ROBOMP_TOOLCHAINS_ROOT=/data/toolchains \
     ROBOMP_AGENT_HOME_DIR=/srv/agent-home
 
 # openssl: the omp installer verifies the release manifest signature with it.
+# xz-utils: mise unpacks .tar.xz toolchain archives.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        git curl ca-certificates openssh-client tini sqlite3 tar gzip openssl \
+        git curl ca-certificates openssh-client tini sqlite3 tar gzip xz-utils openssl \
     && rm -rf /var/lib/apt/lists/*
 
 # The installer resolves the platform from `uname -m` (TARGETARCH under
@@ -65,6 +83,23 @@ RUN set -eu; \
         /usr/local/bin/omp --version; \
     fi
 
+# Static mise binary; the installer picks the platform from `uname -m` and
+# verifies the release checksum.
+RUN set -eu; \
+    if [ "$MISE_VERSION" = "skip" ]; then \
+        echo "MISE_VERSION=skip: not installing mise (target arch: ${TARGETARCH:-native})"; \
+    else \
+        curl -fsSL "$MISE_INSTALL_URL" -o /tmp/mise-install.sh; \
+        if [ "$MISE_VERSION" = "latest" ]; then \
+            MISE_INSTALL_PATH=/usr/local/bin/mise sh /tmp/mise-install.sh; \
+        else \
+            MISE_INSTALL_PATH=/usr/local/bin/mise MISE_VERSION="v${MISE_VERSION#v}" sh /tmp/mise-install.sh; \
+        fi; \
+        rm -f /tmp/mise-install.sh; \
+        chmod 0755 /usr/local/bin/mise; \
+        /usr/local/bin/mise --version; \
+    fi
+
 COPY LICENSE THIRD-PARTY-NOTICES.txt /usr/share/doc/robomp/
 
 WORKDIR /opt/robomp
@@ -76,13 +111,14 @@ COPY --from=web-builder /work/web/dist/ ./src/robomp/static/
 RUN pip install --no-cache-dir "${OMP_RPC_SPEC}" . \
     && rm -rf /opt/robomp/build
 
-# Agent HOME template. The entrypoint copies operator-provided config from
-# /srv/agent-home-stage (mount models.yml, AGENTS.md, rules, ... there) into
-# root-owned files under /srv/agent-home at boot.
-RUN mkdir -p /srv/agent-home/.omp/agent /srv/agent-home-stage/.omp/agent
+# /config: operator bundle (robomp.toml, prompts/, agent/), mounted read-only.
+# Agent HOME: `robomp provision` rebuilds root-owned files under
+# /srv/agent-home at boot from /srv/agent-home-stage, /config/agent,
+# `workspace.home_files` and `[gateway]`.
+RUN mkdir -p /config /srv/agent-home/.omp/agent /srv/agent-home-stage/.omp/agent
 
 COPY entrypoint.sh /usr/local/bin/robomp-entrypoint
-RUN chmod +x /usr/local/bin/robomp-entrypoint
+RUN chmod 0755 /usr/local/bin/robomp-entrypoint
 
 WORKDIR /data
 VOLUME ["/data"]
@@ -90,3 +126,14 @@ EXPOSE 8080 8081
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/robomp-entrypoint"]
 CMD ["python", "-m", "robomp", "serve"]
+
+# ─── Stage 3: dev (default) ─────────────────────────────────────────────────
+# Native build prerequisites for target repos that compile C/C++/Rust-sys
+# crates (openssl-sys, bindgen, cmake-driven builds, ...). Language toolchains
+# still come from `[toolchains]`.
+FROM base AS dev
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential pkg-config libssl-dev clang libclang-dev cmake make ninja-build unzip \
+    && rm -rf /var/lib/apt/lists/*

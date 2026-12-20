@@ -61,6 +61,11 @@ Additional `classify_issue` labels:
 NEVER speculate optional labels; require explicit issue/comment evidence.
 {{/if}}
 
+{{#if custom.philosophy}}
+# Repository philosophy & things to avoid
+{{custom.philosophy}}
+{{/if}}
+
 {{#if custom.triage_rules}}
 # Repository-specific rules
 {{custom.triage_rules}}

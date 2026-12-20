@@ -639,3 +639,21 @@ def test_validate_prompts_reports_invalid_toml(tmp_path: Path) -> None:
     errors = persona.validate_prompts(RepoProfile(prompts_dirs=(repo_dir,)))
     assert any(error.startswith("todo_phases.toml:") and "invalid TOML" in error for error in errors)
     assert any("host_tools.toml['gh_open_pr'].description must be a non-empty string" in error for error in errors)
+
+
+def test_philosophy_fragment_renders_into_issue_and_pr_review_prompts(tmp_path: Path) -> None:
+    heading = "# Repository philosophy & things to avoid"
+    kwargs = {"repo": _Repo(), "issue": _Issue(), "workspace": _Workspace(), "bot_login": "robomp"}
+    for render in (persona.system_append, persona.system_append_pr_review):
+        assert heading not in render(**kwargs)
+        assert heading not in render(**kwargs, profile=RepoProfile())
+
+    _write(tmp_path / "fragments" / "philosophy.md", "Prefer deletion over {{default_branch}} shims.\n")
+    from_file = RepoProfile(prompts_dirs=(tmp_path,))
+    inline = RepoProfile(prompt_fragments={"philosophy": "No speculative abstractions."})
+    for render in (persona.system_append, persona.system_append_pr_review):
+        out = render(**kwargs, profile=from_file)
+        assert heading in out
+        assert "Prefer deletion over main shims." in out
+        out = render(**kwargs, profile=inline)
+        assert f"{heading}\nNo speculative abstractions." in out

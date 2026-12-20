@@ -50,7 +50,13 @@ if TYPE_CHECKING:
     from robomp.worker import ReleaseTaskContext
 
 _BUNDLED_PACKAGE = "robomp.prompts"
-STANDARD_FRAGMENTS: tuple[str, ...] = ("triage_rules", "merit_gate", "pr_review_rubric", "release_notes")
+STANDARD_FRAGMENTS: tuple[str, ...] = (
+    "philosophy",
+    "triage_rules",
+    "merit_gate",
+    "pr_review_rubric",
+    "release_notes",
+)
 
 # ---------------------------------------------------------------------------
 # Template engine
