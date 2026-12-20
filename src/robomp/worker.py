@@ -702,7 +702,9 @@ def _run_rpc_blocking(
     host_tools.bootstrap_workspace(bindings)
     # Artifact caches that opt into `build_on_miss` are built (and captured)
     # now, so the agent starts with warm outputs; failures are logged only.
-    host_tools.build_missing_artifact_caches(bindings, artifact_cache=inputs.artifact_cache)
+    # A PR-head checkout builds contributor code, so it never writes the cache.
+    if not _is_pr_head_checkout(task_kind, inputs.workspace):
+        host_tools.build_missing_artifact_caches(bindings, artifact_cache=inputs.artifact_cache)
     resuming = _has_prior_session(bindings.workspace.session_dir)
     extra_args: tuple[str, ...] = ("--continue",) if resuming else ()
     log.info(
@@ -915,7 +917,7 @@ async def run_task(
     thread: tuple[ThreadMessage, ...] = (),
 ) -> str | None:
     """Async wrapper that runs the synchronous RPC driver on a worker thread."""
-    review_mode = task_kind == "review_pr" or inputs.workspace.branch.startswith("review/pr-")
+    review_mode = _is_pr_head_checkout(task_kind, inputs.workspace)
     repo_profile = inputs.settings.for_repo(inputs.repo.full_name)
     loop = asyncio.get_running_loop()
     release_binding: ReleaseToolContext | None = None
@@ -979,8 +981,20 @@ async def run_task(
         # with the source state and would poison the cache.
         raise
     else:
-        await asyncio.to_thread(_capture_artifact_caches, inputs)
+        # Outputs built from a contributor's PR head never enter the shared cache.
+        if not review_mode:
+            await asyncio.to_thread(_capture_artifact_caches, inputs)
         return result
+
+
+def _is_pr_head_checkout(task_kind: str, workspace: Workspace) -> bool:
+    """Whether the worktree holds a contributor's PR head (review mode).
+
+    Code there is untrusted: tools still run it, but nothing built from it may
+    be written to the shared artifact cache, where default-branch workspaces
+    would reuse it.
+    """
+    return task_kind == "review_pr" or workspace.branch.startswith("review/pr-")
 
 
 def _capture_artifact_caches(inputs: TaskInputs) -> None:

@@ -1350,3 +1350,42 @@ async def test_release_task_reminds_until_terminal_tool_runs(
     assert fake.kwargs["append_system_prompt"] == "SYS RELEASE"
     assert fake.kwargs["model"] in settings.release_model_pool
     assert fake.prompts == ["kickoff", *(["retag or abort"] * settings.task_completion_max_reminders)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("task_kind", "branch", "writes_cache"),
+    [
+        ("triage_issue", "farm/1-bug", True),
+        ("review_pr", "review/pr-7", False),
+        # A follow-up that lands in a review worktree still runs contributor code.
+        ("handle_comment", "review/pr-7", False),
+    ],
+)
+async def test_run_task_never_writes_artifact_cache_from_pr_head(
+    tmp_path: Path,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    task_kind: str,
+    branch: str,
+    writes_cache: bool,
+) -> None:
+    inputs, _bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False)
+    inputs.workspace.branch = branch
+    calls: list[str] = []
+
+    def fake_build(_bindings: object, *, artifact_cache: object) -> list[dict[str, Any]]:
+        calls.append("build")
+        return []
+
+    def fake_capture(_inputs: worker.TaskInputs) -> None:
+        calls.append("capture")
+
+    monkeypatch.setattr(worker, "_build_prompt", lambda *args, **kwargs: "prompt")
+    monkeypatch.setattr(worker.persona, "system_append_pr_review", lambda **_kwargs: "SYS")
+    monkeypatch.setattr(worker.host_tools, "build_missing_artifact_caches", fake_build)
+    monkeypatch.setattr(worker, "_capture_artifact_caches", fake_capture)
+
+    await worker.run_task(task_kind=task_kind, inputs=inputs)
+
+    assert calls == (["build", "capture"] if writes_cache else [])
