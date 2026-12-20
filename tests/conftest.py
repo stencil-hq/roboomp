@@ -114,6 +114,7 @@ def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, str]:
     # file; setenv("") is what actually shadows the file value, and the
     # `_blank_token_disables` validator treats empty strings as unset.
     monkeypatch.setenv("GITHUB_TOKEN", "")
+    monkeypatch.setenv("ROBOMP_CONFIG", "")
     monkeypatch.delenv("ROBOMP_PROVIDER", raising=False)
     monkeypatch.setenv("ROBOMP_REPLAY_TOKEN", "")
     reset_settings_cache()
@@ -135,6 +136,7 @@ def proxy_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, str]
     # pydantic_settings doesn't fall back to the on-disk `.env` file.
     monkeypatch.setenv("ROBOMP_GH_PROXY_URL", "")
     monkeypatch.setenv("ROBOMP_GH_PROXY_HMAC_KEY", "")
+    monkeypatch.setenv("ROBOMP_CONFIG", "")
     monkeypatch.delenv("ROBOMP_PROVIDER", raising=False)
     monkeypatch.setenv("ROBOMP_REPLAY_TOKEN", "")
     reset_settings_cache()

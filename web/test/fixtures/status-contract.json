@@ -7,7 +7,10 @@
     "max_concurrency": 8,
     "model": "anthropic/claude-sonnet-4-5",
     "thinking_level": "high",
-    "uptime_seconds": 0.0
+    "uptime_seconds": 0.0,
+    "forge_web_url": "https://github.com",
+    "brand_name": "roboomp",
+    "release_sentinel_enabled": false
   },
   "inflight": [],
   "event_counts": {

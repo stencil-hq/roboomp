@@ -228,10 +228,12 @@ class GitHubClient:
         self,
         token: str,
         *,
+        base_url: str = GITHUB_API,
         transport: httpx.BaseTransport | None = None,
         platform: str = "github",
     ) -> None:
         self._token = token
+        self._base_url = base_url.strip().rstrip("/") or GITHUB_API
         self._headers = {
             "Authorization": f"Bearer {token}",
             "Accept": ACCEPT,
@@ -241,9 +243,17 @@ class GitHubClient:
         self._transport = transport
         self._platform = platform
 
+    @property
+    def platform(self) -> str:
+        return self._platform
+
+    @property
+    def base_url(self) -> str:
+        return self._base_url
+
     def _client(self) -> httpx.Client:
         return httpx.Client(
-            base_url=GITHUB_API,
+            base_url=self._base_url,
             headers=self._headers,
             transport=self._transport,
             timeout=httpx.Timeout(30.0, connect=10.0),
@@ -252,7 +262,7 @@ class GitHubClient:
 
     def _async_client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
-            base_url=GITHUB_API,
+            base_url=self._base_url,
             headers=self._headers,
             transport=self._transport,  # type: ignore[arg-type]
             timeout=httpx.Timeout(30.0, connect=10.0),

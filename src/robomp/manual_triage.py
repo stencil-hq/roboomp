@@ -9,16 +9,31 @@ import asyncio
 import re
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 from robomp.db import INACTIVE_EVENT_STATES, Database, EventRow, issue_key
 from robomp.github_backend import GitHubBackend
 
 _ISSUE_REF = re.compile(r"^(?P<owner>[^/\s]+)/(?P<repo>[^#\s]+)#(?P<number>\d+)$")
-_ISSUE_URL = re.compile(
-    r"^(?:https?://)?(?:www\.)?github\.com/"
-    r"(?P<owner>[^/\s]+)/(?P<repo>[^/\s]+)/issues/(?P<number>\d+)"
-    r"(?:[/?#].*)?$"
-)
+_ISSUE_PATH = r"(?P<owner>[^/\s]+)/(?P<repo>[^/\s]+)/issues/(?P<number>\d+)(?:[/?#].*)?$"
+_ISSUE_URL = re.compile(r"^(?:https?://)?(?:www\.)?github\.com/" + _ISSUE_PATH)
+
+
+def _forge_issue_url(web_url: str) -> re.Pattern[str] | None:
+    """Issue-URL pattern for a configured forge web root, or None if unparsable."""
+    raw = web_url.strip()
+    parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return None
+    if host.startswith("www."):
+        host = host[4:]
+    port = f"(?::{parsed.port})?" if parsed.port else ""
+    prefix = parsed.path.strip("/")
+    prefix_re = re.escape(prefix) + "/" if prefix else ""
+    return re.compile(
+        r"^(?:https?://)?(?:www\.)?" + re.escape(host) + port + "/" + prefix_re + _ISSUE_PATH, re.IGNORECASE
+    )
 
 
 class InvalidIssueRef(ValueError):
@@ -48,12 +63,16 @@ class ManualTriageTimeout(TimeoutError):
         super().__init__(f"{delivery_id} did not reach a terminal state within {timeout_seconds:g}s (state={state})")
 
 
-def parse_issue_ref(ref: str) -> tuple[str, int]:
-    """Parse `owner/repo#NN` or a github issue url into `("owner/repo", NN)`."""
+def parse_issue_ref(ref: str, *, web_url: str = "https://github.com") -> tuple[str, int]:
+    """Parse `owner/repo#NN` or a forge issue url into `("owner/repo", NN)`."""
     cleaned = ref.strip()
     match = _ISSUE_REF.match(cleaned) or _ISSUE_URL.match(cleaned)
     if match is None:
-        raise InvalidIssueRef(f"expected owner/repo#NN or https://github.com/owner/repo/issues/NN, got {ref!r}")
+        forge = _forge_issue_url(web_url)
+        match = forge.match(cleaned) if forge is not None else None
+    if match is None:
+        base = web_url.strip().rstrip("/")
+        raise InvalidIssueRef(f"expected owner/repo#NN or {base}/owner/repo/issues/NN, got {ref!r}")
     return f"{match.group('owner')}/{match.group('repo')}", int(match.group("number"))
 
 

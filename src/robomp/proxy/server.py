@@ -12,6 +12,7 @@ each one names exactly one operation robomp performs.
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import os
 import re
@@ -250,9 +251,45 @@ def _validate_repo_name(repo: str) -> None:
         raise HTTPException(400, f"invalid repo {repo!r}")
 
 
-def _github_url_for_repo(repo: str) -> str:
+@dataclass(slots=True, frozen=True)
+class _ForgeOrigin:
+    """Parsed `forge_web_url`: the only https/http origin git may authenticate to."""
+
+    web_url: str
+    scheme: str
+    hostname: str
+    port: int | None
+    base_path: str
+
+
+@functools.lru_cache(maxsize=8)
+def _forge_origin(forge_web_url: str) -> _ForgeOrigin:
+    """Parse and validate the configured forge web URL; raises `ValueError` if unusable."""
+    parsed = urlparse(forge_web_url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"forge_web_url must be http(s): {forge_web_url!r}")
+    if not parsed.hostname:
+        raise ValueError(f"forge_web_url has no host: {forge_web_url!r}")
+    if parsed.username or parsed.password:
+        raise ValueError("forge_web_url must not contain embedded credentials")
+    if parsed.params or parsed.query or parsed.fragment:
+        raise ValueError("forge_web_url must not contain params, query, or fragment")
+    port = parsed.port
+    if _FORBIDDEN_URL_BYTES_RE.search(forge_web_url):
+        raise ValueError("forge_web_url contains forbidden control bytes")
+    return _ForgeOrigin(
+        web_url=forge_web_url.rstrip("/"),
+        scheme=scheme,
+        hostname=parsed.hostname.lower(),
+        port=port,
+        base_path=parsed.path.strip("/"),
+    )
+
+
+def _forge_url_for_repo(repo: str, forge_web_url: str = "https://github.com") -> str:
     _validate_repo_name(repo)
-    return f"https://github.com/{repo}.git"
+    return f"{_forge_origin(forge_web_url).web_url}/{repo}.git"
 
 
 def _git_probe_env(repo_dir: Path) -> dict[str, str]:
@@ -301,32 +338,40 @@ def _read_single_remote_url(repo_dir: Path, expected_repo: str, *, push: bool, s
     return urls[0]
 
 
-def _normalized_github_https_url(url: str, expected_repo: str) -> str:
+def _normalized_forge_url(url: str, expected_repo: str, forge_web_url: str = "https://github.com") -> str:
     _validate_repo_name(expected_repo)
+    forge = _forge_origin(forge_web_url)
+    canonical = _forge_url_for_repo(expected_repo, forge_web_url)
     parsed = urlparse(url)
-    if (parsed.scheme or "").lower() != "https":
-        raise HTTPException(400, f"remote url must be https://github.com/{expected_repo}[.git]")
+    if (parsed.scheme or "").lower() != forge.scheme:
+        raise HTTPException(400, f"remote url must be {forge.web_url}/{expected_repo}[.git]")
     if parsed.username or parsed.password:
         raise HTTPException(400, "remote url must not contain embedded credentials")
     try:
         port = parsed.port
     except ValueError as exc:
         raise HTTPException(400, "remote url has invalid port") from exc
-    if port is not None:
-        raise HTTPException(400, "remote url must not specify a port")
-    if (parsed.hostname or "").lower() != "github.com":
-        raise HTTPException(400, f"remote url host must be github.com for repo {expected_repo!r}")
+    if port != forge.port:
+        raise HTTPException(400, f"remote url port must match {forge.web_url}")
+    if (parsed.hostname or "").lower() != forge.hostname:
+        raise HTTPException(400, f"remote url host must be {forge.hostname} for repo {expected_repo!r}")
     if parsed.params or parsed.query or parsed.fragment:
         raise HTTPException(400, "remote url must not contain params, query, or fragment")
     path = parsed.path.strip("/")
     if path.endswith(".git"):
         path = path[:-4]
-    if path.lower() != expected_repo.lower():
+    expected_path = f"{forge.base_path}/{expected_repo}" if forge.base_path else expected_repo
+    if path.lower() != expected_path.lower():
         raise HTTPException(400, f"remote url does not match repo {expected_repo!r}")
-    return _github_url_for_repo(expected_repo)
+    return canonical
 
 
-def _remote_auth_for_url(url: str, expected_repo: str, token: str) -> _RemoteAuth:
+def _remote_auth_for_url(
+    url: str,
+    expected_repo: str,
+    token: str,
+    forge_web_url: str = "https://github.com",
+) -> _RemoteAuth:
     raw = url.strip()
     if not raw or raw != url:
         raise HTTPException(400, "remote url must not be empty or padded")
@@ -338,14 +383,19 @@ def _remote_auth_for_url(url: str, expected_repo: str, token: str) -> _RemoteAut
         raise HTTPException(400, "git remote helper transports are disabled")
     scheme = (urlparse(raw).scheme or "").lower()
     if scheme in ("http", "https"):
-        normalized = _normalized_github_https_url(raw, expected_repo)
+        normalized = _normalized_forge_url(raw, expected_repo, forge_web_url)
         return _RemoteAuth(url=normalized, token=token, auth_url=normalized)
     return _RemoteAuth(url=raw, token=None, auth_url=None)
 
 
-def _clone_remote_auth(clone_url: str, expected_repo: str, token: str) -> _RemoteAuth:
+def _clone_remote_auth(
+    clone_url: str,
+    expected_repo: str,
+    token: str,
+    forge_web_url: str = "https://github.com",
+) -> _RemoteAuth:
     try:
-        return _remote_auth_for_url(clone_url, expected_repo, token)
+        return _remote_auth_for_url(clone_url, expected_repo, token, forge_web_url)
     except HTTPException:
         log.warning(
             "gh-proxy: refusing clone — clone_url is not permitted",
@@ -361,10 +411,11 @@ def _origin_remote_auth(
     *,
     push: bool = False,
     slot_uid: int | None = None,
+    forge_web_url: str = "https://github.com",
 ) -> _RemoteAuth:
     url = _read_single_remote_url(repo_dir, expected_repo, push=push, slot_uid=slot_uid)
     try:
-        return _remote_auth_for_url(url, expected_repo, token)
+        return _remote_auth_for_url(url, expected_repo, token, forge_web_url)
     except HTTPException:
         log.warning(
             "gh-proxy: refusing git op — origin url is not permitted",
@@ -376,9 +427,17 @@ def _origin_remote_auth(
 def create_proxy_app(settings: Settings) -> FastAPI:
     """Build the gh-proxy FastAPI app bound to `settings`."""
 
+    # Fail fast on an unusable forge URL rather than on the first git op.
+    _forge_origin(settings.forge_web_url)
+    forge_web_url = settings.forge_web_url
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        app.state.github = GitHubClient(_resolve_token(settings))
+        app.state.github = GitHubClient(
+            _resolve_token(settings),
+            base_url=settings.forge_api_url,
+            platform=settings.forge_platform,
+        )
         app.state.settings = settings
         yield
 
@@ -822,7 +881,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         repo = _require_str(data.get("repo"), "repo")
         clone_url = _require_str(data.get("clone_url"), "clone_url")
         default_branch = _require_str(data.get("default_branch"), "default_branch")
-        remote = _clone_remote_auth(clone_url, repo, _resolve_token(settings))
+        remote = _clone_remote_auth(clone_url, repo, _resolve_token(settings), forge_web_url)
         target = _pool_dir(settings, repo)
         try:
             await _run_git_op(
@@ -842,7 +901,9 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         data = await _json_body(request)
         repo = _require_str(data.get("repo"), "repo")
         target = _pool_dir(settings, repo)
-        remote = await asyncio.to_thread(_origin_remote_auth, target, repo, _resolve_token(settings))
+        remote = await asyncio.to_thread(
+            _origin_remote_auth, target, repo, _resolve_token(settings), forge_web_url=forge_web_url
+        )
         try:
             await _run_git_op(
                 git_fetch_prune,
@@ -861,7 +922,9 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         repo = _require_str(data.get("repo"), "repo")
         ref = _require_fetch_ref(data.get("ref"))
         target = _pool_dir(settings, repo)
-        remote = await asyncio.to_thread(_origin_remote_auth, target, repo, _resolve_token(settings))
+        remote = await asyncio.to_thread(
+            _origin_remote_auth, target, repo, _resolve_token(settings), forge_web_url=forge_web_url
+        )
         # fetch_ref is intentionally best-effort; never surfaces a 5xx.
         await _run_git_op(
             git_fetch_ref,
@@ -888,7 +951,9 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         if not isinstance(same_repo, bool):
             raise HTTPException(400, "invalid 'same_repo'")
         target = _pool_dir(settings, repo)
-        remote = await asyncio.to_thread(_origin_remote_auth, target, repo, _resolve_token(settings))
+        remote = await asyncio.to_thread(
+            _origin_remote_auth, target, repo, _resolve_token(settings), forge_web_url=forge_web_url
+        )
         try:
             await _run_git_op(
                 git_fetch_pr_head,
@@ -930,6 +995,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
             _resolve_token(settings),
             push=True,
             slot_uid=slot_uid,
+            forge_web_url=forge_web_url,
         )
         try:
             result = await _run_git_op(
@@ -971,6 +1037,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
             _resolve_token(settings),
             push=True,
             slot_uid=slot_uid,
+            forge_web_url=forge_web_url,
         )
         try:
             result = await _run_git_op(

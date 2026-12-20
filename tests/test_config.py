@@ -1,9 +1,17 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
 
-from robomp.config import Settings, reset_settings_cache
+from robomp.config import Settings, load_proxy_settings, load_settings, reset_settings_cache
+
+
+def _toml(tmp_path: Path, text: str) -> Path:
+    path = tmp_path / "robomp.toml"
+    path.write_text(text, encoding="utf-8")
+    return path
 
 
 def test_settings_load_from_env(env: dict[str, str]) -> None:
@@ -216,3 +224,189 @@ def test_max_event_history_below_minimum_rejected(monkeypatch: pytest.MonkeyPatc
     reset_settings_cache()
     with pytest.raises(ValidationError):
         Settings()  # type: ignore[call-arg]
+
+
+def test_toml_globals_sit_below_env(monkeypatch: pytest.MonkeyPatch, env: dict[str, str], tmp_path: Path) -> None:
+    path = _toml(
+        tmp_path,
+        """
+[runtime]
+max_concurrency = 3
+task_timeout_seconds = 99
+
+[agent]
+model = "toml/model"
+""",
+    )
+    monkeypatch.setenv("ROBOMP_TASK_TIMEOUT_SECONDS", "42")
+    cfg = load_settings(path)
+    assert cfg.max_concurrency == 3
+    assert cfg.task_timeout_seconds == 42
+    assert cfg.model == env["ROBOMP_MODEL"]
+    assert cfg.config_file == path
+
+
+def test_load_settings_reads_robomp_config_env(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], tmp_path: Path
+) -> None:
+    monkeypatch.setenv("ROBOMP_CONFIG", str(_toml(tmp_path, "[server]\nbind_port = 9999\n")))
+    assert load_settings().bind_port == 9999
+
+
+def test_toml_values_still_validated(env: dict[str, str], tmp_path: Path) -> None:
+    with pytest.raises(ValidationError):
+        load_settings(_toml(tmp_path, '[github]\nmode = "sideways"\n'))
+
+
+def test_toml_repos_extend_allowlist(env: dict[str, str], tmp_path: Path) -> None:
+    cfg = load_settings(_toml(tmp_path, '[repos."Alpha/One"]\n'))
+    assert cfg.repo_allowlist == frozenset({"octo/widget", "alpha/one"})
+    assert cfg.allows("ALPHA/one")
+
+
+def test_for_repo_bridges_env_without_toml(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], tmp_path: Path
+) -> None:
+    monkeypatch.setenv("ROBOMP_RELEASE_SENTINEL_ENABLED", "true")
+    monkeypatch.setenv("ROBOMP_RELEASE_MODEL", "r1, r2")
+    monkeypatch.setenv("ROBOMP_PR_REVIEW_ENABLED", "false")
+    monkeypatch.setenv("ROBOMP_PR_REVIEW_SKIP_BOTS", "@Renovate-Bot")
+    monkeypatch.setenv("ROBOMP_PROMPTS_DIR", str(tmp_path / "prompts"))
+    cfg = Settings()  # type: ignore[call-arg]
+    profile = cfg.for_repo("octo/widget")
+    assert profile.release.enabled is True
+    assert profile.release.models == ("r1", "r2")
+    assert profile.pr_review.enabled is False
+    assert profile.pr_review.skip_bots == ("renovate-bot",)
+    assert profile.prompts_dirs == (tmp_path / "prompts",)
+    assert cfg.any_release_sentinel_enabled()
+
+
+def test_for_repo_env_sits_between_toml_defaults_and_repo(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], tmp_path: Path
+) -> None:
+    path = _toml(
+        tmp_path,
+        """
+[pr_review]
+enabled = false
+
+[release]
+max_rounds = 9
+commit_prefix = "release: "
+
+[prompts]
+dir = "toml-prompts"
+
+[repos."octo/widget".release]
+enabled = true
+max_rounds = 2
+""",
+    )
+    monkeypatch.setenv("ROBOMP_RELEASE_MAX_ROUNDS", "4")
+    monkeypatch.setenv("ROBOMP_PROMPTS_DIR", str(tmp_path / "env-prompts"))
+    cfg = load_settings(path)
+    widget = cfg.for_repo("octo/widget")
+    other = cfg.for_repo("octo/other")
+    # Unset env fields keep their defaults out of the way of TOML values.
+    assert widget.pr_review.enabled is False
+    # Repo table beats env; env beats top-level TOML defaults.
+    assert widget.release.max_rounds == 2
+    assert other.release.max_rounds == 4
+    assert other.release.commit_prefix == "release: "
+    assert other.release.enabled is False
+    assert widget.prompts_dirs == (tmp_path / "toml-prompts", tmp_path / "env-prompts")
+    assert cfg.any_release_sentinel_enabled()
+
+
+def test_release_sentinel_disabled_everywhere(env: dict[str, str], tmp_path: Path) -> None:
+    cfg = load_settings(_toml(tmp_path, '[repos."octo/widget".pr_review]\nenabled = false\n'))
+    assert not cfg.any_release_sentinel_enabled()
+
+
+def test_auto_mode_resolves_proxy(env: dict[str, str]) -> None:
+    assert Settings().resolved_github_mode == "proxy"  # type: ignore[call-arg]
+
+
+def test_auto_mode_resolves_direct(proxy_env: dict[str, str]) -> None:
+    assert Settings().resolved_github_mode == "direct"  # type: ignore[call-arg]
+
+
+def test_explicit_proxy_mode_accepts_proxy_pair(monkeypatch: pytest.MonkeyPatch, env: dict[str, str]) -> None:
+    monkeypatch.setenv("ROBOMP_GITHUB_MODE", "proxy")
+    assert Settings().resolved_github_mode == "proxy"  # type: ignore[call-arg]
+
+
+def test_explicit_direct_mode_accepts_pat(monkeypatch: pytest.MonkeyPatch, proxy_env: dict[str, str]) -> None:
+    monkeypatch.setenv("ROBOMP_GITHUB_MODE", "direct")
+    assert Settings().resolved_github_mode == "direct"  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"GITHUB_TOKEN": "ghp_x"}, "proxy forbids GITHUB_TOKEN"),
+        ({"ROBOMP_GH_PROXY_HMAC_KEY": ""}, "proxy requires"),
+        ({"ROBOMP_GH_PROXY_URL": "", "ROBOMP_GH_PROXY_HMAC_KEY": ""}, "proxy requires"),
+    ],
+)
+def test_proxy_mode_rejects(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], overrides: dict[str, str], message: str
+) -> None:
+    monkeypatch.setenv("ROBOMP_GITHUB_MODE", "proxy")
+    for key, value in overrides.items():
+        monkeypatch.setenv(key, value)
+    with pytest.raises(ValidationError, match=message):
+        Settings()  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"ROBOMP_GH_PROXY_URL": "http://gh-proxy.invalid:8081"}, "direct forbids"),
+        ({"ROBOMP_GH_PROXY_HMAC_KEY": "k"}, "direct forbids"),
+        ({"GITHUB_TOKEN": ""}, "direct requires GITHUB_TOKEN"),
+    ],
+)
+def test_direct_mode_rejects(
+    monkeypatch: pytest.MonkeyPatch, proxy_env: dict[str, str], overrides: dict[str, str], message: str
+) -> None:
+    monkeypatch.setenv("ROBOMP_GITHUB_MODE", "direct")
+    for key, value in overrides.items():
+        monkeypatch.setenv(key, value)
+    with pytest.raises(ValidationError, match=message):
+        Settings()  # type: ignore[call-arg]
+
+
+def test_github_mode_from_toml_enforced(env: dict[str, str], tmp_path: Path) -> None:
+    with pytest.raises(ValidationError, match="direct forbids"):
+        load_settings(_toml(tmp_path, '[github]\nmode = "direct"\n'))
+
+
+def test_forge_urls_normalized(monkeypatch: pytest.MonkeyPatch, env: dict[str, str]) -> None:
+    monkeypatch.setenv("ROBOMP_FORGE_PLATFORM", "forgejo")
+    monkeypatch.setenv("ROBOMP_FORGE_API_URL", " https://forge.example/api/v1/ ")
+    monkeypatch.setenv("ROBOMP_FORGE_WEB_URL", "https://forge.example/")
+    cfg = Settings()  # type: ignore[call-arg]
+    assert cfg.forge_platform == "forgejo"
+    assert cfg.forge_api_url == "https://forge.example/api/v1"
+    assert cfg.forge_web_url == "https://forge.example"
+
+
+@pytest.mark.parametrize("field", ["ROBOMP_FORGE_API_URL", "ROBOMP_FORGE_WEB_URL"])
+def test_forge_url_requires_http_scheme(monkeypatch: pytest.MonkeyPatch, env: dict[str, str], field: str) -> None:
+    monkeypatch.setenv(field, "forge.example")
+    with pytest.raises(ValidationError, match="http:// or https://"):
+        Settings()  # type: ignore[call-arg]
+
+
+def test_load_proxy_settings_reads_forge(monkeypatch: pytest.MonkeyPatch, proxy_env: dict[str, str]) -> None:
+    monkeypatch.setenv("ROBOMP_GH_PROXY_HMAC_KEY", "k")
+    monkeypatch.setenv("ROBOMP_FORGE_PLATFORM", "forgejo")
+    monkeypatch.setenv("ROBOMP_FORGE_API_URL", "https://forge.example/api/v1/")
+    monkeypatch.setenv("ROBOMP_FORGE_WEB_URL", "https://forge.example/")
+    cfg = load_proxy_settings()
+    assert cfg.forge_platform == "forgejo"
+    assert cfg.forge_api_url == "https://forge.example/api/v1"
+    assert cfg.forge_web_url == "https://forge.example"
+    assert cfg.for_repo("octo/widget").release.enabled is False

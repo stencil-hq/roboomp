@@ -30,7 +30,7 @@ from robomp.db import (
     issue_key as make_issue_key,
 )
 from robomp.github_backend import GitHubBackend
-from robomp.github_client import GitHubError, IssueSummary
+from robomp.github_client import GitHubClient, GitHubError, IssueSummary
 from robomp.issue_index import IssueIndexSync
 from robomp.manual_triage import (
     InvalidIssueRef,
@@ -42,7 +42,8 @@ from robomp.manual_triage import (
 from robomp.natives_cache import NativesCache
 from robomp.proxy_client import GitHubProxyClient, ProxyGitTransport
 from robomp.queue import WorkerPool
-from robomp.sandbox import SandboxManager
+from robomp.repo_config import RepoProfile
+from robomp.sandbox import GitTransport, LocalGitTransport, SandboxManager
 
 log = logging.getLogger(__name__)
 
@@ -66,7 +67,7 @@ class _PoolFactory(Protocol):
         db: Database,
         github: GitHubBackend,
         sandbox: SandboxManager,
-        git_transport: ProxyGitTransport,
+        git_transport: GitTransport,
     ) -> _AppPool: ...
 
 
@@ -142,8 +143,9 @@ class _IssueBrowseCache:
         event_type: str,
         payload: Mapping[str, Any],
         allowlist: frozenset[str],
+        web_url: str,
     ) -> None:
-        mutation = _issue_cache_mutation(event_type, payload, allowlist)
+        mutation = _issue_cache_mutation(event_type, payload, allowlist, web_url)
         if mutation is None:
             return
         repo, number, summary = mutation
@@ -177,7 +179,7 @@ def _label_names(raw: Any) -> tuple[str, ...]:
     return tuple(str(label.get("name") or "") if isinstance(label, Mapping) else str(label) for label in raw)
 
 
-def _issue_summary_from_payload(repo: str, issue: Mapping[str, Any]) -> IssueSummary | None:
+def _issue_summary_from_payload(repo: str, issue: Mapping[str, Any], web_url: str) -> IssueSummary | None:
     number = issue.get("number")
     if not isinstance(number, int):
         return None
@@ -198,7 +200,7 @@ def _issue_summary_from_payload(repo: str, issue: Mapping[str, Any]) -> IssueSum
         comments=comments,
         updated_at=str(issue.get("updated_at") or issue.get("created_at") or ""),
         created_at=str(issue.get("created_at") or ""),
-        html_url=str(issue.get("html_url") or f"https://github.com/{repo}/issues/{number}"),
+        html_url=str(issue.get("html_url") or f"{web_url.rstrip('/')}/{repo}/issues/{number}"),
     )
 
 
@@ -206,6 +208,7 @@ def _issue_cache_mutation(
     event_type: str,
     payload: Mapping[str, Any],
     allowlist: frozenset[str],
+    web_url: str,
 ) -> tuple[str, int, IssueSummary | None] | None:
     if event_type not in {"issues", "issue_comment"}:
         return None
@@ -222,7 +225,7 @@ def _issue_cache_mutation(
         return repo, number, None
     if str(payload.get("action") or "") == "deleted":
         return repo, number, None
-    summary = _issue_summary_from_payload(repo, issue)
+    summary = _issue_summary_from_payload(repo, issue, web_url)
     if summary is None:
         return None
     return repo, number, summary
@@ -257,25 +260,46 @@ def _issue_browse_payload(
     }
 
 
-def _require_proxy_mode(cfg: Settings) -> tuple[str, bytes]:
-    if cfg.github_token is not None:
-        raise SystemExit(
-            "roboomp orchestrator refuses to start with GITHUB_TOKEN set in env. "
-            "The PAT must live only in the gh-proxy container."
-        )
-    if cfg.gh_proxy_url is None or cfg.gh_proxy_hmac_key is None:
-        raise SystemExit(
-            "roboomp orchestrator requires ROBOMP_GH_PROXY_URL and "
-            "ROBOMP_GH_PROXY_HMAC_KEY (run gh-proxy in a sibling container)."
-        )
-    return cfg.gh_proxy_url, cfg.gh_proxy_hmac_key.get_secret_value().encode("utf-8")
+def _build_github_and_transport(cfg: Settings) -> tuple[GitHubBackend, GitTransport]:
+    """Build the forge backend + git transport for the resolved GitHub mode.
 
-
-def _build_orchestrator(cfg: Settings) -> tuple[GitHubBackend, ProxyGitTransport]:
-    base_url, key = _require_proxy_mode(cfg)
-    github = GitHubProxyClient(base_url=base_url, hmac_key=key)
-    transport = ProxyGitTransport(base_url=base_url, hmac_key=key)
-    return github, transport
+    - `proxy`: the PAT lives only in the gh-proxy container; the orchestrator
+      MUST NOT hold it and talks to the proxy over HMAC.
+    - `direct`: the orchestrator holds the PAT and calls the forge itself.
+    """
+    if cfg.resolved_github_mode == "proxy":
+        if cfg.github_token is not None:
+            raise SystemExit(
+                "roboomp orchestrator refuses to start in gh-proxy mode with GITHUB_TOKEN set in env. "
+                "The PAT must live only in the gh-proxy container."
+            )
+        if cfg.gh_proxy_url is None or cfg.gh_proxy_hmac_key is None:
+            raise SystemExit(
+                "roboomp orchestrator in gh-proxy mode requires ROBOMP_GH_PROXY_URL and "
+                "ROBOMP_GH_PROXY_HMAC_KEY (run gh-proxy in a sibling container)."
+            )
+        key = cfg.gh_proxy_hmac_key.get_secret_value().encode("utf-8")
+        return (
+            GitHubProxyClient(base_url=cfg.gh_proxy_url, hmac_key=key),
+            ProxyGitTransport(base_url=cfg.gh_proxy_url, hmac_key=key),
+        )
+    if cfg.github_token is None:
+        raise SystemExit("roboomp orchestrator in direct mode requires GITHUB_TOKEN.")
+    if cfg.gh_proxy_url is not None:
+        raise SystemExit(
+            "roboomp orchestrator in direct mode refuses ROBOMP_GH_PROXY_URL; "
+            "set ROBOMP_GITHUB_MODE=proxy and drop GITHUB_TOKEN to use gh-proxy."
+        )
+    log.warning(
+        "direct-PAT mode active: the orchestrator holds GITHUB_TOKEN alongside agent sandboxes; "
+        "run gh-proxy (ROBOMP_GITHUB_MODE=proxy) for untrusted public repos",
+        extra={"forge_api_url": cfg.forge_api_url, "forge_platform": cfg.forge_platform},
+    )
+    token = cfg.github_token.get_secret_value()
+    return (
+        GitHubClient(token, base_url=cfg.forge_api_url, platform=cfg.forge_platform),
+        LocalGitTransport(token),
+    )
 
 
 def _build_worker_pool(
@@ -283,7 +307,7 @@ def _build_worker_pool(
     db: Database,
     github: GitHubBackend,
     sandbox: SandboxManager,
-    git_transport: ProxyGitTransport,
+    git_transport: GitTransport,
 ) -> WorkerPool:
     return WorkerPool(
         settings=settings,
@@ -296,7 +320,7 @@ def _build_worker_pool(
 
 def _build_state(settings: Settings, pool_factory: _PoolFactory) -> dict[str, Any]:
     db = get_database(settings.sqlite_path)
-    github, git_transport = _build_orchestrator(settings)
+    github, git_transport = _build_github_and_transport(settings)
     natives_cache: NativesCache | None = None
     if settings.natives_cache_enabled:
         natives_cache = NativesCache(
@@ -394,11 +418,12 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
             event_type=x_github_event,
             payload=payload,
             allowlist=cfg.repo_allowlist,
+            web_url=cfg.forge_web_url,
         )
+        repo_full = _repo_full_name(payload) or ""
         # Keep the local search index fresh from every delivery that carries an
         # issue/PR object — including ones the router will skip.
         if x_github_event in ("issues", "issue_comment") or x_github_event.startswith("pull_request"):
-            repo_full = str((payload.get("repository") or {}).get("full_name") or "")
             if repo_full and repo_full in cfg.repo_allowlist:
                 try:
                     issue_index.ingest_webhook_payload(db, repo_full, x_github_event, payload)
@@ -409,6 +434,7 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
             row = db.find_issue_by_pr(repo_full, pr_number)
             return row.key if row else None
 
+        repo_profile = cfg.for_repo(repo_full) if repo_full else RepoProfile()
         decision = github_events.route(
             x_github_event,
             payload,
@@ -416,10 +442,12 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
             bot_login=cfg.bot_login,
             maintainers=cfg.maintainer_logins,
             reviewer_bots=cfg.reviewer_bots,
-            pr_review_enabled=cfg.pr_review_enabled,
-            pr_review_skip_bots=cfg.pr_review_skip_bots,
-            release_sentinel_enabled=cfg.release_sentinel_enabled,
-            release_commit_prefix=cfg.release_commit_prefix,
+            pr_review_enabled=repo_profile.pr_review.enabled,
+            pr_review_skip_bots=frozenset(
+                github_events._normalize_bot_login(login) for login in repo_profile.pr_review.skip_bots
+            ),
+            release_sentinel_enabled=repo_profile.release.enabled,
+            release_commit_prefix=repo_profile.release.commit_prefix,
             resolve_issue_from_pr=_resolve,
         )
 
@@ -656,7 +684,7 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
             if not isinstance(issue_ref, str) or not issue_ref:
                 raise HTTPException(400, "triage requires 'issue' = 'owner/repo#NN'")
             try:
-                repo_full, number = parse_issue_ref(issue_ref)
+                repo_full, number = parse_issue_ref(issue_ref, web_url=cfg.forge_web_url)
             except InvalidIssueRef as exc:
                 raise HTTPException(400, str(exc)) from exc
             if not cfg.allows(repo_full):
@@ -686,7 +714,7 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
             target = delivery_id
         elif isinstance(issue_ref, str) and issue_ref:
             try:
-                repo_full, number = parse_issue_ref(issue_ref)
+                repo_full, number = parse_issue_ref(issue_ref, web_url=cfg.forge_web_url)
             except InvalidIssueRef as exc:
                 raise HTTPException(400, str(exc)) from exc
             if not cfg.allows(repo_full):
@@ -891,6 +919,9 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
                 "model": cfg.model,
                 "thinking_level": cfg.thinking_level,
                 "uptime_seconds": max(0.0, time.time() - started),
+                "forge_web_url": cfg.forge_web_url,
+                "brand_name": cfg.brand_name,
+                "release_sentinel_enabled": cfg.any_release_sentinel_enabled(),
             },
             "inflight": inflight,
             **collected,
