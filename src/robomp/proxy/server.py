@@ -12,6 +12,8 @@ each one names exactly one operation robomp performs.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import functools
 import logging
 import os
@@ -20,12 +22,13 @@ import subprocess
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 
 from robomp.config import Settings
 from robomp.git_ops import (
@@ -51,8 +54,9 @@ from robomp.git_ops import (
 from robomp.git_ops import (
     push_release as git_push_release,
 )
-from robomp.github_client import GitHubClient, GitHubError
+from robomp.github_client import IMAGE_EXTENSIONS, GitHubClient, GitHubError
 from robomp.proxy_hmac import HEADER_SIGNATURE, HEADER_TIMESTAMP, verify
+from robomp.repo_config import MediaConfig
 from robomp.sandbox import _safe_directory_env, _slot_subprocess_kwargs
 from robomp.sandbox import workspace_key as compute_workspace_key
 
@@ -140,6 +144,36 @@ def _require_fetch_ref(value: Any) -> str:
 def _require_branch(value: Any) -> str:
     branch = _require_fetch_ref(value)
     return branch.removeprefix("refs/heads/")
+
+
+UPLOAD_IMAGE_MAX_BODY_BYTES = 32 * 1024 * 1024
+"""Body cap for `/gh/v1/upload_image` only; base64 inflates images by 4/3."""
+
+
+def _require_image_name(value: Any) -> str:
+    name = _require_str(value, "name")
+    if "\\" in name or PurePosixPath(name).name != name or name in (".", ".."):
+        raise HTTPException(400, "invalid 'name': must be a file basename")
+    if PurePosixPath(name).suffix.lower() not in IMAGE_EXTENSIONS:
+        raise HTTPException(400, f"invalid 'name': extension must be one of {', '.join(sorted(IMAGE_EXTENSIONS))}")
+    return name
+
+
+def _require_media_branch(value: Any) -> str:
+    branch = _require_str(value, "branch")
+    try:
+        MediaConfig(branch=branch)
+    except ValidationError as exc:
+        raise HTTPException(400, "invalid 'branch'") from exc
+    return branch
+
+
+def _require_base64(value: Any, field: str) -> bytes:
+    encoded = _require_str(value, field)
+    try:
+        return base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(400, f"invalid '{field}': not strict base64") from exc
 
 
 _RELEASE_TAG_RE = re.compile(r"v[0-9][A-Za-z0-9._-]*")
@@ -460,7 +494,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         query = request.url.query
         return f"{request.url.path}?{query}" if query else request.url.path
 
-    async def _read_body_capped(request: Request) -> bytes:
+    async def _read_body_capped(request: Request, max_bytes: int) -> bytes:
         """Read the request body with a hard byte cap.
 
         Checks `Content-Length` first (cheap reject before any read), then
@@ -470,7 +504,6 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         `request.body()` first — that would buffer the full payload before
         auth checks ever run.
         """
-        max_bytes = settings.gh_proxy_max_body_bytes
         cl = request.headers.get("content-length")
         if cl is not None:
             try:
@@ -495,8 +528,10 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         request._body = body  # type: ignore[attr-defined]
         return body
 
-    async def _authenticate(request: Request) -> bytes:
-        body = await _read_body_capped(request)
+    async def _authenticate(request: Request, *, max_body_bytes: int | None = None) -> bytes:
+        body = await _read_body_capped(
+            request, settings.gh_proxy_max_body_bytes if max_body_bytes is None else max_body_bytes
+        )
         ts = request.headers.get(HEADER_TIMESTAMP)
         sig = request.headers.get(HEADER_SIGNATURE)
         target = _request_target(request)
@@ -707,8 +742,8 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         return JSONResponse({"items": [_serialize(r) for r in items]})
 
     # ---- writes ----
-    async def _json_body(request: Request) -> dict[str, Any]:
-        await _authenticate(request)
+    async def _json_body(request: Request, *, max_body_bytes: int | None = None) -> dict[str, Any]:
+        await _authenticate(request, max_body_bytes=max_body_bytes)
         try:
             data = await request.json()
         except Exception as exc:
@@ -759,6 +794,21 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         except GitHubError as exc:
             return _gh_error_response(exc)
         return JSONResponse(_serialize(info))
+
+    @app.post("/gh/v1/upload_image")
+    async def upload_image(request: Request) -> JSONResponse:
+        data = await _json_body(request, max_body_bytes=UPLOAD_IMAGE_MAX_BODY_BYTES)
+        repo = _require_str(data.get("repo"), "repo")
+        _validate_repo_name(repo)
+        name = _require_image_name(data.get("name"))
+        branch = _require_media_branch(data.get("branch"))
+        content = _require_base64(data.get("content_b64"), "content_b64")
+        github: GitHubClient = request.app.state.github
+        try:
+            url = await github.upload_image(repo, name=name, content=content, branch=branch)
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        return JSONResponse({"url": url})
 
     @app.post("/gh/v1/open_pull_request")
     async def open_pull_request(request: Request) -> JSONResponse:

@@ -12,6 +12,7 @@ to short-circuit the network.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import time
@@ -299,6 +300,19 @@ class GitHubProxyClient:
             json_body={"repo": repo, "number": number, "body": body},
         )
         return _comment_from(data)
+
+    async def upload_image(self, repo: str, *, name: str, content: bytes, branch: str) -> str:
+        data = await self._request(
+            "POST",
+            "/gh/v1/upload_image",
+            json_body={
+                "repo": repo,
+                "name": name,
+                "branch": branch,
+                "content_b64": base64.b64encode(content).decode("ascii"),
+            },
+        )
+        return str(data["url"])
 
     async def open_pull_request(
         self,

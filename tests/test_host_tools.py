@@ -6,6 +6,7 @@ import asyncio
 import json
 import subprocess
 import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,15 @@ from robomp.artifact_cache import ArtifactCache
 from robomp.config import Settings
 from robomp.db import Database
 from robomp.git_ops import PushResult
-from robomp.github_client import GitHubClient, IssueIndexEntry, IssueInfo, RepoInfo
+from robomp.github_client import (
+    CommentInfo,
+    GitHubClient,
+    GitHubError,
+    IssueIndexEntry,
+    IssueInfo,
+    PullRequestInfo,
+    RepoInfo,
+)
 from robomp.host_tools import AbortController, ReleaseToolContext, ToolBindings, build
 from robomp.repo_config import (
     ArtifactCacheSpec,
@@ -26,6 +35,7 @@ from robomp.repo_config import (
     CustomLabelDimension,
     GateSpec,
     GateStage,
+    MediaConfig,
     PrivateCacheSpec,
     PrReviewConfig,
     PrTemplateConfig,
@@ -5997,3 +6007,175 @@ def test_release_status_and_job_log_are_scoped_to_expected_sha(
         f"head_sha={expected_sha}&per_page=100",
     )
     assert log_tail.splitlines() == log_lines[-1000:]
+
+
+# ---------- body image publishing (gh_post_comment / gh_open_pr) ----------
+
+_PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"png-data"
+_JPEG_BYTES = b"\xff\xd8\xff\xe0" + b"jpeg-data"
+
+
+class _ImageBackend:
+    """Stub backend recording image uploads and posted bodies."""
+
+    def __init__(self, *, upload_error: GitHubError | None = None) -> None:
+        self.uploads: list[tuple[str, str, bytes, str]] = []
+        self.comments: list[str] = []
+        self.prs: list[str] = []
+        self._upload_error = upload_error
+
+    async def upload_image(self, repo: str, *, name: str, content: bytes, branch: str) -> str:
+        if self._upload_error is not None:
+            raise self._upload_error
+        self.uploads.append((repo, name, content, branch))
+        return f"https://img.test/{len(self.uploads)}/{name}"
+
+    async def post_comment(self, repo: str, number: int, body: str) -> CommentInfo:
+        self.comments.append(body)
+        return CommentInfo(id=5, author="robomp-bot", body=body, created_at="t")
+
+    async def open_pull_request(self, *, repo: str, head: str, base: str, title: str, body: str, draft: bool = False):
+        self.prs.append(body)
+        return PullRequestInfo(
+            repo=repo, number=7, html_url="https://pr.test/7", head_ref=head, base_ref=base, state="open"
+        )
+
+
+def _image_bindings(
+    db: Database, tmp_path: Path, backend: _ImageBackend, *, media: MediaConfig | None = None
+) -> tuple[ToolBindings, asyncio.AbstractEventLoop, threading.Thread]:
+    bindings, loop, thread = _bindings(
+        db,
+        tmp_path,
+        httpx.MockTransport(lambda _r: httpx.Response(500)),
+        repo_profile=RepoProfile(
+            pr_template=PrTemplateConfig(required_sections=("## Fix",), require_closing_keyword=True),
+            media=media or MediaConfig(branch="media/shots"),
+        ),
+    )
+    return replace(bindings, github=backend), loop, thread
+
+
+def _post(bindings: ToolBindings, body: str) -> str:
+    tool = next(x for x in build(bindings) if x.name == "gh_post_comment")
+    return tool.execute({"body": body}, _ctx())
+
+
+def test_gh_post_comment_uploads_local_images_once_and_rewrites_links(db: Database, tmp_path: Path) -> None:
+    backend = _ImageBackend()
+    bindings, loop, t = _image_bindings(db, tmp_path, backend)
+    shots = bindings.workspace.repo_dir / "shots"
+    shots.mkdir()
+    (shots / "before.png").write_bytes(_PNG_BYTES)
+    (shots / "after.jpg").write_bytes(_JPEG_BYTES)
+    body = (
+        "| Before | After |\n|---|---|\n"
+        '| ![before](shots/before.png "main") | <img width="300" src="shots/after.jpg"> |\n'
+        "again: ![b](./shots/before.png) and ![dup](shots/before.png)\n"
+        "remote ![r](https://example.com/x.png) anchor ![a](#frag) inline ![d](data:image/png;base64,AAAA)\n"
+        '<img src="https://example.com/y.png">'
+    )
+    try:
+        _post(bindings, body)
+    finally:
+        _stop_loop(loop, t)
+
+    assert sorted(backend.uploads) == sorted(
+        [
+            ("octo/widget", "before.png", _PNG_BYTES, "media/shots"),
+            ("octo/widget", "after.jpg", _JPEG_BYTES, "media/shots"),
+        ]
+    )
+    urls = {name: f"https://img.test/{i}/{name}" for i, (_r, name, _c, _b) in enumerate(backend.uploads, 1)}
+    assert backend.comments == [
+        "| Before | After |\n|---|---|\n"
+        f'| ![before]({urls["before.png"]} "main") | <img width="300" src="{urls["after.jpg"]}"> |\n'
+        f"again: ![b]({urls['before.png']}) and ![dup]({urls['before.png']})\n"
+        "remote ![r](https://example.com/x.png) anchor ![a](#frag) inline ![d](data:image/png;base64,AAAA)\n"
+        '<img src="https://example.com/y.png">'
+    ]
+
+
+def test_gh_post_comment_without_local_images_makes_no_upload(db: Database, tmp_path: Path) -> None:
+    backend = _ImageBackend()
+    bindings, loop, t = _image_bindings(db, tmp_path, backend)
+    body = "see ![x](https://example.com/x.png) and [link](notes.md)"
+    try:
+        _post(bindings, body)
+    finally:
+        _stop_loop(loop, t)
+    assert backend.uploads == []
+    assert backend.comments == [body]
+
+
+@pytest.mark.parametrize(
+    ("ref", "expected"),
+    [
+        ("missing.png", "cannot be read"),
+        ("../outside.png", "outside the workspace repository"),
+        ("escape.png", "outside the workspace repository"),
+        ("fake.png", "does not match"),
+        ("big.png", "byte image limit"),
+        ("dir.png", "not a regular file"),
+        ("vector.svg", "not an image"),
+    ],
+)
+def test_gh_post_comment_rejects_bad_image_before_any_upload(
+    db: Database, tmp_path: Path, ref: str, expected: str
+) -> None:
+    backend = _ImageBackend()
+    bindings, loop, t = _image_bindings(db, tmp_path, backend, media=MediaConfig(max_image_bytes=64))
+    repo_dir = bindings.workspace.repo_dir
+    (repo_dir / "ok.png").write_bytes(_PNG_BYTES)
+    outside = repo_dir.parent / "outside.png"
+    outside.write_bytes(_PNG_BYTES)
+    (repo_dir / "escape.png").symlink_to(outside)
+    (repo_dir / "fake.png").write_bytes(_JPEG_BYTES)
+    (repo_dir / "big.png").write_bytes(_PNG_BYTES + b"\0" * 64)
+    (repo_dir / "dir.png").mkdir()
+    (repo_dir / "vector.svg").write_text("<svg/>", encoding="utf-8")
+    try:
+        with pytest.raises(RpcCommandError) as exc:
+            _post(bindings, f"![ok](ok.png)\n![bad]({ref})")
+    finally:
+        _stop_loop(loop, t)
+    assert ref in str(exc.value) and expected in str(exc.value)
+    assert backend.uploads == []
+    assert backend.comments == []
+
+
+def test_gh_post_comment_upload_failure_posts_nothing(db: Database, tmp_path: Path) -> None:
+    backend = _ImageBackend(upload_error=GitHubError(501, "image upload is only supported on GitHub"))
+    bindings, loop, t = _image_bindings(db, tmp_path, backend)
+    (bindings.workspace.repo_dir / "ok.png").write_bytes(_PNG_BYTES)
+    try:
+        with pytest.raises(RpcCommandError) as exc:
+            _post(bindings, "![ok](ok.png)")
+    finally:
+        _stop_loop(loop, t)
+    assert "501" in str(exc.value)
+    assert backend.comments == []
+
+
+def test_gh_open_pr_publishes_images_into_the_validated_body(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pushed: list[str] = []
+    monkeypatch.setattr(host_tools, "_run_pre_publish_gates", lambda *_a, **_k: None)
+    monkeypatch.setattr(host_tools, "_guarded_push_branch", lambda _b, _a, _n, branch: pushed.append(branch))
+    backend = _ImageBackend()
+    bindings, loop, t = _image_bindings(db, tmp_path, backend)
+    db.set_issue_classification(bindings.issue_key, "bug")
+    (bindings.workspace.repo_dir / "after.png").write_bytes(_PNG_BYTES)
+    tool = next(x for x in build(bindings) if x.name == "gh_open_pr")
+    try:
+        with pytest.raises(RpcCommandError):
+            tool.execute({"title": "t", "body": "## Fix\n![after](after.png)"}, _ctx())
+        assert backend.uploads == []
+        tool.execute({"title": "t", "body": "## Fix\n![after](after.png)\n\nFixes #42"}, _ctx())
+        with pytest.raises(RpcCommandError):
+            tool.execute({"title": "t", "body": "## Fix\n![gone](gone.png)\n\nFixes #42"}, _ctx())
+    finally:
+        _stop_loop(loop, t)
+    assert backend.prs == ["## Fix\n![after](https://img.test/1/after.png)\n\nFixes #42"]
+    assert len(pushed) == 1

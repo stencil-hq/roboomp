@@ -914,3 +914,45 @@ async def test_release_read_payloads_deserialize() -> None:
     assert log_tail == "failure"
     assert tag_sha == "abc"
     assert release is not None and release.asset_names == ("omp.tar.gz",)
+
+
+async def test_upload_image_round_trip_through_proxy(proxy_settings: Settings) -> None:
+    import base64
+    import hashlib
+
+    content = b"\x89PNG\r\n\x1a\n\x00\xff\xfe binary"
+    digest = hashlib.sha256(content).hexdigest()
+    put_bodies: list[dict[str, object]] = []
+    app = create_proxy_app(proxy_settings)
+    app.state.settings = proxy_settings
+
+    def gh(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/repos/octo/widget/git/ref/heads/robomp-assets":
+            return httpx.Response(200, json={"object": {"sha": "head-1"}})
+        if req.method == "GET" and req.url.path == f"/repos/octo/widget/contents/{digest[:2]}":
+            return httpx.Response(404, json={"message": "Not Found"})
+        if req.method == "PUT" and req.url.path == f"/repos/octo/widget/contents/{digest[:2]}/{digest}.png":
+            put_bodies.append(json.loads(req.content))
+            return httpx.Response(201, json={"commit": {"sha": "c0ffee"}})
+        return httpx.Response(404, json={"message": "unrouted"})
+
+    _attach_gh(app, gh)
+    client = GitHubProxyClient(base_url="http://proxy.test", hmac_key=_HMAC, transport=httpx.ASGITransport(app=app))
+
+    url = await client.upload_image("octo/widget", name="before.png", content=content, branch="robomp-assets")
+
+    assert url == f"https://github.com/octo/widget/blob/c0ffee/{digest[:2]}/{digest}.png?raw=true"
+    assert [base64.b64decode(str(b["content"])) for b in put_bodies] == [content]
+
+
+async def test_upload_image_surfaces_forge_error_through_proxy(proxy_settings: Settings) -> None:
+    app = create_proxy_app(proxy_settings)
+    app.state.settings = proxy_settings
+    app.state.github = GitHubClient(_TOKEN, platform="forgejo")
+    client = GitHubProxyClient(base_url="http://proxy.test", hmac_key=_HMAC, transport=httpx.ASGITransport(app=app))
+
+    with pytest.raises(GitHubError) as exc:
+        await client.upload_image(
+            "octo/widget", name="before.png", content=b"\x89PNG\r\n\x1a\n", branch="robomp-assets"
+        )
+    assert exc.value.status == 501
