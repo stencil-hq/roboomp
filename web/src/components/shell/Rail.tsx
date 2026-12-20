@@ -63,7 +63,7 @@ export function Rail(): JSX.Element {
       <div class="rmp-rail-brand">
         <span class="rmp-rail-mark" aria-hidden="true" />
         <span class="rmp-rail-wordmark">
-          <span class="rmp-rail-name">roboomp</span>
+          <span class="rmp-rail-name">{CONFIG.brandName}</span>
           <span class="rmp-rail-tag">triage · fix · ship</span>
         </span>
       </div>

@@ -828,7 +828,14 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
     async def index(request: Request) -> HTMLResponse:
         cfg: Settings = request.app.state.bag["settings"]
         token = cfg.replay_token.get_secret_value() if cfg.replay_token else None
-        return HTMLResponse(render_index(token))
+        return HTMLResponse(
+            render_index(
+                token,
+                brand_name=cfg.brand_name,
+                forge_web_url=cfg.forge_web_url,
+                release_sentinel_enabled=cfg.any_release_sentinel_enabled(),
+            )
+        )
 
     @app.get("/api/status")
     async def api_status(request: Request) -> dict[str, Any]:

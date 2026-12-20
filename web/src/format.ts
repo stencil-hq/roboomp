@@ -1,6 +1,8 @@
 // Compact, allocation-light formatters. All return `"—"` for empty / invalid
 // inputs so the templates can stay terse.
 
+import { CONFIG } from "./config";
+
 const DASH = "—";
 
 export function fmtDuration(seconds?: number | null): string {
@@ -37,11 +39,15 @@ export function splitIssueKey(key: string | null | undefined): IssueRef {
 }
 
 export function issueUrl(repo: string, number: number | string): string {
-  return `https://github.com/${repo}/issues/${number}`;
+  return `${CONFIG.forgeWebUrl}/${repo}/issues/${number}`;
 }
 
 export function prUrl(repo: string, prNumber: number | string): string {
-  return `https://github.com/${repo}/pull/${prNumber}`;
+  return `${CONFIG.forgeWebUrl}/${repo}/pull/${prNumber}`;
+}
+
+export function releaseUrl(repo: string, tag: string): string {
+  return `${CONFIG.forgeWebUrl}/${repo}/releases/tag/${encodeURIComponent(tag)}`;
 }
 
 export function shortDelivery(id: string | null | undefined): string {

@@ -1,6 +1,6 @@
 import { For, type JSX, Show } from "solid-js";
 
-import { fmtAge, shortText } from "../format";
+import { fmtAge, releaseUrl, shortText } from "../format";
 import { statusResource } from "../state";
 import type { ReleaseRow, ReleaseState } from "../types";
 import { GlassCard } from "./GlassCard";
@@ -48,15 +48,12 @@ interface ReleaseTableRowProps {
 }
 
 function ReleaseTableRow(props: ReleaseTableRowProps): JSX.Element {
-  const releaseUrl = (): string =>
-    `https://github.com/${props.release.repo}/releases/tag/${encodeURIComponent(props.release.tag)}`;
-
   return (
     <tr>
       <td>
         <a
           class="font-mono text-[12px] text-ink-100 hover:text-accent-2"
-          href={releaseUrl()}
+          href={releaseUrl(props.release.repo, props.release.tag)}
           target="_blank"
           rel="noopener"
         >

@@ -1,6 +1,6 @@
 """Status dashboard helpers: log tail + the static SPA served at `/`.
 
-The HTML/JS/CSS live under `src/static/`, produced by the Vite build in
+The HTML/JS/CSS live under `src/robomp/static/`, produced by the Vite build in
 `web/`. This module just locates the bundle, substitutes the per-instance
 config sentinel, and exposes a small API to the FastAPI app.
 """
@@ -17,7 +17,8 @@ from typing import Any
 _TAIL_MAX_BYTES = 2 * 1024 * 1024
 
 # Sentinel literally embedded in the built `index.html`; replaced per-request
-# with a JSON config blob so the SPA can pick up the replay token.
+# with a JSON config blob so the SPA can pick up the replay token, branding,
+# forge web URL and release-sentinel flag.
 _CONFIG_SENTINEL = "__ROBOMP_CONFIG__"
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -98,11 +99,13 @@ def _load_index_template() -> str:
     try:
         text = _INDEX_PATH.read_text(encoding="utf-8")
     except FileNotFoundError as exc:  # pragma: no cover — repo ships the stub
-        raise DashboardBundleMissing(f"frontend bundle missing at {_INDEX_PATH}; run `bun run web:build`") from exc
+        raise DashboardBundleMissing(
+            f"frontend bundle missing at {_INDEX_PATH}; run `bun --cwd=web run build`"
+        ) from exc
     if _CONFIG_SENTINEL not in text:
         raise DashboardBundleMissing(
             f"frontend bundle at {_INDEX_PATH} is missing the {_CONFIG_SENTINEL} sentinel; "
-            "rebuild with `bun run web:build`"
+            "rebuild with `bun --cwd=web run build`"
         )
     return text
 
@@ -112,19 +115,30 @@ def reset_index_cache() -> None:
     _load_index_template.cache_clear()
 
 
-def render_index(replay_token: str | None) -> str:
-    """Render the dashboard HTML with the server's replay token baked in.
+def render_index(
+    replay_token: str | None,
+    *,
+    brand_name: str = "roboomp",
+    forge_web_url: str = "https://github.com",
+    release_sentinel_enabled: bool = False,
+) -> str:
+    """Render the dashboard HTML with the per-instance config baked in.
 
-    The token lands inside a `<script type="application/json">` block that the
-    page parses at startup and attaches to every privileged fetch. The user
-    never sees or types it; the only credential to manage is the env var on
-    the server itself.
+    The config lands inside a `<script type="application/json">` block that the
+    page parses at startup: the replay token is attached to every privileged
+    fetch (the user never sees or types it; the only credential to manage is
+    the env var on the server itself), the brand name labels the UI, the forge
+    web URL roots issue/PR/release links, and the release-sentinel flag decides
+    whether the Releases panel is shown.
     """
     config = {
         "replayEnabled": bool(replay_token),
         "replayToken": replay_token or "",
+        "brandName": brand_name,
+        "forgeWebUrl": forge_web_url.rstrip("/"),
+        "releaseSentinelEnabled": release_sentinel_enabled,
     }
-    # `</` would otherwise let an attacker-controlled token break out of the
+    # `</` would otherwise let an attacker-controlled value break out of the
     # script element; escape it the standard way.
     payload = json.dumps(config, separators=(",", ":")).replace("</", "<\\/")
     return _load_index_template().replace(_CONFIG_SENTINEL, payload)

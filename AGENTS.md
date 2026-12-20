@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-`roboomp` is a self-hosted GitHub triage-and-fix bot that drives [`omp --mode rpc`](https://github.com/can1357/oh-my-pi) as a subprocess. On every issue opened in an allowlisted repository it classifies the issue, applies labels, then branches into one of: reproduce → fix → PR (`bug` / `documentation`), single-comment answer (`question`), single thoughtful comment (`enhancement` / `proposal`), brief comment (`invalid`), or comment-and-close (`duplicate`). Follow-up comments and PR review comments resume the same omp session so the agent keeps its prior reasoning. If the orchestrator restarts mid-task, the dispatcher resumes the same session via `omp --continue` from the per-issue `session_dir`, so an interrupted task re-enters its prior reasoning instead of restarting from scratch. The orchestrator runs as a single FastAPI process inside Docker with SQLite-backed durable event state.
+`robomp` is a standalone, self-hosted GitHub/Forgejo triage, fix, PR-review and release-sentinel bot (configured per repo via operator-owned `robomp.toml`) that drives [`omp --mode rpc`](https://github.com/can1357/oh-my-pi) as a subprocess. On every issue opened in an allowlisted repository it classifies the issue, applies labels, then branches into one of: reproduce → fix → PR (`bug` / `documentation`), single-comment answer (`question`), single thoughtful comment (`enhancement` / `proposal`), brief comment (`invalid`), or comment-and-close (`duplicate`). Follow-up comments and PR review comments resume the same omp session so the agent keeps its prior reasoning. If the orchestrator restarts mid-task, the dispatcher resumes the same session via `omp --continue` from the per-issue `session_dir`, so an interrupted task re-enters its prior reasoning instead of restarting from scratch. The orchestrator runs as a single FastAPI process inside Docker with SQLite-backed durable event state.
 
 ## Architecture & Data Flow
 
@@ -19,54 +19,49 @@ Webhook → durable queue → async dispatcher → per-issue git worktree → om
 
 ## Key Directories
 
-- `src/` — package (see "Important Files").
-- `src/prompts/` — Mustache-style `{{var}}` templates loaded by `persona.py` via `@cache` and `importlib.resources`. Shipped as package data (`pyproject.toml` `package-data`).
+- `src/robomp/` — package (see "Important Files").
+- `src/robomp/prompts/` — bundled Mustache-style templates plus `host_tools.toml` / `todo_phases.toml`, shipped as package data. Operators layer their own prompt dirs on top (see `persona.py`).
+- `src/robomp/proxy/` — `gh-proxy` sidecar (`python -m robomp.proxy`), the only process holding the forge PAT.
+- `src/robomp/static/` — built SolidJS dashboard bundle (output of `web/`).
+- `web/` — Vite + SolidJS dashboard source.
+- `examples/` — reference profiles: `python-uv/`, `rust-cargo/`, `oh-my-pi/` (with prompt fragments and derived `Dockerfile`).
 - `tests/` — pytest suite. `test_worker_smoke.py` is gated on `ROBOMP_INTEGRATION=1`.
 - `data/` — runtime state (sqlite + WAL, `workspaces/`, `logs/`). Never committed.
-- `/Dockerfile` (pi root) — produces `oh-my-pi/pi:dev` (pi runtime image: python + bun + rustup + omp-natives + omp_rpc + `/usr/local/bin/omp` shim + the full pi source under `/pi`). Stages: `natives-builder` → `wheel-builder` → `pi-base` → `pi-runtime` (default). Built via `bun run pi:image`. Robomp's image extends `pi-base` via `FROM ${PI_BASE}` in `/Dockerfile.robomp`.
 
 ## Development Commands
 
-Task runner is `bun` against the **monorepo root** `package.json`. roboomp itself no longer ships a `package.json`; every recipe lives at the root under the `robomp:*` namespace. Local venv (no docker): `bun run robomp:install` runs `pip install -e sdk/python/omp-rpc -e 'python/robomp[dev]'` (the local `omp-rpc` is not on the package index). From there:
+Standalone repo; Python via `uv`, frontend via `bun`:
 
 ```
-bun run test:py                   # pytest -x sdk/python/omp-rpc/tests python/robomp/tests
-bun run robomp:test:integration   # ROBOMP_INTEGRATION=1, requires omp on PATH
-bun run robomp:serve              # python -m robomp serve on the host
+uv sync --extra dev
+uv run pytest                                # unit suite
+ROBOMP_INTEGRATION=1 uv run pytest tests/test_worker_smoke.py   # needs omp on PATH
+uv run ruff check . && uv run ruff format .
+uv run robomp config check                   # validate robomp.toml
+uv run robomp serve
 ```
 
-Docker inner loop:
+Frontend:
 
 ```
-bun run pi:image                  # build oh-my-pi/pi:dev (one-time / on pi change)
-bun run pi:run                    # docker run -it oh-my-pi/pi:dev (smoke-test the shim)
-bun run robomp:build              # pi:image (if pi changed) + docker compose build
-bun run robomp:dev                # build + up -d + follow logs
-bun run robomp:up / robomp:down / robomp:restart / robomp:logs
-bun run robomp:rebuild            # docker compose build --no-cache
-bun run robomp:reset              # `down -v` + drop the pi image
+bun --cwd=web run dev            # vite dev server, proxies to :8080
+bun --cwd=web run build          # emits src/robomp/static/
+bun --cwd=web run test
+bun --cwd=web run check:types
 ```
 
-Frontend (Vite + SolidJS, in `web/` — still a bun workspace):
+Docker (two containers: `robomp` + `gh-proxy`):
 
 ```
-bun run robomp:web:dev            # vite dev server with proxy to :8080
-bun run robomp:web:build          # produce src/static/ bundle
-bun --cwd=python/robomp/web run check:types   # tsc --noEmit
+docker compose up -d --build
+docker compose logs -f robomp
+docker compose exec robomp robomp triage owner/repo#N
+docker compose exec robomp robomp replay <delivery_id>
+docker compose exec robomp robomp status
+docker compose exec robomp robomp cleanup owner/repo#N
 ```
 
-In-container CLI (`robomp` console script → `robomp.cli:main`): no root aliases — invoke directly:
-
-```
-docker compose --project-directory python/robomp exec robomp robomp triage owner/repo#N
-docker compose --project-directory python/robomp exec robomp robomp replay <delivery_id>
-docker compose --project-directory python/robomp exec robomp robomp status
-docker compose --project-directory python/robomp exec robomp robomp cleanup owner/repo#N
-```
-
-HTTP / sqlite / webhook inspection is unaliased — use `curl http://localhost:${ROBOMP_BIND_PORT:-8080}/{healthz,readyz,events,issues}` and `docker compose --project-directory python/robomp exec robomp sqlite3 /data/robomp.sqlite` directly.
-
-Lint + format: TypeScript via Biome (config in `biome.json`), Python via Ruff (config in `pyproject.toml`). Root recipes cover both languages — `bun run lint` / `bun run fix` apply to the whole monorepo including roboomp. `bun run lint:py` / `bun run fix:py` scope to Python only.
+HTTP inspection: `curl http://localhost:8080/{healthz,readyz,events,issues,releases}`.
 
 ## Code Conventions & Common Patterns
 
@@ -80,38 +75,40 @@ Lint + format: TypeScript via Biome (config in `biome.json`), Python via Ruff (c
 - **Logging**: structured JSON via `logging_config.JsonFormatter`. Use `logger.info("event", extra={...})`; do not collide with `_RESERVED` keys. Configure once via `configure_logging()`.
 - **Host tools** (`host_tools.py`): every tool is built from a per-task `ToolBindings` closure and audits through `_audit()` into `tool_calls`. Audit only ever sees agent-supplied args, never internal credentials. New tools follow the same pattern: validate args → call `GitHubClient` / `SandboxManager` → return structured dict → audit.
 - **Naming**: snake_case for everything Python; module names singular nouns; test files `test_<module>.py`; test functions `test_<action>_<condition>`.
-- **Prompts**: edit `src/prompts/*.md`. Variables use `{{path.to.field}}`; resolution is `persona._lookup`. The package install includes them as data files — adding a new prompt requires no other registration.
+- **Prompts**: bundled templates in `src/robomp/prompts/`. `persona.py` resolves `<name>` from the first operator prompt dir (repo → profile → global) else the bundle, appends every `<stem>.append.md`, deep-merges `host_tools.toml`, replaces task kinds from `todo_phases.toml`, and exposes `fragments/<name>.md` as `{{custom.<name>}}`. Repo policy (`gates`, `triage`, `pr_review`, `pr_template`) is in scope for every template.
+- **Repo policy**: never hardcode repo-specific commands, labels or toolchains; add a field to `repo_config.py` and read it from the resolved `RepoProfile`. Policy comes only from operator-owned `robomp.toml`, never from the target repo.
 
 ## Important Files
 
-- `src/server.py` — FastAPI app, `/webhook/github`, `/healthz`, `/readyz`, `/events`, `/issues`, `/releases`, manual triage/replay endpoints, dashboard at `/`.
-- `src/queue.py` — `WorkerPool` dispatcher and `_inflight` serialization.
-- `src/tasks.py` — issue/PR handlers plus `handle_release_ci`.
-- `src/worker.py` — synchronous omp RPC driver, prompt assembly via `persona`.
-- `src/host_tools.py` — issue/PR tools plus `release_ci_status`, `release_job_log`, and terminal `release_retag`.
-- `src/sandbox.py` — clone pool + issue/release worktree lifecycle, `GitCommandError`, credential redaction.
-- `src/github_client.py` — typed httpx client including Actions, tag, and GitHub Release reads.
-- `src/github_events.py` — routing and HMAC verification.
-- `src/db.py` — sqlite schema and DAOs for events, issues, releases, and audited tool calls.
-- `src/config.py` — `Settings` model and `get_settings()`.
-- `src/cli.py` — Click CLI (`serve`, `triage`, `replay`, `status`, `cleanup`).
-- `src/dashboard.py` — single-page HTML dashboard served from `/`.
-- `pyproject.toml` — packaging + pytest config (`asyncio_mode = "auto"`, `testpaths = ["tests"]`).
-- `/Dockerfile.robomp` (pi root) — robomp's image. `FROM ${PI_BASE}` (default `oh-my-pi/pi:dev`), adds the SolidJS dashboard bundle, the robomp Python package, and the `robomp-entrypoint` shim. Tini entrypoint, exposes `8080`, `VOLUME /data`. The toolchain (python + bun + rustup + omp-natives + omp_rpc + `omp` shim) comes from `pi-base` — no duplication in this file.
-- `docker-compose.yml` — `build.args.PI_BASE`, mounts `$PI_ROOT:/work/pi:ro`, `./data:/data`, `~/.omp/agent/models.container.yml:ro` (mapped to `models.yml` inside the container — kept separate from the host's `~/.omp/agent/models.yml` so the host omp doesn't pick up gateway routing intended only for the container), `extra_hosts: llm-gateway.internal:host-gateway`.
-- `entrypoint.sh` — validates `PI_ROOT`, creates `/data/{workspaces,logs}` + build caches.
+- `src/robomp/server.py` — FastAPI app, `/webhook/github`, `/healthz`, `/readyz`, `/events`, `/issues`, `/releases`, manual triage/replay endpoints, dashboard at `/`.
+- `src/robomp/queue.py` — `WorkerPool` dispatcher and `_inflight` serialization.
+- `src/robomp/tasks.py` — issue/PR handlers plus `handle_release_ci`.
+- `src/robomp/worker.py` — synchronous omp RPC driver, prompt assembly via `persona`.
+- `src/robomp/persona.py` — layered template loader/renderer (overrides, `.append.md`, TOML merges, fragments).
+- `src/robomp/repo_config.py` — `robomp.toml` schema: global sections, `[profiles.*]`, `[repos.*]`, resolved `RepoProfile` (workspace, gates, artifact caches, triage, pr_review, pr_template, release, prompts).
+- `src/robomp/artifact_cache.py` — content-keyed `[[artifact_caches]]` restore/store.
+- `src/robomp/init_cmd.py` — `robomp init` scaffolder.
+- `src/robomp/host_tools.py` — audited forge/git tools, gate execution (`skip_checks`), release tools.
+- `src/robomp/sandbox.py` / `slot_pool.py` — worktree lifecycle, caches, bootstrap, UID slot isolation, credential redaction.
+- `src/robomp/github_backend.py` / `github_client.py` / `proxy_client.py` / `proxy_hmac.py` — forge access (direct or via gh-proxy).
+- `src/robomp/github_events.py` — routing and HMAC verification.
+- `src/robomp/db.py` — sqlite schema and DAOs.
+- `src/robomp/config.py` — `Settings` model (`ROBOMP_*` env + `robomp.toml` global sections) and `get_settings()`.
+- `src/robomp/cli.py` — Click CLI (`init`, `config check`, `serve`, `triage`, `replay`, `status`, `cleanup`).
+- `src/robomp/dashboard.py` — dashboard HTML shell + `__ROBOMP_CONFIG__` injection.
+- `pyproject.toml` — packaging, ruff and pytest config.
+- `Dockerfile` / `docker-compose.yml` / `entrypoint.sh` — standalone image and hardened `robomp` + `gh-proxy` deployment; target toolchains go in a derived `FROM robomp:latest` image.
 - `.env.example` — authoritative list of required runtime env vars.
 - `README.md` — full architecture + operational reference. Authoritative for end-to-end flow, host-tool spec, security posture, and configuration reference.
 
 ## Runtime/Tooling Preferences
 
 - **Python**: 3.11+ source target, 3.12 in container. Setuptools src layout (`pyproject.toml` `[tool.setuptools] package-dir = { "" = "src" }`).
-- **Package manager**: `pip` only. No poetry / uv / pdm files; don't introduce one.
-- **Task runner**: `bun` (root `package.json` `scripts`). Always reach for an existing `bun run` recipe before invoking `docker compose` or `pytest` directly.
-- **Container runtime**: Docker Compose v2. The image embeds Bun 1.4.4 + a rustup launcher and exposes `omp` via a `/usr/local/bin/omp` shim; `ROBOMP_OMP_COMMAND=omp` should not need changing.
+- **Package manager**: `uv` (pip-installable too).
+- **Task runner**: none; call `uv run …`, `bun --cwd=web run …`, `docker compose …` directly.
+- **Container runtime**: Docker Compose v2. The base image ships `omp`; target-repo toolchains go in a derived `FROM robomp:latest` image, never in the base.
 - **Required env** (set in `.env`, see `.env.example`): `GITHUB_WEBHOOK_SECRET`, `ROBOMP_BOT_LOGIN`, `ROBOMP_GIT_AUTHOR_NAME`, `ROBOMP_GIT_AUTHOR_EMAIL`, `ROBOMP_REPO_ALLOWLIST`, plus model knobs (`ROBOMP_MODEL`, `ROBOMP_THINKING`, optional `ROBOMP_PROVIDER`) and rate-limit / concurrency / timeout overrides. Set `ROBOMP_BOT_LOGIN` to the lowercase mention handle (`roboomp` in production, no leading `@` or `[bot]`; config normalizes common variants). `ROBOMP_MAINTAINER_LOGINS` is optional comma-separated bare logins (`@`/`[bot]` optional, case-insensitive) for non-owner implementation authorizers. **GitHub auth is mode-exclusive**: either set `ROBOMP_GH_PROXY_URL` + `ROBOMP_GH_PROXY_HMAC_KEY` (gh-proxy mode; PAT lives only in the sidecar container — the bundled compose default), or set `GITHUB_TOKEN` directly (single-process PAT mode). `Settings._validate_proxy_or_pat` rejects a `.env` that sets both.
-- **PI_ROOT resolution**: roboomp lives inside the omp monorepo at `python/robomp/`. `bun run pi:image` builds the parent monorepo (`../..`) as its docker build context to produce `oh-my-pi/pi:dev`; `docker-compose.yml` extends that image via `PI_BASE` and mounts the same parent path read-only at `/work/pi` for the orchestrator to see live source. Override `PI_ROOT` only when pointing the build/mount at a different omp checkout. Inside the container the path is always `/work/pi`. Build invalidation stays bounded: Python-only edits in roboomp never trigger a natives recompile.
-- **Forbidden**: no docker-in-docker, no extra service containers, no new background workers outside `WorkerPool`. The container itself is the isolation boundary; per-issue isolation is the git worktree.
+- **Forbidden**: no docker-in-docker, no service containers beyond `robomp` + `gh-proxy`, no new background workers outside `WorkerPool`. The container itself is the isolation boundary; per-issue isolation is the git worktree.
 
 ## Testing & QA
 
@@ -123,5 +120,5 @@ Lint + format: TypeScript via Biome (config in `biome.json`), Python via Ruff (c
 - **Isolation rules**: any test mutating env via `monkeypatch.setenv` MUST also call `reset_settings_cache()` to invalidate the `@cache`d `get_settings()`.
 - **Async tests**: `test_github_client.py` and `test_host_tools.py` spin custom event loops in background threads to bridge sync-style tests with async client code. Prefer `pytest-asyncio` `auto` mode (`async def test_*`) for new tests; only fall back to the loop helpers if matching the surrounding file's style.
 - **Mocking**: never patch internals; inject test doubles via `httpx.MockTransport` for HTTP and via the `db` / `tmp_path` fixtures for storage. Sandbox tests use a real local bare repo as the upstream.
-- **Integration**: `tests/test_worker_smoke.py` is gated by `ROBOMP_INTEGRATION=1` (uses `pytestmark.skipif`) and needs `omp` on `PATH`. Don't enable it in default `bun run test:py`.
+- **Integration**: `tests/test_worker_smoke.py` is gated by `ROBOMP_INTEGRATION=1` (uses `pytestmark.skipif`) and needs `omp` on `PATH`. Don't enable it in the default `uv run pytest` run.
 - **Coverage expectation**: ~80 unit tests currently. New code with a control-flow branch needs a test covering it; new host tools need at minimum a happy path + one validation-failure path mirroring `test_host_tools.py`. Test logical behavior (assertions on observable effects in DB / HTTP requests), not literal strings or default config values.

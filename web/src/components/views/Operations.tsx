@@ -1,5 +1,7 @@
-import { type JSX } from "solid-js";
+import { type JSX, Show } from "solid-js";
 
+import { CONFIG } from "../../config";
+import { statusResource } from "../../state";
 import { Pipeline } from "../Pipeline";
 import { Releases } from "../Releases";
 import { Trigger } from "../Trigger";
@@ -9,13 +11,20 @@ import { Trigger } from "../Trigger";
 // lifecycle card (failed first, running live). Replaces the old three-table
 // layout (working / needs-attention / active-issues) — Pipeline derives all
 // three states from one status poll. Read-only collapses the trigger to a
-// chip; the cards lose their retry/cancel actions.
+// chip; the cards lose their retry/cancel actions. The Releases panel only
+// appears when a release sentinel is configured or releases already exist.
 export function Operations(): JSX.Element {
+  const showReleases = (): boolean =>
+    CONFIG.releaseSentinelEnabled ||
+    Boolean(statusResource()?.runtime.release_sentinel_enabled) ||
+    (statusResource()?.releases.length ?? 0) > 0;
   return (
     <>
       <Trigger variant="bar" />
       <Pipeline />
-      <Releases />
+      <Show when={showReleases()}>
+        <Releases />
+      </Show>
     </>
   );
 }
