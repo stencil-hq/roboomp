@@ -11,8 +11,8 @@
 # font and linker packages headless `just test` needs. `robomp provision`
 # installs every language toolchain declared below at boot.
 #
-# This manifest configures toolchains, caches, bootstrap, the same gates as CI,
-# labels, and the release sentinel. Prompt fragments live in .omp/robo/ in Tern.
+# This manifest selects toolchains, cache locations, required checks, labels,
+# and the release sentinel. Build recipes and prompt fragments live in .omp/robo/.
 #
 # Bot identity, credentials and the forge mode stay in env (`ROBOMP_*`) or in
 # the [bot] / [github] tables of your deployment's own robomp.toml.
@@ -58,8 +58,7 @@ reclaim_max_depth = 4
 # repo code before the agent session starts.
 [[profiles.tern.workspace.bootstrap]]
 name = "bun-install"
-command = ["bun", "install", "--frozen-lockfile", "--ignore-scripts"]
-when_files = ["package.json", "bun.lock"]
+recipe = "bun-install"
 timeout = 300
 best_effort = true
 
@@ -67,8 +66,7 @@ best_effort = true
 # git; `just test` fails without them.
 [[profiles.tern.workspace.bootstrap]]
 name = "fetch-assets"
-command = ["just", "assets", "lib", "app", "tools/oracle/native"]
-when_files = ["justfile", "tools/assets/manifest.tsv"]
+recipe = "fetch-assets"
 timeout = 300
 best_effort = true
 
@@ -134,45 +132,39 @@ COMPILER_PATH = "/usr/libexec/mold"
 # (nextest over Mesa lavapipe) gates opening a PR.
 [[profiles.tern.gates]]
 name = "fmt"
-command = ["just", "fmt"]
+recipe = "fmt"
 mutates = true
 on = ["push", "open_pr", "retag"]
-when_files = ["justfile"]
 timeout = 180
 
 [[profiles.tern.gates]]
 name = "fmt-check"
-command = ["just", "fmt-check"]
+recipe = "fmt-check"
 on = ["push", "open_pr", "retag"]
-when_files = ["justfile"]
 timeout = 180
 
 [[profiles.tern.gates]]
 name = "boundary"
-command = ["just", "boundary"]
+recipe = "boundary"
 on = ["push", "open_pr", "retag"]
-when_files = ["justfile", "tools/framework-boundary.py"]
 timeout = 180
 
 [[profiles.tern.gates]]
 name = "css-ts-lint"
-command = ["bun", "run", "lint"]
+recipe = "css-ts-lint"
 on = ["push", "open_pr", "retag"]
-when_package_json_script = "lint"
 timeout = 300
 
 [[profiles.tern.gates]]
 name = "clippy"
-command = ["just", "clippy"]
+recipe = "clippy"
 on = ["push", "open_pr", "retag"]
-when_files = ["justfile"]
 timeout = 1200
 
 [[profiles.tern.gates]]
 name = "test"
-command = ["just", "test"]
+recipe = "test"
 on = ["open_pr"]
-when_files = ["justfile"]
 timeout = 1800
 
 # Issue taxonomy. Primary types, `prio:p0`..`prio:p3`, and the `triaged` /

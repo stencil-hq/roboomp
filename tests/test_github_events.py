@@ -326,7 +326,7 @@ def test_route_pull_request_synchronize_only_checks_protected_repos(protected: b
         allowlist=ALLOWLIST,
         bot_login=BOT,
         pr_review_enabled=False,
-        protect_repo_prompt_fragments=protected,
+        protect_repo_config=protected,
     )
     assert decision.should_queue is protected
     assert decision.submitter is None

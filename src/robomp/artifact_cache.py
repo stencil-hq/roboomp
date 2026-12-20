@@ -2,7 +2,8 @@
 
 Each `ArtifactCacheSpec` names a set of build outputs (`required_globs` /
 `required_files` inside `output_dir`) that are a pure function of the git
-tree hashes of `key_paths` (plus the host target triple unless disabled).
+tree hashes of `key_paths` and the recipe and output definition (plus the
+host target triple unless disabled).
 Entries live at `root / spec.name / <repo slug> / <key>`.
 
 Artifacts are copied or reflinked into independent workspace inodes. Capture
@@ -90,7 +91,7 @@ def _git_safe_directory_env(repo_dir: Path) -> dict[str, str]:
 
 
 def compute_key(repo_dir: Path, spec: ArtifactCacheSpec, *, target: str | None = None) -> str:
-    """Deterministic sha256 over the git tree hashes of ``spec.key_paths``.
+    """Hash the cache definition and git tree hashes of ``spec.key_paths``.
 
     Uses ``git cat-file --batch-check`` for one subprocess invocation. Missing
     paths fold in as a fixed null hash so the key remains deterministic
@@ -130,6 +131,8 @@ def _key_from_lines(lines: Sequence[str], spec: ArtifactCacheSpec, target: str |
     if spec.include_target_triple:
         tgt = target if target is not None else target_triple()
         h.update(f"TARGET\t{tgt}\n".encode())
+    definition = (spec.build_command, spec.output_dir, spec.required_globs, spec.required_files)
+    h.update(json.dumps(definition, separators=(",", ":")).encode())
     return h.hexdigest()
 
 

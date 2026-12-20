@@ -122,9 +122,6 @@ def test_oh_my_pi_layers_rust_extras_on_node_bun_preset() -> None:
     # Inherited from builtin:node-bun.
     assert "bun" in profile.toolchains.tools
     assert profile.toolchains.append_shims == {"node": "bun"}
-    assert [step.command for step in profile.workspace.bootstrap] == [
-        ("bun", "install", "--frozen-lockfile", "--ignore-scripts")
-    ]
     assert "node_modules" in profile.workspace.reclaim_dirs
     assert [cache.env for cache in profile.workspace.private_caches] == ["BUN_INSTALL_CACHE_DIR"]
     assert 'backend = "copyfile"' in profile.workspace.home_files[".bunfig.toml"]
@@ -137,18 +134,6 @@ def test_oh_my_pi_layers_rust_extras_on_node_bun_preset() -> None:
     }
     assert profile.workspace.env["CARGO_TERM_COLOR"] == "never"
     assert profile.workspace.env["OMP_NATIVE_CARGO_PROFILE"] == "ci"
-
-
-def test_oh_my_pi_natives_cache_builds_on_miss() -> None:
-    (natives,) = _omp_profile().artifact_caches
-
-    assert natives.name == "omp-natives"
-    assert natives.build_on_miss
-    assert natives.build_command == ("bun", "--cwd=packages/natives", "run", "build")
-    assert natives.build_timeout == 1800
-    assert natives.output_dir == "packages/natives/native"
-    assert natives.required_globs == ("pi_natives.*.node",)
-    assert set(natives.key_paths) >= {"crates", "Cargo.lock", "rust-toolchain.toml", "packages/natives"}
 
 
 def test_oh_my_pi_ships_no_dockerfile_and_compose_pulls_prebuilt_images() -> None:
@@ -184,18 +169,12 @@ def test_oh_my_pi_system_append_carries_omp_triage_policy() -> None:
     )
 
     for expected in (
-        "`bun run fix`",
-        "`bun run check`",
-        "`bun run test`",
         "provider:",
         "platform:wsl",
         "## Repro",
         "Fixes #1080",
     ):
         assert expected in out, expected
-
-    neutral = persona.system_append(repo=_Repo(), issue=_Issue(), workspace=_Workspace(), bot_login="omp-bot")
-    assert "bun run fix" not in neutral
 
 
 def test_oh_my_pi_pr_review_carries_rank_and_provider_labels() -> None:
@@ -205,7 +184,7 @@ def test_oh_my_pi_pr_review_carries_rank_and_provider_labels() -> None:
     assert "provider:" in out
 
 
-def test_oh_my_pi_release_carries_commit_prefix_and_retag_gates() -> None:
+def test_oh_my_pi_release_carries_commit_prefix() -> None:
     profile = _omp_profile()
     release = ReleaseTaskContext(
         tag="v17.2.8",
@@ -226,15 +205,6 @@ def test_oh_my_pi_release_carries_commit_prefix_and_retag_gates() -> None:
     )
 
     assert "`chore: bump version to 17.2.8`" in out
-    assert "Pre-retag gates: `bun run fix` (auto-amended into HEAD) → `bun run check`." in out
-
-
-def test_oh_my_pi_open_pr_tool_description_names_full_gate_chain() -> None:
-    description = persona.host_tool_description("gh_open_pr", profile=_omp_profile(), default_branch="main")
-
-    assert "bun run fix" in description
-    assert "bun run check" in description
-    assert "bun run test" in description
 
 
 TERN_DIR = EXAMPLES_DIR / "tern"
@@ -266,18 +236,9 @@ def test_tern_profile_inherits_rust_cargo_and_layers_workspace_gates() -> None:
     }
     assert "BUN_INSTALL_CACHE_DIR" in {cache.env for cache in profile.workspace.private_caches}
 
-    bootstrap = {step.name: step for step in profile.workspace.bootstrap}
-    assert bootstrap["bun-install"].command == ("bun", "install", "--frozen-lockfile", "--ignore-scripts")
-    assert bootstrap["fetch-assets"].command == ("just", "assets", "lib", "app", "tools/oracle/native")
-
     gates = {gate.name: gate for gate in profile.gates}
-    assert gates["fmt"].command == ("just", "fmt") and gates["fmt"].mutates
-    assert gates["fmt-check"].command == ("just", "fmt-check") and not gates["fmt-check"].mutates
-    assert gates["boundary"].command == ("just", "boundary")
-    assert gates["css-ts-lint"].command == ("bun", "run", "lint")
-    assert gates["css-ts-lint"].when_package_json_script == "lint"
-    assert gates["clippy"].command == ("just", "clippy")
-    assert gates["test"].command == ("just", "test")
+    assert gates["fmt"].mutates
+    assert not gates["fmt-check"].mutates
     assert gates["test"].on == ("open_pr",)
     every_stage = ["fmt", "fmt-check", "boundary", "css-ts-lint", "clippy"]
     for stage in ("push", "retag"):

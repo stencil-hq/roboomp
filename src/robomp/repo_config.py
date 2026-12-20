@@ -192,26 +192,41 @@ class _Frozen(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
 
-class BootstrapStep(_Frozen):
+class _BuildStep(_Frozen):
+    name: str
+    command: tuple[str, ...] = ()
+    recipe: str | None = Field(None, pattern=_SLUG_PATTERN)
+    when_files: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def _command_source(self) -> _BuildStep:
+        if bool(self.command) == (self.recipe is not None):
+            raise ValueError(f"{self.name!r}: set exactly one of command or recipe")
+        if self.recipe is not None and self.when_files:
+            raise ValueError(f"{self.name!r}: when_files belongs to the repository recipe")
+        return self
+
+
+class BootstrapStep(_BuildStep):
     """Workspace setup command run before an agent session starts."""
 
-    name: str
-    command: tuple[str, ...] = Field(min_length=1)
-    when_files: tuple[str, ...] = ()
     timeout: float = Field(300.0, gt=0)
     best_effort: bool = True
 
 
-class GateSpec(_Frozen):
+class GateSpec(_BuildStep):
     """Check the bot runs before pushing, opening a PR, or retagging."""
 
-    name: str
-    command: tuple[str, ...] = Field(min_length=1)
     on: tuple[GateStage, ...] = Field(("push", "open_pr", "retag"), min_length=1)
     mutates: bool = False
-    when_files: tuple[str, ...] = ()
     when_package_json_script: str | None = None
     timeout: float = Field(600.0, gt=0)
+
+    @model_validator(mode="after")
+    def _script_source(self) -> GateSpec:
+        if self.recipe is not None and self.when_package_json_script is not None:
+            raise ValueError(f"gate {self.name!r}: when_package_json_script belongs to the repository recipe")
+        return self
 
 
 class SharedCacheSpec(_Frozen):
@@ -234,8 +249,9 @@ class ArtifactCacheSpec(_Frozen):
     """Build-output cache keyed by git tree hashes of `key_paths`."""
 
     name: str = Field(pattern=_SLUG_PATTERN)
-    key_paths: tuple[str, ...] = Field(min_length=1)
-    output_dir: str = Field(min_length=1)
+    from_repo: bool = False
+    key_paths: tuple[str, ...] = ()
+    output_dir: str = ""
     required_globs: tuple[str, ...] = ()
     required_files: tuple[str, ...] = ()
     include_target_triple: bool = True
@@ -251,6 +267,8 @@ class ArtifactCacheSpec(_Frozen):
     @field_validator("output_dir")
     @classmethod
     def _relative_output_dir(cls, value: str) -> str:
+        if not value:
+            return value  # A repository-backed cache does not declare its output in the manifest.
         pure = PurePosixPath(value)
         if pure.is_absolute() or value.startswith("\\") or ".." in pure.parts or not pure.parts:
             raise ValueError(f"output_dir must be a relative path inside the checkout without '..': {value!r}")
@@ -263,6 +281,21 @@ class ArtifactCacheSpec(_Frozen):
 
     @model_validator(mode="after")
     def _require_outputs(self) -> ArtifactCacheSpec:
+        if self.from_repo:
+            if (
+                self.key_paths
+                or self.output_dir
+                or self.required_globs
+                or self.required_files
+                or self.build_command
+                or self.seed_dir is not None
+            ):
+                raise ValueError(
+                    f"artifact cache {self.name!r}: from_repo cannot be combined with a local definition or seed"
+                )
+            return self
+        if not self.key_paths or not self.output_dir:
+            raise ValueError(f"artifact cache {self.name!r}: key_paths and output_dir are required")
         if not self.required_globs and not self.required_files:
             raise ValueError(f"artifact cache {self.name!r}: set required_globs and/or required_files")
         if self.build_on_miss and not self.build_command:
@@ -584,6 +617,20 @@ class RepoProfile(_Frozen):
         _dedupe_names("gate", (gate.name for gate in self.gates))
         _dedupe_names("artifact cache", (cache.name for cache in self.artifact_caches))
         return self
+
+    @property
+    def uses_repo_build(self) -> bool:
+        """Whether the operator selected any default-branch recipe or artifact definition."""
+        return (
+            any(step.recipe is not None for step in self.workspace.bootstrap)
+            or any(gate.recipe is not None for gate in self.gates)
+            or any(spec.from_repo for spec in self.artifact_caches)
+        )
+
+    @property
+    def protects_repo_config(self) -> bool:
+        """Whether incoming PRs must leave the repository's Robomp policy directory alone."""
+        return self.load_repo_prompt_fragments or self.uses_repo_build
 
     def gates_for_stage(self, stage: GateStage) -> tuple[GateSpec, ...]:
         return tuple(gate for gate in self.gates if stage in gate.on)

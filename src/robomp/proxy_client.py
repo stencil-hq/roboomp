@@ -180,6 +180,11 @@ class GitHubProxyClient:
         """Read default-branch fragments through the PAT-holding proxy."""
         return await self._request("GET", "/gh/v1/repo_prompt_fragments", params={"repo": repo})
 
+    async def get_repo_build_config(self, repo: str) -> str | None:
+        """Read the default-branch build manifest through the PAT-holding proxy."""
+        data = await self._request("GET", "/gh/v1/repo_build_config", params={"repo": repo})
+        return data["text"]
+
     async def list_workflow_runs(self, repo: str, *, head_sha: str) -> list[WorkflowRunInfo]:
         data = await self._request(
             "GET",

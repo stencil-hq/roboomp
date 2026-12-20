@@ -22,8 +22,11 @@ ACCEPT = "application/vnd.github+json"
 API_VERSION = "2022-11-28"
 GITHUB_WEB = "https://github.com"
 
-REPO_PROMPT_DIRECTORY = ".omp/robo"
-"""Repository path reserved for default-branch agent prompt fragments."""
+REPO_CONFIG_DIRECTORY = ".omp/robo"
+"""Repository path reserved for default-branch Robomp policy."""
+
+REPO_BUILD_FILENAME = "build.toml"
+"""Repository-owned recipe and artifact definitions under `REPO_CONFIG_DIRECTORY`."""
 
 IMAGE_EXTENSIONS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
 """Image file extensions `upload_image` publishes (matched case-insensitively)."""
@@ -500,37 +503,48 @@ class GitHubClient:
         data = await self.request("GET", f"/repos/{repo}")
         return _repo_from_payload(data)
 
-    async def get_repo_prompt_fragments(self, repo: str) -> dict[str, str]:
-        """Read direct Markdown children of `.omp/robo/` from the default branch."""
+    async def _repo_config_files(self, repo: str) -> dict[str, str]:
         try:
             # No ref: the forge selects its default branch, not the PR base or head.
-            entries = await self.request("GET", f"/repos/{repo}/contents/{REPO_PROMPT_DIRECTORY}")
+            entries = await self.request("GET", f"/repos/{repo}/contents/{REPO_CONFIG_DIRECTORY}")
         except GitHubError as exc:
             if exc.status == 404:
                 return {}
             raise
         if not isinstance(entries, list):
             return {}
+        return {
+            entry["name"]: entry["sha"]
+            for entry in entries
+            if entry["type"] == "file" and not entry.get("submodule_git_url")
+        }
+
+    async def _read_repo_config_blob(self, repo: str, name: str, sha: str) -> str:
+        # Fetch the listed blob by ID: no ref drift or path/symlink resolution.
+        blob = await self.request("GET", f"/repos/{repo}/git/blobs/{sha}")
+        if blob.get("encoding") != "base64":
+            raise GitHubError(502, f"repository config {name!r}: expected a base64 blob")
+        try:
+            return base64.b64decode(blob["content"]).decode("utf-8")
+        except ValueError as exc:
+            raise GitHubError(502, f"repository config {name!r}: expected UTF-8 text") from exc
+
+    async def get_repo_prompt_fragments(self, repo: str) -> dict[str, str]:
+        """Read direct Markdown children of `.omp/robo/` from the default branch."""
 
         async def read_fragment(name: str, sha: str) -> tuple[str, str]:
-            # Fetch the listed blob by ID: no ref drift or path/symlink resolution.
-            blob = await self.request("GET", f"/repos/{repo}/git/blobs/{sha}")
-            if blob.get("encoding") != "base64":
-                raise GitHubError(502, f"prompt fragment {name!r}: expected a base64 blob")
-            try:
-                return name, base64.b64decode(blob["content"]).decode("utf-8")
-            except ValueError as exc:
-                raise GitHubError(502, f"prompt fragment {name!r}: expected UTF-8 text") from exc
+            return name[:-3], await self._read_repo_config_blob(repo, name, sha)
 
+        files = await self._repo_config_files(repo)
         return dict(
-            await asyncio.gather(
-                *(
-                    read_fragment(entry["name"][:-3], entry["sha"])
-                    for entry in entries
-                    if entry["type"] == "file" and entry["name"].endswith(".md") and not entry.get("submodule_git_url")
-                )
-            )
+            await asyncio.gather(*(read_fragment(name, sha) for name, sha in files.items() if name.endswith(".md")))
         )
+
+    async def get_repo_build_config(self, repo: str) -> str | None:
+        """Read the repository recipe file from the default branch, if present."""
+        files = await self._repo_config_files(repo)
+        sha = files.get(REPO_BUILD_FILENAME)
+        return None if sha is None else await self._read_repo_config_blob(repo, REPO_BUILD_FILENAME, sha)
 
     async def list_workflow_runs(self, repo: str, *, head_sha: str) -> list[WorkflowRunInfo]:
         """List workflow runs attached to one commit."""

@@ -23,6 +23,7 @@ from robomp import persona
 from robomp.config import Settings
 from robomp.github_backend import GitHubBackend
 from robomp.provision import toolchain_path_entries
+from robomp.repo_build import resolve_repo_build
 from robomp.repo_config import GatewayConfig, RepoProfile, ToolchainConfig
 
 CheckStatus = Literal["ok", "warn", "error"]
@@ -216,6 +217,8 @@ def _check_commands(repo: str, profile: RepoProfile, toolchains_root: Path, env:
     ]
     missing: list[str] = []
     for label, command in commands:
+        if not command:
+            continue  # The forge probe validates repository-backed recipes.
         exe = command[0]
         if "/" in exe:
             # Absolute paths are checked; repo-relative scripts only exist in the checkout.
@@ -319,13 +322,21 @@ async def _check_forge(settings: Settings, github: GitHubBackend | None) -> list
             )
     for repo in sorted(settings.repo_allowlist):
         try:
-            if not settings.for_repo(repo).enabled:
+            profile = settings.for_repo(repo)
+            if not profile.enabled:
                 continue
             info = await github.get_repo(repo)
         except Exception as exc:
             checks.append(CheckResult(f"forge:{repo}", "error", f"repo lookup failed: {exc}"))
             continue
         checks.append(CheckResult(f"forge:{repo}", "ok", f"default branch {info.default_branch}"))
+        if profile.uses_repo_build:
+            try:
+                await resolve_repo_build(github, repo, profile)
+            except Exception as exc:
+                checks.append(CheckResult(f"build:{repo}", "error", str(exc)))
+            else:
+                checks.append(CheckResult(f"build:{repo}", "ok", "default-branch recipes resolve"))
     return checks
 
 

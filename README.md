@@ -243,6 +243,44 @@ config/
 - **Shared:** every other global key (`[bot]` login, `[github]`, `[paths]`, `[server]`, `[gateway]`, …) is deployment-wide. Manifests that set the same key must agree; startup fails naming both manifests otherwise. A repo may be declared in only one manifest, lane names must be unique, and `home_files` at the same path must have identical content.
 - A single manifest behaves exactly as before.
 
+## Repository-owned build recipes
+
+Keep commands and artifact paths in the target repo's `.omp/robo/build.toml`:
+
+```toml
+[recipes.check]
+command = ["bun", "run", "check"]
+
+[recipes.build-native]
+command = ["bun", "run", "build:native"]
+
+[artifact_caches.native]
+recipe = "build-native"
+key_paths = ["crates", "Cargo.lock"]
+output_dir = "native"
+required_globs = ["*.node"]
+```
+
+Select recipes by name in the operator-owned `robomp.toml`:
+
+```toml
+[[repos."owner/repo".gates]]
+name = "check"
+recipe = "check"
+on = ["push", "open_pr"]
+timeout = 900
+
+[[repos."owner/repo".artifact_caches]]
+name = "native"
+from_repo = true
+build_on_miss = true
+max_entries_per_repo = 8
+```
+
+Bootstrap steps also accept `recipe` instead of `command`. A repo recipe may declare `when_files`; gate recipes may also use `when_package_json_script`. Cache recipes are unconditional, and repo-backed caches do not use image seeds.
+
+Robomp resolves selected recipes from the forge's default branch before checkout; missing or invalid definitions stop the task. Unselected recipes never run. Check stages, timeouts, cache quotas and locations, and toolchain provisioning stay under operator control. Changes to `.omp/robo/` trigger the same PR refusal as prompt changes, even when repo prompts are disabled. The checkout still supplies the code a recipe runs, so PR workspaces must stay isolated and cannot publish artifact caches. The recipe and output definition are part of the artifact key; existing entries use the old key and rebuild on a miss.
+
 ## Prompt & taxonomy customization
 
 **Tier 1 — additive.** `prompts/fragments/<name>.md` is exposed to every template as `{{custom.<name>}}` (inline overrides: `[prompts] fragments = { name = "…" }`). `<dir>/<template>.append.md` appends to a bundled template.
