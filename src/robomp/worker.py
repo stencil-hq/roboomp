@@ -918,7 +918,7 @@ async def run_task(
 ) -> str | None:
     """Async wrapper that runs the synchronous RPC driver on a worker thread."""
     review_mode = _is_pr_head_checkout(task_kind, inputs.workspace)
-    repo_profile = inputs.settings.for_repo(inputs.repo.full_name)
+    repo_profile = _task_profile(inputs)
     if repo_profile.load_repo_prompt_fragments:
         fragments = await inputs.github.get_repo_prompt_fragments(inputs.repo.full_name)
         if fragments:
@@ -1004,6 +1004,10 @@ def _is_pr_head_checkout(task_kind: str, workspace: Workspace) -> bool:
     return task_kind == "review_pr" or workspace.branch.startswith("review/pr-")
 
 
+def _task_profile(inputs: TaskInputs) -> RepoProfile:
+    return inputs.workspace.profile or inputs.settings.for_repo(inputs.repo.full_name)
+
+
 def _capture_artifact_caches(inputs: TaskInputs) -> None:
     """Best-effort: store the workspace's fresh build outputs under their keys.
     Runs after a successful task on a worker thread, once per configured
@@ -1013,7 +1017,7 @@ def _capture_artifact_caches(inputs: TaskInputs) -> None:
     cache = inputs.artifact_cache
     if cache is None:
         return
-    profile = inputs.settings.for_repo(inputs.repo.full_name)
+    profile = _task_profile(inputs)
     if not profile.artifact_caches:
         return
     workspace = inputs.workspace

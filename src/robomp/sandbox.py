@@ -100,6 +100,7 @@ class Workspace:
     branch: str
     repo_full_name: str
     issue_number: int | str
+    profile: RepoProfile | None = None
 
     @property
     def repro_dir(self) -> Path:
@@ -1006,6 +1007,7 @@ class SandboxManager:
         author_name: str,
         author_email: str,
         slot_uid: int | None = None,
+        profile: RepoProfile | None = None,
     ) -> Workspace:
         """Create or resume a per-issue worktree."""
         with self._repo_lock(repo):
@@ -1019,7 +1021,7 @@ class SandboxManager:
             artifacts_dir = ws_root / "artifacts"
             for path in (ws_root, session_dir, context_dir, context_dir / "repro", artifacts_dir):
                 path.mkdir(parents=True, exist_ok=True)
-            profile = self._profile(repo)
+            profile = profile if profile is not None else self._profile(repo)
             slot_group = self._slot_group
 
             branch = (
@@ -1141,6 +1143,7 @@ class SandboxManager:
                 branch=branch,
                 repo_full_name=repo,
                 issue_number=number,
+                profile=profile,
             )
             # Populate independent artifact copies after workspace ownership is set.
             self._populate_artifact_caches(workspace, profile=profile, slot_uid=slot_uid)
@@ -1156,6 +1159,7 @@ class SandboxManager:
         author_name: str,
         author_email: str,
         slot_uid: int | None = None,
+        profile: RepoProfile | None = None,
     ) -> Workspace:
         """Create or reset the repository's reusable main-branch release worktree."""
         with self._repo_lock(repo):
@@ -1173,7 +1177,7 @@ class SandboxManager:
             artifacts_dir = ws_root / "artifacts"
             for path in (ws_root, session_dir, context_dir, context_dir / "repro", artifacts_dir):
                 path.mkdir(parents=True, exist_ok=True)
-            profile = self._profile(repo)
+            profile = profile if profile is not None else self._profile(repo)
             slot_group = self._slot_group
 
             detach = ["git", "checkout", "--detach"]
@@ -1222,6 +1226,7 @@ class SandboxManager:
                 branch=default_branch,
                 repo_full_name=repo,
                 issue_number="release",
+                profile=profile,
             )
             self._populate_artifact_caches(workspace, profile=profile, slot_uid=slot_uid)
             return workspace

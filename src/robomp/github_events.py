@@ -237,7 +237,7 @@ def route(
     resolve_issue_from_pr: PrIssueResolver = None,
     pr_review_enabled: bool = True,
     pr_review_skip_bots: frozenset[str] = frozenset(),
-    protect_repo_prompt_fragments: bool = False,
+    protect_repo_config: bool = False,
     release_sentinel_enabled: bool = False,
     release_commit_prefix: str = "chore: bump version to ",
 ) -> RouteDecision:
@@ -398,10 +398,9 @@ def route(
         )
 
     if event_type == "pull_request" and (
-        action in ("opened", "reopened", "ready_for_review")
-        or (protect_repo_prompt_fragments and action == "synchronize")
+        action in ("opened", "reopened", "ready_for_review") or (protect_repo_config and action == "synchronize")
     ):
-        if not pr_review_enabled and not protect_repo_prompt_fragments:
+        if not pr_review_enabled and not protect_repo_config:
             return RouteDecision("skip", None, repo, None, "PR review disabled")
         pr = payload.get("pull_request") or {}
         return _pr_review_pr(

@@ -34,6 +34,7 @@ from robomp.manual_triage import (
     parse_issue_ref,
 )
 from robomp.provision import provision_all
+from robomp.repo_build import resolve_repo_build
 from robomp.repo_config import FileConfig, GatewayConfig, ManifestSet, RepoProfile, load_file_config
 from robomp.sandbox import GitTransport, SandboxManager
 from robomp.server import _build_github_and_transport, create_app
@@ -382,7 +383,7 @@ def cache_group() -> None:
 
 
 def _has_buildable_caches(profile: RepoProfile) -> bool:
-    return any(spec.build_command for spec in profile.artifact_caches)
+    return any(spec.from_repo or spec.build_command for spec in profile.artifact_caches)
 
 
 async def _warm_repo(
@@ -397,8 +398,10 @@ async def _warm_repo(
 ) -> list[dict[str, Any]]:
     """Check out `origin/<default>` in the repo's release worktree, bootstrap it, build missing caches."""
     repo_info = await github.get_repo(repo)
+    profile = await resolve_repo_build(github, repo, cfg.for_repo(repo))
     workspace = await asyncio.to_thread(
         sandbox.ensure_release_workspace,
+        profile=profile,
         repo=repo,
         clone_url=repo_info.clone_url,
         default_branch=repo_info.default_branch,
@@ -417,7 +420,7 @@ async def _warm_repo(
         author_name=cfg.resolved_author_name,
         author_email=cfg.git_author_email,
         settings=cfg,
-        repo_profile=cfg.for_repo(repo),
+        repo_profile=profile,
         release=ReleaseToolContext(
             repo=repo,
             tag="_cache-warm",
@@ -635,6 +638,8 @@ def config_group() -> None:
 
 
 def _missing_executable(command: tuple[str, ...]) -> str | None:
+    if not command:
+        return None  # The recipe is resolved online from the forge.
     exe = command[0]
     return None if shutil.which(exe) is not None else exe
 

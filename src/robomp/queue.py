@@ -485,7 +485,7 @@ class WorkerPool:
                 )
         elif event == "pull_request" and (
             action in ("opened", "reopened", "ready_for_review", "labeled")
-            or (action == "synchronize" and self.settings.for_repo(row.repo or "").load_repo_prompt_fragments)
+            or (action == "synchronize" and self.settings.for_repo(row.repo or "").protects_repo_config)
         ):
             await tasks.review_pr(
                 settings=self.settings,

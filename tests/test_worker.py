@@ -155,6 +155,7 @@ def _make_inputs(
         session_dir=session_dir,
         repo_dir=repo_dir,
         branch="robomp/issue-1",
+        profile=None,
     )
     repo = SimpleNamespace(full_name="acme/widgets", owner="acme", name="widgets")
     issue = SimpleNamespace(repo="acme/widgets", number=1, title="bug")
@@ -1192,6 +1193,7 @@ def _make_capture_inputs(
         branch=inputs.workspace.branch,
         workspace_key="acme__widgets__1",
         repo_full_name="acme/widgets",
+        profile=profile,
     )
     if with_native_artifacts:
         native_dir = ws.repo_dir / "packages" / "natives" / "native"
@@ -1201,7 +1203,7 @@ def _make_capture_inputs(
         (native_dir / "index.js").write_text("")
         (native_dir / "embedded-addon.js").write_text("")
     return worker.TaskInputs(
-        settings=SimpleNamespace(for_repo=lambda _repo: profile),  # type: ignore[arg-type]
+        settings=settings,
         db=inputs.db,
         github=inputs.github,
         git_transport=inputs.git_transport,

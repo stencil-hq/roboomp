@@ -39,6 +39,9 @@ class GitHubBackend(Protocol):
     async def get_repo_prompt_fragments(self, repo: str) -> dict[str, str]:
         """Read `.omp/robo/*.md` from the forge's default branch."""
 
+    async def get_repo_build_config(self, repo: str) -> str | None:
+        """Read `.omp/robo/build.toml` from the forge's default branch, if present."""
+
     async def list_workflow_runs(self, repo: str, *, head_sha: str) -> list[WorkflowRunInfo]: ...
     async def list_workflow_jobs(self, repo: str, run_id: int) -> list[WorkflowJobInfo]: ...
     async def get_job_log_tail(self, repo: str, job_id: int, *, tail_lines: int = 200) -> str: ...

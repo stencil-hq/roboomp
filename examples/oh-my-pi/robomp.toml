@@ -6,8 +6,8 @@
 # (Bun via mise, the rustup launcher) at boot, and `robomp cache warm` /
 # `build_on_miss` produce the omp-natives addon.
 #
-# This manifest configures toolchains, caches, gates, labels, and the release
-# sentinel. Prompt fragments live in the target repo under .omp/robo/.
+# This manifest selects toolchains, cache limits, required checks, labels, and
+# the release sentinel. Build recipes and prompt fragments live in .omp/robo/.
 #
 # Bot identity, credentials and the forge mode stay in env (`ROBOMP_*`) or in
 # the [bot] / [github] tables of your deployment's own robomp.toml.
@@ -27,38 +27,29 @@ token_env = "ROBOMP_GATEWAY_TOKEN"
 [release]
 enabled = false
 
-# `builtin:node-bun` supplies Bun 1.4.5 (with a `node` → bun fallback shim), a
-# copyfile `.bunfig.toml` install backend for slot users, `bun install
-# --frozen-lockfile --ignore-scripts` bootstrap, the workspace-private
-# BUN_INSTALL_CACHE_DIR, `node_modules` reclaim, and the `bun run fix` /
-# `bun run check` / `bun run test` gates (fix amends HEAD; check guards every
-# push / PR / retag; the full test suite gates opening a PR). Only oh-my-pi's
-# Rust extras are layered on top.
+# `builtin:node-bun` supplies Bun, the node shim, and workspace-local install
+# caches. This profile selects oh-my-pi's own bootstrap and check recipes.
 [profiles.oh-my-pi]
 extends = "builtin:node-bun"
 
-# The preset's gates, restated because a list replaces the inherited one
-# wholesale: oh-my-pi's full `bun run test` suite needs a 60-minute budget.
+# Full tests gate PR creation with a 60-minute budget.
 [[profiles.oh-my-pi.gates]]
 name = "fix"
-command = ["bun", "run", "fix"]
+recipe = "fix"
 mutates = true
 on = ["push", "open_pr", "retag"]
-when_package_json_script = "fix"
 timeout = 600
 
 [[profiles.oh-my-pi.gates]]
 name = "check"
-command = ["bun", "run", "check"]
+recipe = "check"
 on = ["push", "open_pr", "retag"]
-when_package_json_script = "check"
 timeout = 900
 
 [[profiles.oh-my-pi.gates]]
 name = "test"
-command = ["bun", "run", "test"]
+recipe = "test"
 on = ["open_pr"]
-when_package_json_script = "test"
 timeout = 3600
 
 # Rustup launcher only: the real toolchain is fetched lazily into RUSTUP_HOME
@@ -69,6 +60,11 @@ rustup = true
 [profiles.oh-my-pi.workspace]
 # OMP_NATIVE_CARGO_PROFILE selects the `ci` cargo profile for the natives build.
 env = { CARGO_TERM_COLOR = "never", OMP_NATIVE_CARGO_PROFILE = "ci" }
+
+[[profiles.oh-my-pi.workspace.bootstrap]]
+name = "bun-install"
+recipe = "bun-install"
+timeout = 600
 
 # Cargo registry/target and the rustup toolchain are safe to share across slots
 # (cargo and rustup lock them; provisioned group-writable under /data/cache).
@@ -87,22 +83,13 @@ name = "rustup"
 path = "/data/cache/rustup"
 env = "RUSTUP_HOME"
 
-# omp-natives napi addon, keyed by every input the native build reads: all
-# workspace crates (omp-natives transitively depends on omp-ast/pi-iso/pi-shell),
-# the workspace Cargo manifest + lock, the toolchain pin, and the natives
-# package itself (build script, scripts/*, package.json napi config). A miss
-# builds it in the checkout (`--ignore-scripts` keeps bun install from doing
-# so), then stores the output for every later workspace on the same key.
+# Build the native addon on cache misses; Bun bootstrap does not run scripts.
 [[profiles.oh-my-pi.artifact_caches]]
 name = "omp-natives"
-key_paths = ["crates", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "packages/natives"]
-output_dir = "packages/natives/native"
-required_globs = ["pi_natives.*.node"]
-required_files = ["index.d.ts", "index.js", "embedded-addon.js"]
+from_repo = true
 include_target_triple = true
 max_entries_per_repo = 8
 max_bytes = 4294967296
-build_command = ["bun", "--cwd=packages/natives", "run", "build"]
 build_timeout = 1800
 build_on_miss = true
 

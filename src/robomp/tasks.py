@@ -13,7 +13,7 @@ from robomp.db import Database, IssueRow, IssueState, issue_key
 from robomp.git_ops import rev_parse_head
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import (
-    REPO_PROMPT_DIRECTORY,
+    REPO_CONFIG_DIRECTORY,
     CommentInfo,
     GitHubError,
     IssueInfo,
@@ -23,7 +23,8 @@ from robomp.github_client import (
     parse_issue_payload,
 )
 from robomp.github_events import RouteDecision
-from robomp.sandbox import GitTransport, SandboxManager
+from robomp.repo_build import resolve_repo_build
+from robomp.sandbox import GitTransport, SandboxManager, Workspace
 from robomp.worker import DirectiveInfo, ReleaseTaskContext, TaskInputs, ThreadMessage, run_task
 
 log = logging.getLogger(__name__)
@@ -65,6 +66,16 @@ async def _run_workspace_op(func: Callable[..., _T], /, **kwargs: object) -> _T:
                 exc_info=inner.exception(),
             )
         raise
+
+
+async def _prepare_workspace(
+    prepare: Callable[..., Workspace], *, settings: Settings, github: GitHubBackend, repo: str, **kwargs: object
+) -> Workspace:
+    profile = settings.for_repo(repo)
+    if not profile.uses_repo_build:
+        return await _run_workspace_op(prepare, repo=repo, **kwargs)
+    profile = await resolve_repo_build(github, repo, profile)
+    return await _run_workspace_op(prepare, repo=repo, profile=profile, **kwargs)
 
 
 def _comment_from_payload(payload: Mapping[str, Any]) -> CommentInfo:
@@ -468,8 +479,10 @@ async def handle_release_ci(
             )
         else:
             repo_info = await github.get_repo(repo_full)
-        workspace = await _run_workspace_op(
+        workspace = await _prepare_workspace(
             sandbox.ensure_release_workspace,
+            settings=settings,
+            github=github,
             repo=repo_full,
             clone_url=repo_info.clone_url,
             default_branch=default_branch,
@@ -581,8 +594,10 @@ async def triage_issue(
                 log.warning("stale primary label removal failed", extra={"key": key, "err": str(exc)})
     db.upsert_issue(key=key, repo=repo.full_name, number=issue.number, state="reproducing")
     clone_url = repo.clone_url
-    workspace = await _run_workspace_op(
+    workspace = await _prepare_workspace(
         sandbox.ensure_workspace,
+        settings=settings,
+        github=github,
         repo=repo.full_name,
         number=issue.number,
         title=issue.title,
@@ -616,17 +631,17 @@ async def triage_issue(
     await run_task(task_kind="triage_issue", inputs=inputs)
 
 
-async def _reject_repo_prompt_changes(github: GitHubBackend, repo: str, pr_number: int) -> bool:
+async def _reject_repo_config_changes(github: GitHubBackend, repo: str, pr_number: int) -> bool:
     """Refuse before checkout; failures to check the diff must not start an agent."""
-    directory_prefix = f"{REPO_PROMPT_DIRECTORY}/"
+    directory_prefix = f"{REPO_CONFIG_DIRECTORY}/"
 
     def is_protected(path: str) -> bool:
-        return path == REPO_PROMPT_DIRECTORY or path.startswith(directory_prefix)
+        return path == REPO_CONFIG_DIRECTORY or path.startswith(directory_prefix)
 
     files = await github.list_pr_files(repo, pr_number)
     for file in files:
         if is_protected(file.path) or (file.status == "renamed" and is_protected(file.previous_path)):
-            log.info("skip: PR changes prompt fragments", extra={"repo": repo, "pr": pr_number})
+            log.info("skip: PR changes Robomp policy", extra={"repo": repo, "pr": pr_number})
             await github.add_reaction(repo, subject="issue", subject_id=pr_number, content="-1")
             return True
 
@@ -656,7 +671,7 @@ async def review_pr(
         log.info("skip: review_pr missing repo/number")
         return
     profile = settings.for_repo(repo_full)
-    if profile.load_repo_prompt_fragments and await _reject_repo_prompt_changes(github, repo_full, pr_number):
+    if profile.protects_repo_config and await _reject_repo_config_changes(github, repo_full, pr_number):
         return
     if not profile.pr_review.enabled or payload.get("action") == "synchronize":
         return
@@ -681,8 +696,10 @@ async def review_pr(
         )
 
     db.upsert_issue(key=key, repo=repo.full_name, number=pr_number, state="reviewing", pr_number=pr_number)
-    workspace = await _run_workspace_op(
+    workspace = await _prepare_workspace(
         sandbox.ensure_workspace,
+        settings=settings,
+        github=github,
         repo=repo.full_name,
         number=pr_number,
         title=issue.title,
@@ -750,8 +767,10 @@ async def handle_comment(
         # first and executes the directive in the same RPC turn.
         log.info("directive bootstrap", extra={"key": key, "author": directive.author})
         db.upsert_issue(key=key, repo=repo.full_name, number=issue.number, state="reproducing")
-        workspace = await _run_workspace_op(
+        workspace = await _prepare_workspace(
             sandbox.ensure_workspace,
+            settings=settings,
+            github=github,
             repo=repo.full_name,
             number=issue.number,
             title=issue.title,
@@ -808,8 +827,10 @@ async def handle_comment(
         log.info("directive reopen", extra={"key": key, "from_state": existing.state, "author": directive.author})
         await _run_workspace_op(sandbox.remove_workspace, repo=repo.full_name, number=issue.number)
         db.upsert_issue(key=key, repo=repo.full_name, number=issue.number, state="reproducing")
-        workspace = await _run_workspace_op(
+        workspace = await _prepare_workspace(
             sandbox.ensure_workspace,
+            settings=settings,
+            github=github,
             repo=repo.full_name,
             number=issue.number,
             title=issue.title,
@@ -844,8 +865,10 @@ async def handle_comment(
         await run_task(task_kind="handle_comment", inputs=inputs, comment=comment, directive=directive)
         return
 
-    workspace = await _run_workspace_op(
+    workspace = await _prepare_workspace(
         sandbox.ensure_workspace,
+        settings=settings,
+        github=github,
         repo=repo.full_name,
         number=issue.number,
         title=issue.title,
@@ -895,7 +918,7 @@ async def handle_review(
     if not repo_full:
         log.info("skip: review without repo")
         return
-    if settings.for_repo(repo_full).load_repo_prompt_fragments and await _reject_repo_prompt_changes(
+    if settings.for_repo(repo_full).protects_repo_config and await _reject_repo_config_changes(
         github, repo_full, pr_number
     ):
         return
@@ -923,8 +946,10 @@ async def handle_review(
         log.warning("review fetch failed", extra={"err": str(exc)})
         return
     clone_url = repo.clone_url
-    workspace = await _run_workspace_op(
+    workspace = await _prepare_workspace(
         sandbox.ensure_workspace,
+        settings=settings,
+        github=github,
         repo=repo.full_name,
         number=issue.number,
         title=issue.title,
@@ -1001,7 +1026,7 @@ async def handle_pr_conversation(
     if not repo_full or not isinstance(pr_number, int):
         log.info("skip: pr-conversation missing repo/number")
         return
-    if settings.for_repo(repo_full).load_repo_prompt_fragments and await _reject_repo_prompt_changes(
+    if settings.for_repo(repo_full).protects_repo_config and await _reject_repo_config_changes(
         github, repo_full, pr_number
     ):
         return
@@ -1076,8 +1101,10 @@ async def handle_pr_conversation(
         if existing_branch is None and not (directive and issue_row.state == "reproducing"):
             log.info("skip: pr-conversation PR missing branch mapping", extra={"repo": repo_full, "pr": pr_number})
             return
-    workspace = await _run_workspace_op(
+    workspace = await _prepare_workspace(
         sandbox.ensure_workspace,
+        settings=settings,
+        github=github,
         repo=repo.full_name,
         number=issue.number,
         title=issue.title,

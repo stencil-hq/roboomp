@@ -451,7 +451,7 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
             maintainers=cfg.maintainers_for_repo(repo_full) if repo_full else cfg.maintainer_logins,
             reviewer_bots=cfg.reviewer_bots_for_repo(repo_full) if repo_full else cfg.reviewer_bots,
             pr_review_enabled=repo_profile.pr_review.enabled,
-            protect_repo_prompt_fragments=repo_profile.load_repo_prompt_fragments,
+            protect_repo_config=repo_profile.protects_repo_config,
             pr_review_skip_bots=frozenset(
                 github_events._normalize_bot_login(login) for login in repo_profile.pr_review.skip_bots
             ),

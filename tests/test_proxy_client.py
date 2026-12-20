@@ -241,6 +241,24 @@ async def test_repo_prompt_fragments_use_default_branch_blobs(proxy_settings: Se
     assert error.value.status == 403
 
 
+@pytest.mark.parametrize("entry_type", ["file", "symlink"])
+async def test_repo_build_config_uses_the_default_branch_blob(proxy_settings: Settings, entry_type: str) -> None:
+    app = create_proxy_app(proxy_settings)
+    text = '[recipes.test]\ncommand = ["just", "test"]\n'
+
+    def forge(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/octo/widget/contents/.omp/robo":
+            assert not request.url.query
+            return httpx.Response(200, json=[{"name": "build.toml", "type": entry_type, "sha": "a" * 40}])
+        assert entry_type == "file"
+        assert request.url.path == f"/repos/octo/widget/git/blobs/{'a' * 40}"
+        return httpx.Response(200, json={"encoding": "base64", "content": base64.b64encode(text.encode()).decode()})
+
+    _attach_gh(app, forge)
+    client = GitHubProxyClient(base_url="http://proxy.test", hmac_key=_HMAC, transport=httpx.ASGITransport(app=app))
+    assert await client.get_repo_build_config("octo/widget") == (text if entry_type == "file" else None)
+
+
 @pytest.fixture
 def round_trip_app(proxy_settings: Settings):
     """A proxy app whose GitHub-side `app.state.github` answers every GH

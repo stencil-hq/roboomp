@@ -196,7 +196,7 @@ async def test_dispatch_pr_synchronize_is_noop(
 @pytest.mark.parametrize(
     ("event_type", "action", "file", "reject"),
     [
-        ("pull_request", "opened", {"filename": ".omp/robo/philosophy.md", "status": "modified"}, True),
+        ("pull_request", "opened", {"filename": ".omp/robo/build.toml", "status": "modified"}, True),
         (
             "pull_request",
             "synchronize",
@@ -209,7 +209,7 @@ async def test_dispatch_pr_synchronize_is_noop(
         ("pull_request", "opened", None, False),
     ],
 )
-async def test_dispatch_refuses_prompt_changes_before_checkout(
+async def test_dispatch_refuses_repo_policy_changes_before_checkout(
     tmp_path: Path,
     env: dict[str, str],
     db: Database,
@@ -219,7 +219,7 @@ async def test_dispatch_refuses_prompt_changes_before_checkout(
     reject: bool,
 ) -> None:
     manifest = tmp_path / "robomp.toml"
-    manifest.write_text('[repos."octo/widget".prompts]\nfrom_default_branch = true\n', encoding="utf-8")
+    manifest.write_text('[[repos."octo/widget".gates]]\nname = "test"\nrecipe = "test"\n', encoding="utf-8")
     settings = load_settings(manifest)
     reactions: list[str] = []
 
