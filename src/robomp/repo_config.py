@@ -462,6 +462,24 @@ class PrTemplateConfig(_Frozen):
     branch_prefix: str = Field("farm", pattern=_SLUG_PATTERN)
 
 
+class MediaConfig(_Frozen):
+    """`[media]`: where images that bot-authored PR and comment bodies embed are published.
+
+    Worktree images referenced from a body are committed, content-addressed, to
+    `branch` (an orphan branch the bot creates on first use) and linked by commit.
+    """
+
+    branch: str = Field("robomp-assets", pattern=r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+    max_image_bytes: int = Field(8 * 1024**2, gt=0)
+
+    @field_validator("branch")
+    @classmethod
+    def _plain_branch(cls, value: str) -> str:
+        if ".." in value or value.endswith(("/", ".lock")) or "//" in value:
+            raise ValueError(f"media.branch is not a valid branch name: {value!r}")
+        return value
+
+
 class ReleaseConfig(_Frozen):
     enabled: bool = False
     commit_prefix: str = "chore: bump version to "
@@ -526,6 +544,7 @@ class RepoProfile(_Frozen):
     pr_review: PrReviewConfig = Field(default_factory=PrReviewConfig)
     pr_template: PrTemplateConfig = Field(default_factory=PrTemplateConfig)
     release: ReleaseConfig = Field(default_factory=ReleaseConfig)
+    media: MediaConfig = Field(default_factory=MediaConfig)
 
     @model_validator(mode="after")
     def _unique_names(self) -> RepoProfile:
@@ -561,6 +580,7 @@ class PolicyOverrides(_Frozen):
     pr_review: PrReviewConfig | None = None
     pr_template: PrTemplateConfig | None = None
     release: ReleaseConfig | None = None
+    media: MediaConfig | None = None
     toolchains: ToolchainConfig | None = None
     agent: AgentOverrides | None = None
     maintainers: tuple[str, ...] | None = None
@@ -876,6 +896,7 @@ class FileConfig(PolicyOverrides):
             pr_review=_merge_section(layers, "pr_review", PrReviewConfig),
             pr_template=_merge_section(layers, "pr_template", PrTemplateConfig),
             release=_merge_section(layers, "release", ReleaseConfig),
+            media=_merge_section(layers, "media", MediaConfig),
         )
 
     def flat_env_defaults(self) -> dict[str, Any]:
