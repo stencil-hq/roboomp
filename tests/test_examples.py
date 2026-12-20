@@ -62,7 +62,7 @@ def _omp_profile() -> RepoProfile:
 
 
 def test_reference_examples_are_shipped() -> None:
-    assert {path.parent.name for path in EXAMPLE_CONFIGS} >= {"oh-my-pi", "python-uv", "rust-cargo"}
+    assert {path.parent.name for path in EXAMPLE_CONFIGS} >= {"oh-my-pi", "python-uv", "rust-cargo", "tern"}
 
 
 @pytest.mark.parametrize("path", EXAMPLE_CONFIGS, ids=lambda path: path.parent.name)
@@ -283,3 +283,133 @@ def test_oh_my_pi_open_pr_tool_description_names_full_gate_chain() -> None:
     assert "bun run fix" in description
     assert "bun run check" in description
     assert "bun run test" in description
+
+
+TERN_DIR = EXAMPLES_DIR / "tern"
+TERN_REPO = "stencil-hq/tern"
+
+
+def _tern_profile() -> RepoProfile:
+    return load_file_config(TERN_DIR / "robomp.toml").resolve_repo(TERN_REPO)
+
+
+def test_tern_example_is_discovered_by_generic_validation() -> None:
+    assert TERN_DIR / "robomp.toml" in EXAMPLE_CONFIGS
+
+
+def test_tern_profile_inherits_rust_cargo_and_layers_workspace_gates() -> None:
+    profile = _tern_profile()
+
+    assert profile.toolchains.rustup
+    assert set(profile.toolchains.tools) >= {"just", "bun", "uv", "go", "cargo-nextest", "jq"}
+    assert profile.toolchains.append_shims == {"node": "bun"}
+    assert 'backend = "copyfile"' in profile.workspace.home_files[".bunfig.toml"]
+    assert {cache.env for cache in profile.workspace.shared_caches} >= {
+        "CARGO_HOME",
+        "CARGO_TARGET_DIR",
+        "RUSTUP_HOME",
+        "UV_CACHE_DIR",
+        "GOMODCACHE",
+        "GOCACHE",
+    }
+    assert "BUN_INSTALL_CACHE_DIR" in {cache.env for cache in profile.workspace.private_caches}
+
+    bootstrap = {step.name: step for step in profile.workspace.bootstrap}
+    assert bootstrap["bun-install"].command == ("bun", "install", "--frozen-lockfile", "--ignore-scripts")
+    assert bootstrap["fetch-assets"].command == ("just", "assets", "lib", "app", "tools/oracle/native")
+
+    gates = {gate.name: gate for gate in profile.gates}
+    assert gates["fmt"].command == ("just", "fmt") and gates["fmt"].mutates
+    assert gates["fmt-check"].command == ("just", "fmt-check") and not gates["fmt-check"].mutates
+    assert gates["boundary"].command == ("just", "boundary")
+    assert gates["css-ts-lint"].command == ("bun", "run", "lint")
+    assert gates["css-ts-lint"].when_package_json_script == "lint"
+    assert gates["clippy"].command == ("just", "clippy")
+    assert gates["test"].command == ("just", "test")
+    assert gates["test"].on == ("open_pr",)
+    every_stage = ["fmt", "fmt-check", "boundary", "css-ts-lint", "clippy"]
+    for stage in ("push", "retag"):
+        assert [gate.name for gate in profile.gates_for_stage(stage)] == every_stage
+    assert [gate.name for gate in profile.gates_for_stage("open_pr")] == [*every_stage, "test"]
+
+    assert profile.triage.area_labels
+    assert profile.triage.platform_labels
+    assert {"agent", "gpu"} <= set(profile.triage.custom_dimensions)
+
+    assert not profile.release.enabled
+    assert profile.release.commit_prefix == "docs(tern): cut the "
+    assert profile.release.tag_prefix == "v"
+
+
+def test_tern_prompts_render_philosophy_triage_review_and_release() -> None:
+    profile = _tern_profile()
+    repo = _Repo(full_name=TERN_REPO)
+    issue = _Issue(repo=TERN_REPO)
+    triage = persona.system_append(
+        repo=repo, issue=issue, workspace=_Workspace(), bot_login="tern-bot", profile=profile
+    )
+    review_system = persona.system_append_pr_review(
+        repo=repo,
+        issue=_Issue(repo=TERN_REPO, is_pull_request=True),
+        workspace=_Workspace(),
+        bot_login="tern-bot",
+        profile=profile,
+    )
+    kickoff = persona.kickoff_pr_review(
+        repo=repo,
+        pr=_Pr(head_repo="alice/tern", html_url="https://github.com/stencil-hq/tern/pull/99"),
+        workspace=_Workspace(),
+        profile=profile,
+    )
+    release = ReleaseTaskContext(
+        tag="v1.0.0",
+        version="1.0.0",
+        round=1,
+        max_rounds=profile.release.max_rounds,
+        head_sha="a" * 40,
+        default_branch="main",
+        failures_text="## CI / macos-test (failure)",
+        run_urls=(),
+    )
+    release_out = persona.system_append_release(
+        repo=repo,
+        release=release,
+        workspace=_Workspace(branch="main"),
+        release_commit_prefix=profile.release.commit_prefix,
+        profile=profile,
+    )
+
+    assert "# Repository philosophy & things to avoid" in triage
+    assert "# Repository philosophy & things to avoid" in review_system
+    assert "app/tern/CHANGELOG.md" in triage
+    review = review_system + kickoff
+    assert "parking_lot" in review
+    assert "stencil_thread" in review
+    assert "macos-test" in release_out
+    assert "just clippy" in release_out
+
+
+def test_tern_compose_and_dockerfile() -> None:
+    dockerfile = TERN_DIR / "Dockerfile"
+    assert dockerfile.is_file()
+    assert "FROM ghcr.io/can1357/robomp:dev" in dockerfile.read_text(encoding="utf-8")
+
+    compose = yaml.safe_load((TERN_DIR / "compose.yml").read_text(encoding="utf-8"))
+    services = compose["services"]
+    robomp, proxy = services["robomp"], services["gh-proxy"]
+
+    assert proxy["image"] == "ghcr.io/can1357/robomp:latest"
+    assert robomp["depends_on"]["gh-proxy"]["condition"] == "service_healthy"
+    for service in (robomp, proxy):
+        assert "healthcheck" in service
+        for volume in service.get("volumes", []):
+            source, _, rest = volume.partition(":")
+            target = rest.split(":", 1)[0]
+            assert not (source in {".", "./"} and target == "/config"), volume
+            assert source not in {".", "./"}, volume
+            if source.startswith("./"):
+                assert (TERN_DIR / source).exists(), volume
+    for name, service in services.items():
+        env = service.get("environment") or {}
+        has_token = "GITHUB_TOKEN" in (env if isinstance(env, dict) else [e.split("=", 1)[0] for e in env])
+        assert has_token == (name == "gh-proxy"), name

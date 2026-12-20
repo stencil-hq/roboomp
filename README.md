@@ -230,6 +230,7 @@ Taxonomy:
 - `examples/python-uv/` — extends `builtin:python-uv` (uv + ruff + pytest).
 - `examples/rust-cargo/` — extends `builtin:rust-cargo` (cargo fmt / clippy / test).
 - `examples/oh-my-pi/` — full monorepo setup on the `:dev` image: Bun + Rust natives via `[toolchains]`, artifact caches with `build_on_miss`, `philosophy` / things-to-avoid and other prompt fragments, and a zero-Dockerfile `compose.yml`.
+- `examples/tern/` — `stencil-hq/tern` native GPU UI workspace: Rust 2024 nightly via `rustup` + `just` gates (fmt / boundary / clippy / test), Bun CSS/TS lint, `uv`, Go SDK, a thin `Dockerfile` adding the Mesa headless GPU layer over `:dev`, and philosophy / review rules distilled from the maintainer's prompt history.
 
 Copy the example into `./config/` (or its `[profiles.*]` block into your `robomp.toml`) and point `[repos."owner/repo"]` at it.
 

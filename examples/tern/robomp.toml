@@ -1,0 +1,213 @@
+# Reference robomp manifest for Tern (https://github.com/stencil-hq/tern): a
+# native, GPU-rendered agent workspace written in Rust. One Rust 2024 cargo
+# workspace (`lib/*` reusable `stencil-*` crates, `app/*` app crates) pinned to
+# a nightly by `rust-toolchain.toml`, plus SDKs (`sdk/{rust,python,go,
+# typescript}`), the Bun-driven CSS/TS lint tooling under `tools/`, and an
+# mdBook under `docs/`. Tern owns its whole stack (retained DOM, CSS engine,
+# text shaping, wgpu renderer): no Electron, Tauri, or bundled Chromium.
+#
+# Run it with ./compose.yml, which builds ./Dockerfile: a thin layer over
+# `ghcr.io/can1357/robomp:dev` adding only the Mesa software-GPU, Wayland,
+# font and linker packages headless `just test` needs. `robomp provision`
+# installs every language toolchain declared below at boot.
+#
+# Everything Tern-specific lives here declaratively: toolchains, caches,
+# bootstrap, gates (the repo's own `just` / `bun run` recipes, identical to
+# CI), the issue/PR label taxonomy, the release sentinel, and the prompt
+# fragments under ./prompts (shared design philosophy reaches issue
+# triage/fix AND PR review).
+#
+# Bot identity, credentials and the forge mode stay in env (`ROBOMP_*`) or in
+# the [bot] / [github] tables of your deployment's own robomp.toml.
+
+# Model gateway the agents talk to, rendered into omp's models.yml at boot.
+# `omp-gateway` speaks omp's pi-native transport; the token is forwarded to
+# agents by NAME from the container env (set ROBOMP_GATEWAY_TOKEN in .env).
+# host.docker.internal resolves to the Docker host via compose's extra_hosts.
+# Drop this table to have agents call providers directly (ANTHROPIC_API_KEY,
+# ...), or point `type` / `url` at another gateway mode.
+[gateway]
+type = "omp-gateway"
+url = "http://host.docker.internal:4000"
+token_env = "ROBOMP_GATEWAY_TOKEN"
+# providers = ["anthropic", "openai-codex"]   # default: derived from configured models
+
+# Release sentinel stays off for any repo not opted in below.
+[release]
+enabled = false
+
+# `builtin:rust-cargo` supplies the rustup launcher, the shared cargo/rustup
+# caches and `CARGO_TERM_COLOR = "never"`. Its plain-cargo gates are replaced
+# wholesale by Tern's `just` recipes below (gate and cache lists replace the
+# inherited ones, so the cargo caches are restated next to the uv/go ones).
+[profiles.tern]
+extends = "builtin:rust-cargo"
+prompts_dir = "./prompts"
+
+# rustup is a launcher only: the pinned nightly from `rust-toolchain.toml` is
+# fetched lazily into the shared RUSTUP_HOME on first cargo invocation.
+# Bun drives the CSS/TS lint tooling and the TypeScript SDK (`node` falls back
+# to bun only when no real node is on PATH); uv the Python SDK; go the Go SDK;
+# just every gate; cargo-nextest `just test`; jq the asset/oracle scripts.
+[profiles.tern.toolchains]
+rustup = true
+tools = { just = "latest", bun = "1.4.5", uv = "latest", go = "1.26.0", "cargo-nextest" = "latest", jq = "latest" }
+append_shims = { node = "bun" }
+
+[profiles.tern.workspace]
+reclaim_dirs = ["node_modules", ".venv"]
+reclaim_max_depth = 4
+
+# Lint tooling deps; `--ignore-scripts` keeps postinstall hooks from running
+# repo code before the agent session starts.
+[[profiles.tern.workspace.bootstrap]]
+name = "bun-install"
+command = ["bun", "install", "--frozen-lockfile", "--ignore-scripts"]
+when_files = ["package.json", "bun.lock"]
+timeout = 300
+best_effort = true
+
+# Test fixtures (fonts, images, oracle snapshots) live on the asset CDN, not in
+# git; `just test` fails without them.
+[[profiles.tern.workspace.bootstrap]]
+name = "fetch-assets"
+command = ["just", "assets", "lib", "app", "tools/oracle/native"]
+when_files = ["justfile", "tools/assets/manifest.tsv"]
+timeout = 300
+best_effort = true
+
+# Cargo registry/target, the rustup toolchain, and the uv / Go caches are safe
+# to share across slots (their tools lock them; provisioned group-writable
+# under /data/cache).
+[[profiles.tern.workspace.shared_caches]]
+name = "cargo"
+path = "/data/cache/cargo"
+env = "CARGO_HOME"
+
+[[profiles.tern.workspace.shared_caches]]
+name = "cargo-target"
+path = "/data/cache/cargo-target"
+env = "CARGO_TARGET_DIR"
+
+[[profiles.tern.workspace.shared_caches]]
+name = "rustup"
+path = "/data/cache/rustup"
+env = "RUSTUP_HOME"
+
+[[profiles.tern.workspace.shared_caches]]
+name = "uv"
+path = "/data/cache/uv"
+env = "UV_CACHE_DIR"
+
+[[profiles.tern.workspace.shared_caches]]
+name = "go-mod"
+path = "/data/cache/go-mod"
+env = "GOMODCACHE"
+
+[[profiles.tern.workspace.shared_caches]]
+name = "go-build"
+path = "/data/cache/go-build"
+env = "GOCACHE"
+
+# Bun's install cache stays per workspace: slot users run as different UIDs.
+[[profiles.tern.workspace.private_caches]]
+name = "bun"
+relpath = "bun-install"
+env = "BUN_INSTALL_CACHE_DIR"
+
+# Hardlinks/clonefile across slot users break; copy packages instead.
+[profiles.tern.workspace.home_files]
+".bunfig.toml" = "[install]\nbackend = \"copyfile\"\n"
+
+# UV_LINK_MODE / GOFLAGS: shared caches are read by several slot UIDs (Go
+# module dirs default to 0444). COMPILER_PATH routes cc's linker to mold, as in
+# Tern's CI.
+[profiles.tern.workspace.env]
+CARGO_TERM_COLOR = "never"
+UV_LINK_MODE = "copy"
+GOFLAGS = "-modcacherw"
+COMPILER_PATH = "/usr/libexec/mold"
+
+# Gates run Tern's own recipes, the same ones CI and contributors run, in
+# order. `fmt` rewrites and amends HEAD; `fmt-check` then guards that nothing
+# is left; `boundary` enforces the lib/app framework boundary; `css-ts-lint`
+# runs oxlint, oxfmt and the tools/css/* design-system linters; `clippy`
+# denies warnings across the workspace. The full GPU-backed test suite
+# (nextest over Mesa lavapipe) gates opening a PR.
+[[profiles.tern.gates]]
+name = "fmt"
+command = ["just", "fmt"]
+mutates = true
+on = ["push", "open_pr", "retag"]
+when_files = ["justfile"]
+timeout = 180
+
+[[profiles.tern.gates]]
+name = "fmt-check"
+command = ["just", "fmt-check"]
+on = ["push", "open_pr", "retag"]
+when_files = ["justfile"]
+timeout = 180
+
+[[profiles.tern.gates]]
+name = "boundary"
+command = ["just", "boundary"]
+on = ["push", "open_pr", "retag"]
+when_files = ["justfile", "tools/framework-boundary.py"]
+timeout = 180
+
+[[profiles.tern.gates]]
+name = "css-ts-lint"
+command = ["bun", "run", "lint"]
+on = ["push", "open_pr", "retag"]
+when_package_json_script = "lint"
+timeout = 300
+
+[[profiles.tern.gates]]
+name = "clippy"
+command = ["just", "clippy"]
+on = ["push", "open_pr", "retag"]
+when_files = ["justfile"]
+timeout = 1200
+
+[[profiles.tern.gates]]
+name = "test"
+command = ["just", "test"]
+on = ["open_pr"]
+when_files = ["justfile"]
+timeout = 1800
+
+# Issue taxonomy. Primary types, `prio:p0`..`prio:p3`, and the `triaged` /
+# `needs-info` / `duplicate` labels use robomp's defaults.
+[profiles.tern.triage]
+area_labels = ["terminal", "surface", "ui", "gfx", "agents", "plugins", "sdk", "sessions", "remote", "git", "editor", "blocks", "lenses", "cli", "build", "docs"]
+platform_labels = ["platform:macos", "platform:linux", "platform:windows", "platform:ios", "platform:android", "platform:web"]
+
+[profiles.tern.triage.custom_dimensions.agent]
+prefix = "agent:"
+parent_label = "agents"
+description = "Only when scoped to one integrated agent backend (e.g. `agent:omp`, `agent:claude-code`, `agent:codex`, `agent:acp`). Omit otherwise."
+
+[profiles.tern.triage.custom_dimensions.gpu]
+prefix = "gpu:"
+parent_label = "gfx"
+description = "Only when scoped to a specific GPU backend (e.g. `gpu:metal`, `gpu:vulkan`, `gpu:d3d11`, `gpu:gl`, `gpu:webgpu`). Omit otherwise."
+
+# PR review inherits `review:p0`..`review:p3`, the conventional-commit type
+# labels, and the issue area/agent/gpu taxonomy above; the PR template keeps
+# the four-section `## Repro` / `## Cause` / `## Fix` / `## Verification` body.
+
+[repos."stencil-hq/tern"]
+profile = "tern"
+
+# Release notes are cut as `docs(tern): cut the <version> release notes` and
+# tagged `v<version>`. Off by default: enable once the bot may push to `main`
+# and create tags. The sentinel can only fix what reproduces in this Linux
+# container (fmt, clippy, Linux tests, lint); macOS / Windows / iOS / Android
+# CI jobs and code-signing failures still need a maintainer.
+[repos."stencil-hq/tern".release]
+enabled = false
+commit_prefix = "docs(tern): cut the "
+tag_prefix = "v"
+max_rounds = 5
+task_timeout_seconds = 3600
