@@ -14,11 +14,12 @@ from typing import cast
 import pytest
 
 from robomp import host_tools
+from robomp.artifact_cache import ArtifactCache
+from robomp.artifact_cache import compute_key as artifact_compute_key
 from robomp.db import Database
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import IssueInfo, RepoInfo
-from robomp.natives_cache import NativesCache
-from robomp.natives_cache import compute_key as natives_compute_key
+from robomp.repo_config import ArtifactCacheSpec, GateSpec, PrivateCacheSpec, RepoProfile, WorkspaceConfig
 from robomp.sandbox import LocalGitTransport, SandboxManager, Workspace
 
 pytestmark = pytest.mark.skipif(
@@ -32,6 +33,25 @@ _SHARED_OMP_GID = 2000
 _AUTHOR_NAME = "robomp-bot"
 _AUTHOR_EMAIL = "robomp-bot@example.invalid"
 _REPO = "octo/permission-e2e"
+_NATIVES_SPEC = ArtifactCacheSpec(
+    name="natives",
+    key_paths=("crates", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "packages/natives"),
+    output_dir="packages/natives/native",
+    required_globs=("pi_natives.*.node",),
+    required_files=("index.d.ts", "index.js", "embedded-addon.js"),
+)
+_PROFILE = RepoProfile(
+    workspace=WorkspaceConfig(
+        private_caches=(PrivateCacheSpec(name="bun", relpath="bun-install", env="BUN_INSTALL_CACHE_DIR"),),
+        reclaim_dirs=("node_modules",),
+    ),
+    gates=(GateSpec(name="check", command=("bun", "run", "check"), on=("push",), when_package_json_script="check"),),
+    artifact_caches=(_NATIVES_SPEC,),
+)
+
+
+def _profile_for(_repo: str) -> RepoProfile:
+    return _PROFILE
 
 
 def _require_linux_root_toolchain() -> None:
@@ -159,7 +179,7 @@ def tool_loop() -> Iterator[asyncio.AbstractEventLoop]:
 def _ensure_workspace(
     root: Path, upstream: Path, *, number: int, slot_uid: int, existing_branch: str | None = None
 ) -> Workspace:
-    manager = SandboxManager(root, transport=LocalGitTransport(token=None))
+    manager = SandboxManager(root, transport=LocalGitTransport(token=None), profile_resolver=_profile_for)
     return manager.ensure_workspace(
         repo=_REPO,
         number=number,
@@ -203,6 +223,7 @@ def _bindings(
         author_name=_AUTHOR_NAME,
         author_email=_AUTHOR_EMAIL,
         slot_uid=slot_uid,
+        repo_profile=_PROFILE,
     )
 
 
@@ -279,7 +300,7 @@ def test_slot_workspace_runs_bun_biome_cargo_and_git_after_root_reentry(
     _run_ok(bindings, ["bun", "install", "--no-progress"], timeout=300.0)
     _run_ok(bindings, ["bun", "run", "check:ts"], timeout=180.0)
     _run_ok(bindings, ["cargo", "check", "--workspace"], timeout=600.0)
-    host_tools._run_pre_publish_bun_check(bindings, {}, tool_name="gh_push_branch", stage="push")
+    host_tools._run_pre_publish_gates(bindings, {}, tool_name="gh_push_branch", stage="push", stage_label="push")
 
     runtime_env = host_tools._repo_command_env(bindings)
     bun_cache = Path(runtime_env["BUN_INSTALL_CACHE_DIR"])
@@ -337,13 +358,13 @@ def test_git_pool_metadata_survives_root_push_and_retry_slot(
     assert retry_head != first_head
 
 
-def _prepare_shared_natives_cache(slot_tmp_path: Path) -> NativesCache:
+def _prepare_shared_artifact_cache(slot_tmp_path: Path) -> ArtifactCache:
     """Provision a root-only shared cache."""
-    cache_root = slot_tmp_path / "cache" / "omp-natives"
+    cache_root = slot_tmp_path / "cache" / "artifact-cache"
     cache_root.mkdir(parents=True)
     os.chown(cache_root, 0, 0)
     cache_root.chmod(0o700)
-    return NativesCache(cache_root)
+    return ArtifactCache(cache_root)
 
 
 def _stage_built_natives(bindings: host_tools.ToolBindings, *, body: str = "ELFx") -> None:
@@ -362,7 +383,7 @@ def _stage_built_natives(bindings: host_tools.ToolBindings, *, body: str = "ELFx
     )
 
 
-def test_natives_cache_shares_artifacts_across_slot_workspaces(
+def test_artifact_cache_shares_artifacts_across_slot_workspaces(
     slot_tmp_path: Path,
     upstream_repo: Path,
     db: Database,
@@ -371,11 +392,12 @@ def test_natives_cache_shares_artifacts_across_slot_workspaces(
     """Slots reuse cached artifacts without gaining access to the cache itself."""
     _require_linux_root_toolchain()
     workspaces = slot_tmp_path / "workspaces"
-    natives_cache = _prepare_shared_natives_cache(slot_tmp_path)
+    artifact_cache = _prepare_shared_artifact_cache(slot_tmp_path)
     manager = SandboxManager(
         workspaces,
         transport=LocalGitTransport(token=None),
-        natives_cache=natives_cache,
+        artifact_cache=artifact_cache,
+        profile_resolver=_profile_for,
     )
 
     # --- Workspace 1: stage built artifacts and capture them as the orchestrator. ---
@@ -392,9 +414,11 @@ def test_natives_cache_shares_artifacts_across_slot_workspaces(
     bindings1 = _bindings(db=db, tool_loop=tool_loop, workspace=ws1, upstream=upstream_repo, slot_uid=_SLOT_ONE)
     _stage_built_natives(bindings1, body="ELFx-original")
 
-    key = natives_compute_key(ws1.repo_dir, target="linux-arm64")
+    key = artifact_compute_key(ws1.repo_dir, _NATIVES_SPEC, target="linux-arm64")
     native_dir1 = ws1.repo_dir / "packages" / "natives" / "native"
-    stored = natives_cache.capture(_REPO, key, native_dir1, source_workspace=ws1.workspace_key, expected_uid=_SLOT_ONE)
+    stored = artifact_cache.capture(
+        _NATIVES_SPEC, _REPO, key, native_dir1, source_workspace=ws1.workspace_key, expected_uid=_SLOT_ONE
+    )
     assert stored is not None
     cached_node = stored / "pi_natives.linux-arm64.node"
     cached_companion = stored / "index.d.ts"
@@ -464,5 +488,7 @@ def test_natives_cache_shares_artifacts_across_slot_workspaces(
 
     # --- Recapture from ws2 (different key now — but same key here since
     #     tree didn't change) is idempotent under the flock. ---
-    again = natives_cache.capture(_REPO, key, native_dir2, source_workspace=ws2.workspace_key, expected_uid=_SLOT_TWO)
+    again = artifact_cache.capture(
+        _NATIVES_SPEC, _REPO, key, native_dir2, source_workspace=ws2.workspace_key, expected_uid=_SLOT_TWO
+    )
     assert again is not None and again == stored, "second capture must reuse the same entry"

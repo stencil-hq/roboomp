@@ -319,6 +319,52 @@ max_rounds = 2
     assert cfg.any_release_sentinel_enabled()
 
 
+def test_all_artifact_cache_specs_unique_across_layers(env: dict[str, str], tmp_path: Path) -> None:
+    path = _toml(
+        tmp_path,
+        """
+[[artifact_caches]]
+name = "natives"
+key_paths = ["crates"]
+output_dir = "native"
+required_globs = ["*.node"]
+
+[profiles.web]
+[[profiles.web.artifact_caches]]
+name = "assets"
+key_paths = ["web"]
+output_dir = "dist"
+required_files = ["index.js"]
+
+[repos."alpha/one"]
+profile = "web"
+
+[[repos."beta/two".artifact_caches]]
+name = "natives"
+key_paths = ["other"]
+output_dir = "out"
+required_files = ["lib.so"]
+max_entries_per_repo = 2
+
+[[repos."beta/two".artifact_caches]]
+name = "wasm"
+key_paths = ["wasm"]
+output_dir = "pkg"
+required_globs = ["*.wasm"]
+""",
+    )
+    cfg = load_settings(path)
+    specs = cfg.all_artifact_cache_specs()
+    assert [spec.name for spec in specs] == ["natives", "assets", "wasm"]
+    # First declaration (top-level default) wins for a duplicated name.
+    assert specs[0].key_paths == ("crates",)
+    assert specs[0].max_entries_per_repo == 8
+
+
+def test_all_artifact_cache_specs_empty_without_toml(env: dict[str, str]) -> None:
+    assert Settings().all_artifact_cache_specs() == ()  # type: ignore[call-arg]
+
+
 def test_release_sentinel_disabled_everywhere(env: dict[str, str], tmp_path: Path) -> None:
     cfg = load_settings(_toml(tmp_path, '[repos."octo/widget".pr_review]\nenabled = false\n'))
     assert not cfg.any_release_sentinel_enabled()

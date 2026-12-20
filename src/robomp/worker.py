@@ -17,6 +17,7 @@ import grp
 import json
 import logging
 import os
+import random
 import shutil
 import sys
 import threading
@@ -35,6 +36,8 @@ from omp_rpc import (
 )
 
 from robomp import host_tools, persona, pragmas
+from robomp.artifact_cache import ArtifactCache
+from robomp.artifact_cache import compute_key as artifact_compute_key
 from robomp.cancellation import register_cancel_hook, unregister_cancel_hook
 from robomp.config import Settings
 from robomp.db import Database, issue_key
@@ -43,8 +46,7 @@ from robomp.github_backend import GitHubBackend
 from robomp.github_client import CommentInfo, IssueInfo, PullRequestInfo, RepoInfo
 from robomp.host_tools import AbortController, ReleaseToolContext, ToolBindings, _git_identity_env
 from robomp.issue_index import duplicate_candidates
-from robomp.natives_cache import NativesCache
-from robomp.natives_cache import compute_key as natives_compute_key
+from robomp.repo_config import RepoProfile
 from robomp.sandbox import GitTransport, Workspace, _prepare_slot_runtime_env, _safe_directory_env
 
 log = logging.getLogger(__name__)
@@ -77,7 +79,7 @@ class TaskInputs:
     delivery_id: str
     attempts: int = 0
     slot_uid: int | None = None
-    natives_cache: NativesCache | None = None
+    artifact_cache: ArtifactCache | None = None
     issue: IssueInfo | None = None
     release: ReleaseTaskContext | None = None
 
@@ -142,7 +144,19 @@ _AGENT_HOME = Path("/srv/agent-home")
 _AGENT_HOME_STAGE = Path("/srv/agent-home-stage")
 
 
-def _stage_agent_home() -> None:
+def _resolve_agent_home(settings: Settings) -> Path | None:
+    """Return the agent HOME to run omp under, or None to inherit ours.
+
+    An explicit `agent_home_dir` wins; otherwise the container image's
+    `/srv/agent-home` is used when present. Bare-metal installs without it
+    keep the operator's own HOME (and `~/.omp`).
+    """
+    if settings.agent_home_dir is not None:
+        return settings.agent_home_dir
+    return _AGENT_HOME if _AGENT_HOME.is_dir() else None
+
+
+def _stage_agent_home(agent_home: Path) -> None:
     """Copy late-appearing staged agent config into the runtime HOME."""
     if not _AGENT_HOME_STAGE.exists():
         return
@@ -152,7 +166,7 @@ def _stage_agent_home() -> None:
         if not src.exists():
             continue
 
-        dst = _AGENT_HOME / rel
+        dst = agent_home / rel
         try:
             if os.path.lexists(dst):
                 if dst.is_dir() and not dst.is_symlink():
@@ -164,13 +178,10 @@ def _stage_agent_home() -> None:
         except OSError as exc:
             log.warning("Failed to stage agent home path %s: %s", rel, exc)
 
-    if not _AGENT_HOME.exists():
-        return
-
     chown_to_root = os.geteuid() == 0
-    for root, dirs, files in os.walk(_AGENT_HOME):
+    for root, dirs, files in os.walk(agent_home):
         root_path = Path(root)
-        if root_path == _AGENT_HOME / ".omp":
+        if root_path == agent_home / ".omp":
             # ~/.omp/run is slot-writable daemon presence state, not template
             # config; keep it out of the read-only normalization below.
             dirs[:] = [d for d in dirs if d != "run"]
@@ -200,20 +211,20 @@ def _stage_agent_home() -> None:
                 log.warning("Failed to normalize agent home file %s: %s", path, exc)
 
 
-def _ensure_agent_run_dir() -> None:
+def _ensure_agent_run_dir(agent_home: Path, slot_group: str) -> None:
     """Keep ``~/.omp/run`` writable by every sandbox slot.
 
     omp registers daemon project presence under ``~/.omp/run`` at startup,
     nesting per-project dirs (``daemons/<hash>/clients``) that any slot user
     must be able to create or enter regardless of which slot made them first.
-    The tree stays group ``omp``, setgid, group-writable; slot subprocesses
-    spawn with umask 0002 so their entries inherit group write.
+    The tree stays group ``slot_group``, setgid, group-writable; slot
+    subprocesses spawn with umask 0002 so their entries inherit group write.
     """
     if os.geteuid() != 0:
         return
-    run_dir = _AGENT_HOME / ".omp" / "run"
+    run_dir = agent_home / ".omp" / "run"
     try:
-        gid = grp.getgrnam("omp").gr_gid
+        gid = grp.getgrnam(slot_group).gr_gid
     except KeyError:
         return
     try:
@@ -237,16 +248,19 @@ def _build_extra_env(settings: Settings) -> dict[str, str]:
     strings for the sensitive keys is what actually masks them in the
     child — `del` on the parent's env would not help us here.
     """
-    del settings  # kept for future hooks (model-specific env, etc.)
-    _stage_agent_home()
-    _ensure_agent_run_dir()
+    agent_home = _resolve_agent_home(settings)
+    if agent_home is not None and agent_home.is_dir():
+        _stage_agent_home(agent_home)
+        _ensure_agent_run_dir(agent_home, settings.slot_group)
+    else:
+        agent_home = None
     env = dict.fromkeys(_SCRUBBED_ENV_KEYS, "")
     # Usage attribution: the pi-native gateway transport forwards this label
     # (x-omp-app) so broker-side per-client burn tracking shows `robomp`
     # instead of an anonymous gateway client.
     env["OMP_APP_NAME"] = "robomp"
-    if _AGENT_HOME.is_dir():
-        env["HOME"] = str(_AGENT_HOME)
+    if agent_home is not None:
+        env["HOME"] = str(agent_home)
     return env
 
 
@@ -256,9 +270,11 @@ _TERMINAL_RELEASE_TOOLS: frozenset[str] = frozenset({"release_retag", "abort_tas
 _PR_REQUIRING_CLASSIFICATIONS: frozenset[str] = frozenset({"bug", "documentation"})
 
 
-def _task_timeout(settings: Settings, task_kind: str) -> float:
+def _task_timeout(settings: Settings, repo_profile: RepoProfile, task_kind: str) -> float:
     """Return the turn timeout for a task kind."""
-    return settings.release_task_timeout_seconds if task_kind == "handle_release_ci" else settings.task_timeout_seconds
+    if task_kind == "handle_release_ci":
+        return repo_profile.release.task_timeout_seconds
+    return settings.task_timeout_seconds
 
 
 def _needs_completion_reminder(
@@ -322,7 +338,7 @@ def _drive_turn(
 
     def _run(prompt: str) -> Any:
         try:
-            return client.prompt_and_wait(prompt, timeout=_task_timeout(settings, task_kind))
+            return client.prompt_and_wait(prompt, timeout=_task_timeout(settings, bindings.repo_profile, task_kind))
         except (RpcError, RpcProcessExitError):
             # Did the agent intentionally pull the plug via `abort_task`?
             # If so, swallow — the abort path is a clean exit, not a
@@ -649,13 +665,16 @@ def _run_rpc_blocking(
         if isinstance(ev, dict) and ev.get("type") == "text_delta":
             log.debug("delta", extra={"issue": bindings.issue_key, "delta": str(ev.get("delta", ""))[:200]})
 
+    repo_profile = bindings.repo_profile
     rpc_env = _build_extra_env(settings)
-    rpc_env.update(_prepare_slot_runtime_env(inputs.workspace, inputs.slot_uid))
+    rpc_env.update(
+        _prepare_slot_runtime_env(inputs.workspace, inputs.slot_uid, workspace_config=repo_profile.workspace)
+    )
     rpc_env.update(_safe_directory_env(bindings.workspace.repo_dir))
     rpc_env.update(_git_identity_env(inputs.settings.resolved_author_name, inputs.settings.git_author_email))
-    # Bare worktrees have no node_modules; install (idempotently) so the agent
-    # can resolve workspace packages (@oh-my-pi/pi-*) and actually run tests.
-    host_tools.ensure_workspace_dependencies(bindings)
+    # Fresh worktrees lack installed dependencies; run the repo's configured
+    # bootstrap (idempotently) so the agent can build and run tests.
+    host_tools.bootstrap_workspace(bindings)
     resuming = _has_prior_session(bindings.workspace.session_dir)
     extra_args: tuple[str, ...] = ("--continue",) if resuming else ()
     log.info(
@@ -669,29 +688,35 @@ def _run_rpc_blocking(
         },
     )
     model_override, thinking_override = _resolve_pragma_overrides(directive, settings)
-    chosen_model = model_override or (
-        settings.pick_release_model() if task_kind == "handle_release_ci" else settings.pick_model()
-    )
+    is_release = task_kind == "handle_release_ci"
+    release_models = repo_profile.release.models
+    if is_release:
+        model_pool = release_models or settings.release_model_pool
+        picked_model = random.choice(release_models) if release_models else settings.pick_release_model()
+    else:
+        model_pool = settings.model_pool
+        picked_model = settings.pick_model()
+    chosen_model = model_override or picked_model
     chosen_thinking = thinking_override or settings.thinking_level
     log.info(
         "rpc_model_pick",
         extra={
             "issue": bindings.issue_key,
             "model": chosen_model,
-            "pool": list(settings.release_model_pool if task_kind == "handle_release_ci" else settings.model_pool),
+            "pool": list(model_pool),
             "thinking": chosen_thinking,
             "pragma_model": model_override,
             "pragma_thinking": thinking_override,
         },
     )
     inputs.db.set_event_model(inputs.delivery_id, chosen_model)
-    if task_kind == "handle_release_ci":
+    if is_release:
         assert inputs.release is not None
         append_system_prompt = persona.system_append_release(
             repo=inputs.repo,
             release=inputs.release,
             workspace=inputs.workspace,
-            release_commit_prefix=inputs.settings.release_commit_prefix,
+            release_commit_prefix=repo_profile.release.commit_prefix,
         )
     elif task_kind == "review_pr":
         assert inputs.issue is not None
@@ -728,7 +753,7 @@ def _run_rpc_blocking(
         extra_args=extra_args,
         user=inputs.slot_uid,
         group=inputs.slot_uid if inputs.slot_uid is not None else None,
-        extra_groups=["omp"] if inputs.slot_uid is not None else None,
+        extra_groups=[settings.slot_group] if inputs.slot_uid is not None else None,
     ) as client:
         # Arm cancellation: from this point the API can kill the omp subprocess
         # out from under us, which makes `prompt_and_wait` raise an `RpcError`
@@ -787,7 +812,9 @@ def _run_rpc_blocking(
                 "rpc_start",
                 extra={"issue": bindings.issue_key, "task": task_kind, "branch": bindings.workspace.branch},
             )
-            hard_timeout_seconds = _task_timeout(settings, task_kind) + settings.task_timeout_hard_grace_seconds
+            hard_timeout_seconds = (
+                _task_timeout(settings, repo_profile, task_kind) + settings.task_timeout_hard_grace_seconds
+            )
             hard_timeout_fired = threading.Event()
 
             def _hard_stop() -> None:
@@ -853,6 +880,7 @@ async def run_task(
 ) -> str | None:
     """Async wrapper that runs the synchronous RPC driver on a worker thread."""
     review_mode = task_kind == "review_pr" or inputs.workspace.branch.startswith("review/pr-")
+    repo_profile = inputs.settings.for_repo(inputs.repo.full_name)
     loop = asyncio.get_running_loop()
     release_binding: ReleaseToolContext | None = None
     if inputs.release is not None:
@@ -886,6 +914,7 @@ async def run_task(
         slot_uid=inputs.slot_uid,
         abort=AbortController(),
         release=release_binding,
+        repo_profile=repo_profile,
     )
     resuming = _has_prior_session(inputs.workspace.session_dir)
     prompt = _build_prompt(
@@ -914,56 +943,66 @@ async def run_task(
         # with the source state and would poison the cache.
         raise
     else:
-        await asyncio.to_thread(_capture_natives_cache, inputs)
+        await asyncio.to_thread(_capture_artifact_caches, inputs)
         return result
 
 
-def _capture_natives_cache(inputs: TaskInputs) -> None:
-    """Best-effort: store the workspace's fresh natives under its current key.
-    Runs after a successful task on a worker thread. ANY failure is logged
-    and swallowed — cache errors NEVER fail a task.
+def _capture_artifact_caches(inputs: TaskInputs) -> None:
+    """Best-effort: store the workspace's fresh build outputs under their keys.
+    Runs after a successful task on a worker thread, once per configured
+    artifact cache. ANY failure is logged and swallowed — cache errors NEVER
+    fail a task.
     """
-    cache = inputs.natives_cache
+    cache = inputs.artifact_cache
     if cache is None:
         return
+    profile = inputs.settings.for_repo(inputs.repo.full_name)
+    if not profile.artifact_caches:
+        return
     workspace = inputs.workspace
-    native_dir = workspace.repo_dir / "packages" / "natives" / "native"
-    if not native_dir.exists():
-        return
-    try:
-        key = natives_compute_key(workspace.repo_dir)
-    except Exception as exc:
-        log.debug(
-            "natives_cache capture key compute failed",
-            extra={"workspace": workspace.workspace_key, "err": str(exc)},
-        )
-        return
-    try:
-        stored = cache.capture(
-            workspace.repo_full_name,
-            key,
-            native_dir,
-            source_workspace=workspace.workspace_key,
-            expected_uid=inputs.slot_uid
-            if inputs.slot_uid is not None and os.geteuid() == 0 and sys.platform == "linux"
-            else os.geteuid(),
-        )
-    except Exception as exc:
-        log.warning(
-            "natives_cache capture failed",
-            extra={"workspace": workspace.workspace_key, "key": key, "err": str(exc)},
-        )
-        return
-    log.info(
-        "natives_cache",
-        extra={
-            "action": "stored" if stored is not None else "skip",
-            "workspace": workspace.workspace_key,
-            "repo": workspace.repo_full_name,
-            "key": key,
-            "cache_dir": str(stored) if stored else None,
-        },
+    expected_uid = (
+        inputs.slot_uid
+        if inputs.slot_uid is not None and os.geteuid() == 0 and sys.platform == "linux"
+        else os.geteuid()
     )
+    for spec in profile.artifact_caches:
+        src_dir = workspace.repo_dir / spec.output_dir
+        if not src_dir.exists():
+            continue
+        try:
+            key = artifact_compute_key(workspace.repo_dir, spec)
+        except Exception as exc:
+            log.debug(
+                "artifact_cache capture key compute failed",
+                extra={"workspace": workspace.workspace_key, "cache": spec.name, "err": str(exc)},
+            )
+            continue
+        try:
+            stored = cache.capture(
+                spec,
+                workspace.repo_full_name,
+                key,
+                src_dir,
+                source_workspace=workspace.workspace_key,
+                expected_uid=expected_uid,
+            )
+        except Exception as exc:
+            log.warning(
+                "artifact_cache capture failed",
+                extra={"workspace": workspace.workspace_key, "cache": spec.name, "key": key, "err": str(exc)},
+            )
+            continue
+        log.info(
+            "artifact_cache",
+            extra={
+                "action": "stored" if stored is not None else "skip",
+                "cache": spec.name,
+                "workspace": workspace.workspace_key,
+                "repo": workspace.repo_full_name,
+                "key": key,
+                "cache_dir": str(stored) if stored else None,
+            },
+        )
 
 
 __all__ = ["DirectiveInfo", "ReleaseTaskContext", "TaskInputs", "ThreadMessage", "run_task"]

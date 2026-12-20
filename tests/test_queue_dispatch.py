@@ -16,7 +16,7 @@ class _StubGitHub:
 
 
 class _StubSandbox:
-    natives_cache = None
+    artifact_cache = None
 
     def reclaim_workspace_caches(self, *, repo: str, number: int | str) -> bool:
         del repo, number
@@ -39,6 +39,44 @@ def _make_pool(settings: Settings, db: Database) -> WorkerPool:
         git_transport=_StubGitTransport(),  # type: ignore[arg-type]
         slot_pool=SlotPool(),
     )
+
+
+def _make_default_pool(settings: Settings, db: Database) -> WorkerPool:
+    return WorkerPool(
+        settings=settings,
+        db=db,
+        github=_StubGitHub(),  # type: ignore[arg-type]
+        sandbox=_StubSandbox(),  # type: ignore[arg-type]
+        git_transport=_StubGitTransport(),  # type: ignore[arg-type]
+    )
+
+
+def test_disabled_slot_isolation_uses_semaphore_even_as_root(
+    settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("robomp.queue.os.geteuid", lambda: 0)
+    settings.slot_isolation = "disabled"
+    settings.max_concurrency = 3
+
+    pool = _make_default_pool(settings, db)
+
+    assert pool._slot_pool is None
+    assert pool._semaphore is not None
+
+
+def test_enabled_slot_isolation_builds_pool_from_uid_base(
+    settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("robomp.queue.os.geteuid", lambda: 501)
+    settings.slot_isolation = "enabled"
+    settings.slot_uid_base = 3100
+    settings.max_concurrency = 2
+
+    pool = _make_default_pool(settings, db)
+
+    assert pool._semaphore is None
+    assert pool._slot_pool is not None
+    assert pool._slot_pool.slot_uids == (3100, 3101)
 
 
 def _pr_row(action: str, *, delivery: str = "pr1") -> EventRow:

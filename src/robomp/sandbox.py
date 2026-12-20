@@ -23,21 +23,24 @@ There are four ownership zones on disk; do not let them blur:
    `ensure_workspace` + `_chown_workspace` are the single point of truth for
    this zone — no other helper sets ownership inside `ws_root`.
 2. **Clone pool** (`/data/workspaces/_pool/<owner>__<repo>/`): genuinely
-   multi-slot. Owned by `root:omp` (gid 2000) with setgid `02770`; cross-slot
-   writes are bridged by `_share_git_metadata_with_slots`.
-3. **Language tool caches** (`/data/cache/{cargo,cargo-target,rustup,bun-cache}`):
-   multi-slot. Owned by `root:omp` with setgid `02770`; provisioned by
-   `entrypoint.sh`.
+   multi-slot. Owned by `root:<slot_group>` (default `omp`, gid 2000) with
+   setgid `02770`; cross-slot writes are bridged by
+   `_share_git_metadata_with_slots`.
+3. **Shared tool caches** (`[[workspace.shared_caches]]` in `robomp.toml`):
+   multi-slot. Owned by `root:<slot_group>` with setgid `02770`; provisioned
+   by the deploy (e.g. `entrypoint.sh`).
 4. **Agent HOME template** (`/srv/agent-home`): read-only, `root:root`
    `0755/0644`.
 
-Bun's install cache stays workspace-private (zone 1) on purpose — bun
-chmod/utimes its own cache root, which breaks any shared-cache scheme.
+Tool caches that chmod/utime their own root cannot be shared across slots;
+declare those as `[[workspace.private_caches]]` so they live under the
+workspace-private XDG cache (zone 1).
 """
 
 from __future__ import annotations
 
 import errno
+import grp
 import hashlib
 import logging
 import os
@@ -49,11 +52,13 @@ import signal
 import stat
 import subprocess
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from robomp.artifact_cache import ArtifactCache
+from robomp.artifact_cache import compute_key as artifact_compute_key
 from robomp.git_ops import (
     GitCommandError,
     PushResult,
@@ -77,8 +82,7 @@ from robomp.git_ops import (
 from robomp.git_ops import (
     push_release as git_push_release,
 )
-from robomp.natives_cache import NativesCache
-from robomp.natives_cache import compute_key as natives_compute_key
+from robomp.repo_config import RepoProfile, WorkspaceConfig
 
 log = logging.getLogger(__name__)
 
@@ -138,8 +142,8 @@ def _git_env_for_repo(repo_dir: Path) -> dict[str, str]:
     return env
 
 
-def make_branch(*, issue_number: int, title: str, seed: str | None = None) -> str:
-    return f"farm/{_short_hex(seed or f'{issue_number}-{title}')}/{_slug(title or f'issue-{issue_number}')}"
+def make_branch(*, issue_number: int, title: str, seed: str | None = None, prefix: str = "farm") -> str:
+    return f"{prefix}/{_short_hex(seed or f'{issue_number}-{title}')}/{_slug(title or f'issue-{issue_number}')}"
 
 
 _BRANCH_SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -164,8 +168,9 @@ def rename_workspace_branch(
     *,
     pr_number: int | None = None,
     slot_uid: int | None = None,
+    branch_prefix: str = "farm",
 ) -> str:
-    """Rename the workspace's local branch to ``farm/<hex>/<new_slug>``.
+    """Rename the workspace's local branch to ``<branch_prefix>/<hex>/<new_slug>``.
 
     The 8-hex disambiguator stays untouched; only the trailing slug after
     the second `/` changes. Runs ``git branch -m`` inside the worktree
@@ -174,7 +179,7 @@ def rename_workspace_branch(
 
     Idempotent when the computed branch already matches ``workspace.branch``.
     Raises ``ValueError`` for syntactically invalid slugs or for a
-    workspace whose branch isn't on the ``farm/<hex>/<slug>`` shape.
+    workspace whose branch isn't on the ``<branch_prefix>/<hex>/<slug>`` shape.
     Raises ``GitCommandError`` if the underlying ``git`` invocation fails
     (e.g. the target branch name is already taken).
 
@@ -186,9 +191,9 @@ def rename_workspace_branch(
     """
     validate_branch_slug(new_slug)
     parts = workspace.branch.split("/", 2)
-    if len(parts) != 3 or parts[0] != "farm" or not parts[1]:
-        raise ValueError(f"refusing to rename non-farm branch {workspace.branch!r}")
-    new_branch = f"farm/{parts[1]}/{new_slug}"
+    if len(parts) != 3 or parts[0] != branch_prefix or not parts[1]:
+        raise ValueError(f"refusing to rename non-{branch_prefix} branch {workspace.branch!r}")
+    new_branch = f"{branch_prefix}/{parts[1]}/{new_slug}"
     if new_branch == workspace.branch:
         return new_branch
     if pr_number is not None:
@@ -438,7 +443,15 @@ def _worktree_add(add_cmd: list[str], *, pool: Path, repo_dir: Path) -> None:
         raise
 
 
-_SHARED_OMP_GID = 2000
+_FALLBACK_SLOT_GID = 2000
+
+
+def _resolve_slot_gid(slot_group: str = "omp") -> int:
+    """GID of the shared slot group; falls back to 2000 when the group is absent."""
+    try:
+        return grp.getgrnam(slot_group).gr_gid
+    except KeyError:
+        return _FALLBACK_SLOT_GID
 
 
 def _slot_permissions_active(slot_uid: int | None) -> bool:
@@ -563,7 +576,7 @@ def _prepare_slot_tmpdir(workspace: Workspace, slot_uid: int | None) -> Path:
     return tmpdir
 
 
-def _slot_subprocess_kwargs(slot_uid: int | None) -> dict[str, Any]:
+def _slot_subprocess_kwargs(slot_uid: int | None, *, slot_group: str = "omp") -> dict[str, Any]:
     """Return subprocess identity kwargs for commands that should run as a slot.
 
     `preexec_fn` is intentionally avoided: the worker runs tasks in threads,
@@ -574,54 +587,71 @@ def _slot_subprocess_kwargs(slot_uid: int | None) -> dict[str, Any]:
     if not _slot_permissions_active(slot_uid):
         return {}
     assert slot_uid is not None
-    return {"user": slot_uid, "group": slot_uid, "extra_groups": [_SHARED_OMP_GID], "umask": 0o002}
+    return {
+        "user": slot_uid,
+        "group": slot_uid,
+        "extra_groups": [_resolve_slot_gid(slot_group)],
+        "umask": 0o002,
+    }
 
 
-def _prepare_slot_runtime_env(workspace: Workspace, slot_uid: int | None) -> dict[str, str]:
-    """Compute the env overlay (TMPDIR + XDG_*) for slot-side subprocesses.
+def _prepare_slot_runtime_env(
+    workspace: Workspace,
+    slot_uid: int | None,
+    *,
+    workspace_config: WorkspaceConfig | None = None,
+) -> dict[str, str]:
+    """Compute the env overlay (TMPDIR + XDG_* + configured caches) for slot-side subprocesses.
 
     Pure env helper: ownership of the workspace tree (including these XDG
-    paths and the bun install cache) is the single responsibility of
+    paths and the private caches) is the single responsibility of
     ``ensure_workspace``/``_chown_workspace``. The mkdir calls here exist
     only as a safety net for callers that bypass ``ensure_workspace`` (unit
     tests) or for the case where a runtime dir was deleted mid-process.
 
-    Cargo/rustup/target caches live under ``/data/cache/*`` (container ENV)
-    and are group-shared via ``omp``. Bun's install cache is explicitly
-    workspace-private because bun chmod/chowns its cache root, which makes a
-    cross-slot shared cache a permanent source of permission failures.
+    ``workspace_config`` layers the repo's declared caches on top: each
+    private cache lives under the workspace-private XDG cache, each shared
+    cache points at its host path, and ``workspace_config.env`` is applied
+    last (it only overrides TMPDIR/XDG_* when it names them explicitly).
     """
     tmpdir = _prepare_slot_tmpdir(workspace, slot_uid)
     xdg_root = workspace.root / ".omp-xdg"
     xdg_data = xdg_root / "data"
     xdg_state = xdg_root / "state"
     xdg_cache = xdg_root / "cache"
-    bun_cache = xdg_cache / "bun-install"
 
     for base in (xdg_data, xdg_state, xdg_cache):
         base.mkdir(parents=True, exist_ok=True)
         (base / "omp").mkdir(parents=True, exist_ok=True)
-    bun_cache.mkdir(parents=True, exist_ok=True)
 
-    return {
+    env = {
         "TMPDIR": str(tmpdir),
         "TMP": str(tmpdir),
         "TEMP": str(tmpdir),
         "XDG_DATA_HOME": str(xdg_data),
         "XDG_STATE_HOME": str(xdg_state),
         "XDG_CACHE_HOME": str(xdg_cache),
-        "BUN_INSTALL_CACHE_DIR": str(bun_cache),
     }
+    if workspace_config is not None:
+        for pc in workspace_config.private_caches:
+            target = xdg_cache / pc.relpath
+            target.mkdir(parents=True, exist_ok=True)
+            env[pc.env] = str(target)
+        for sc in workspace_config.shared_caches:
+            env[sc.env] = sc.path
+        env.update(workspace_config.env)
+    return env
 
 
-def _provision_runtime_dirs(ws_root: Path) -> None:
+def _provision_runtime_dirs(ws_root: Path, *, workspace_config: WorkspaceConfig | None = None) -> None:
     """Create the runtime dirs that ``_chown_workspace`` will hand to the slot.
 
     Runs immediately before ``_chown_workspace`` so the recursive chown sweep
-    picks up ``.omp-tmp`` and the per-workspace XDG tree. Without this,
-    ``_prepare_slot_runtime_env`` would create them later from the orchestrator
-    process — leaving root-owned cache roots that bun/biome/cargo cannot
-    chmod/utime, the original source of the recurring permission failures.
+    picks up ``.omp-tmp``, the per-workspace XDG tree and every configured
+    private cache. Without this, ``_prepare_slot_runtime_env`` would create
+    them later from the orchestrator process — leaving root-owned cache roots
+    that tools cannot chmod/utime, the original source of the recurring
+    permission failures.
 
     Symlink-safe on ``.omp-tmp`` (replaces a planted non-directory in place).
     """
@@ -640,7 +670,9 @@ def _provision_runtime_dirs(ws_root: Path) -> None:
         base = xdg_root / sub
         base.mkdir(parents=True, exist_ok=True)
         (base / "omp").mkdir(parents=True, exist_ok=True)
-    (xdg_root / "cache" / "bun-install").mkdir(parents=True, exist_ok=True)
+    if workspace_config is not None:
+        for pc in workspace_config.private_caches:
+            (xdg_root / "cache" / pc.relpath).mkdir(parents=True, exist_ok=True)
 
 
 def _grant_group_bits(path: Path, *, gid: int, bits: int) -> None:
@@ -696,13 +728,13 @@ def _resolve_worktree_git_dirs(repo_dir: Path) -> tuple[Path, Path] | None:
     return git_dir, common_dir
 
 
-def _share_git_metadata_with_slots(repo_dir: Path, slot_uid: int | None) -> None:
+def _share_git_metadata_with_slots(repo_dir: Path, slot_uid: int | None, *, slot_group: str = "omp") -> None:
     """Keep shared Git metadata writable by whichever slot gets the retry.
 
     The worktree checkout itself is slot-private, but `.git` in a Git worktree
     points back into the shared clone pool. A retry may run as a different
     `omp-N` user, so the pool-side worktree gitdir, refs, reflogs, and object
-    directories must stay writable through the shared `omp` group.
+    directories must stay writable through the shared slot group.
     """
     if not _slot_permissions_active(slot_uid):
         return
@@ -710,7 +742,7 @@ def _share_git_metadata_with_slots(repo_dir: Path, slot_uid: int | None) -> None
     if dirs is None:
         return
     git_dir, common_dir = dirs
-    gid = _SHARED_OMP_GID
+    gid = _resolve_slot_gid(slot_group)
     _grant_tree(git_dir, gid=gid, files_group_writable=True)
     _grant_group_bits(common_dir, gid=gid, bits=stat.S_IRWXG | stat.S_ISGID)
     for rel, files_group_writable in (
@@ -765,43 +797,46 @@ def _chown_workspace(ws_root: Path, slot_uid: int | None) -> None:
 
 
 _TRASH_PREFIX = ".trash-"
-# ws/repo/node_modules is depth 2 from ws_root's repo dir; nested workspace
-# installs (packages/x/node_modules, python/x/web/node_modules) sit at 3-4.
-_NODE_MODULES_SCAN_DEPTH = 4
 
 
-def _find_node_modules(repo_dir: Path, *, max_depth: int = _NODE_MODULES_SCAN_DEPTH) -> list[Path]:
-    """Locate `node_modules` dirs in a checkout without descending into them.
+def _find_reclaim_dirs(repo_dir: Path, dir_names: Iterable[str], *, max_depth: int = 4) -> list[Path]:
+    """Locate directories named in ``dir_names`` in a checkout without descending into them.
 
-    Depth-limited (bun's hoisted linker keeps everything at the root; nested
-    workspace installs sit a couple of levels down) and prunes `.git` plus the
-    matches themselves, so the walk stays cheap on a large tree.
+    Depth-limited and prunes `.git` plus the matches themselves, so the walk
+    stays cheap on a large tree. An empty name set never walks the tree.
     """
+    names = frozenset(d for d in dir_names if d)
+    if not names:
+        return []
     found: list[Path] = []
     if not repo_dir.is_dir():
         return found
     base_depth = len(repo_dir.parts)
     for current, dirnames, _files in os.walk(repo_dir):
         current_path = Path(current)
-        if "node_modules" in dirnames:
-            found.append(current_path / "node_modules")
+        found.extend(current_path / d for d in dirnames if d in names)
         if len(current_path.parts) - base_depth + 1 >= max_depth:
             dirnames[:] = []
         else:
-            dirnames[:] = [d for d in dirnames if d not in (".git", "node_modules")]
+            dirnames[:] = [d for d in dirnames if d != ".git" and d not in names]
     return found
 
 
-def _stage_workspace_trash(ws_root: Path) -> tuple[Path, ...]:
+def _stage_workspace_trash(
+    ws_root: Path,
+    *,
+    reclaim_dirs: Iterable[str] = (),
+    max_depth: int = 4,
+) -> tuple[Path, ...]:
     """Rename reclaimable cache dirs into `.trash-*` staging dirs.
 
     Rename is atomic and near-free on the same filesystem, so a caller can
     hold a lock across this and defer the slow ``rmtree`` to after the lock
-    is dropped. Targets: every ``node_modules`` in the checkout, the
-    workspace-private XDG cache (bun install cache lives there) and the
-    tmpdir — all re-created by ``ensure_workspace`` +
-    ``ensure_workspace_dependencies`` on the next run. Session transcripts,
-    context, artifacts and the git worktree are never touched.
+    is dropped. Targets: every ``reclaim_dirs`` match in the checkout (up to
+    ``max_depth``), the workspace-private XDG cache (private caches live
+    there) and the tmpdir — all re-created by ``ensure_workspace`` +
+    ``bootstrap_workspace`` on the next run. Session transcripts, context,
+    artifacts and the git worktree are never touched.
 
     Returns every staged trash dir, including leftovers from a previous
     interrupted reclaim.
@@ -812,7 +847,7 @@ def _stage_workspace_trash(ws_root: Path) -> tuple[Path, ...]:
     candidates = [
         ws_root / ".omp-xdg" / "cache",
         ws_root / ".omp-tmp",
-        *_find_node_modules(ws_root / "repo"),
+        *_find_reclaim_dirs(ws_root / "repo", reclaim_dirs, max_depth=max_depth),
     ]
     trash_root: Path | None = None
     for index, victim in enumerate(candidates):
@@ -853,16 +888,26 @@ class SandboxManager:
         root: Path,
         *,
         transport: GitTransport | None = None,
-        natives_cache: NativesCache | None = None,
+        artifact_cache: ArtifactCache | None = None,
+        profile_resolver: Callable[[str], RepoProfile] | None = None,
+        slot_group: str = "omp",
     ) -> None:
         self.root = root
         self.pool = root / "_pool"
         self.transport: GitTransport = transport or LocalGitTransport(token=None)
-        self.natives_cache = natives_cache
+        self.artifact_cache = artifact_cache
+        self._profile_resolver = profile_resolver
+        self._slot_group = slot_group
+        self._default_profile = RepoProfile()
         root.mkdir(parents=True, exist_ok=True)
         self.pool.mkdir(parents=True, exist_ok=True)
         self._repo_locks: dict[str, threading.RLock] = {}
         self._repo_locks_guard = threading.Lock()
+
+    def _profile(self, repo: str) -> RepoProfile:
+        if self._profile_resolver is None:
+            return self._default_profile
+        return self._profile_resolver(repo)
 
     def _repo_lock(self, repo: str) -> threading.RLock:
         with self._repo_locks_guard:
@@ -958,6 +1003,8 @@ class SandboxManager:
             artifacts_dir = ws_root / "artifacts"
             for path in (ws_root, session_dir, context_dir, context_dir / "repro", artifacts_dir):
                 path.mkdir(parents=True, exist_ok=True)
+            profile = self._profile(repo)
+            slot_group = self._slot_group
 
             branch = (
                 f"review/pr-{pr_head}"
@@ -967,20 +1014,21 @@ class SandboxManager:
                     issue_number=number,
                     title=title,
                     seed=f"{repo}#{number}",
+                    prefix=profile.pr_template.branch_prefix,
                 )
             )
 
             repo_exists = (repo_dir / ".git").exists()
             workspace_prepared = False
-            slot_git_kwargs = _slot_subprocess_kwargs(slot_uid)
+            slot_git_kwargs = _slot_subprocess_kwargs(slot_uid, slot_group=slot_group)
             slot_git_env: dict[str, str] | None = None
             if repo_exists:
                 # Existing workspaces are already slot-owned from the previous run.
                 # Refresh pool-side group bits, then hand the tree to the current
                 # slot before running any git command inside the worktree; root's
                 # uid-0 bypass does not bypass git's safe.directory ownership check.
-                _share_git_metadata_with_slots(repo_dir, slot_uid)
-                _provision_runtime_dirs(ws_root)
+                _share_git_metadata_with_slots(repo_dir, slot_uid, slot_group=slot_group)
+                _provision_runtime_dirs(ws_root, workspace_config=profile.workspace)
                 _chown_workspace(ws_root, slot_uid)
                 workspace_prepared = True
             if not repo_exists:
@@ -1056,8 +1104,8 @@ class SandboxManager:
                             branch,
                         )
             if not workspace_prepared:
-                _share_git_metadata_with_slots(repo_dir, slot_uid)
-                _provision_runtime_dirs(ws_root)
+                _share_git_metadata_with_slots(repo_dir, slot_uid, slot_group=slot_group)
+                _provision_runtime_dirs(ws_root, workspace_config=profile.workspace)
                 _chown_workspace(ws_root, slot_uid)
             if slot_git_env is None:
                 slot_git_env = _git_env_for_repo(repo_dir)
@@ -1067,7 +1115,7 @@ class SandboxManager:
                 proc = _safe_run(command, cwd=repo_dir, env=slot_git_env, **slot_git_kwargs)
                 if proc.returncode != 0:
                     raise GitCommandError(command, proc.returncode, proc.stdout, proc.stderr)
-            _share_git_metadata_with_slots(repo_dir, slot_uid)
+            _share_git_metadata_with_slots(repo_dir, slot_uid, slot_group=slot_group)
             workspace = Workspace(
                 root=ws_root,
                 repo_dir=repo_dir,
@@ -1078,8 +1126,8 @@ class SandboxManager:
                 repo_full_name=repo,
                 issue_number=number,
             )
-            # Populate independent native artifact copies after workspace ownership is set.
-            self._populate_natives_cache(workspace, slot_uid=slot_uid)
+            # Populate independent artifact copies after workspace ownership is set.
+            self._populate_artifact_caches(workspace, profile=profile, slot_uid=slot_uid)
             return workspace
 
     def ensure_release_workspace(
@@ -1109,6 +1157,8 @@ class SandboxManager:
             artifacts_dir = ws_root / "artifacts"
             for path in (ws_root, session_dir, context_dir, context_dir / "repro", artifacts_dir):
                 path.mkdir(parents=True, exist_ok=True)
+            profile = self._profile(repo)
+            slot_group = self._slot_group
 
             detach = ["git", "checkout", "--detach"]
             detached = _safe_run(detach, cwd=pool)
@@ -1130,10 +1180,10 @@ class SandboxManager:
                     repo_dir=repo_dir,
                 )
 
-            _share_git_metadata_with_slots(repo_dir, slot_uid)
-            _provision_runtime_dirs(ws_root)
+            _share_git_metadata_with_slots(repo_dir, slot_uid, slot_group=slot_group)
+            _provision_runtime_dirs(ws_root, workspace_config=profile.workspace)
             _chown_workspace(ws_root, slot_uid)
-            slot_git_kwargs = _slot_subprocess_kwargs(slot_uid)
+            slot_git_kwargs = _slot_subprocess_kwargs(slot_uid, slot_group=slot_group)
             slot_git_env = _git_env_for_repo(repo_dir)
             commands = (
                 ["git", "checkout", "-B", default_branch, f"origin/{default_branch}"],
@@ -1146,7 +1196,7 @@ class SandboxManager:
                 proc = _safe_run(command, cwd=repo_dir, env=slot_git_env, **slot_git_kwargs)
                 if proc.returncode != 0:
                     raise GitCommandError(command, proc.returncode, proc.stdout, proc.stderr)
-            _share_git_metadata_with_slots(repo_dir, slot_uid)
+            _share_git_metadata_with_slots(repo_dir, slot_uid, slot_group=slot_group)
             workspace = Workspace(
                 root=ws_root,
                 repo_dir=repo_dir,
@@ -1157,47 +1207,65 @@ class SandboxManager:
                 repo_full_name=repo,
                 issue_number="release",
             )
-            self._populate_natives_cache(workspace, slot_uid=slot_uid)
+            self._populate_artifact_caches(workspace, profile=profile, slot_uid=slot_uid)
             return workspace
 
-    def _populate_natives_cache(self, workspace: Workspace, *, slot_uid: int | None = None) -> None:
-        """Copy cached native artifacts into the worktree on a cache hit."""
-        cache = self.natives_cache
-        if cache is None:
+    def _populate_artifact_caches(
+        self,
+        workspace: Workspace,
+        *,
+        profile: RepoProfile,
+        slot_uid: int | None = None,
+    ) -> None:
+        """Copy cached build artifacts into the worktree for every configured spec that hits.
+
+        Best-effort per spec: a key or populate failure is logged and the
+        remaining specs still run. The output dir is NOT required to exist —
+        a miss creates nothing, a hit implies this source state produces the
+        artifacts, so creating the dir is correct.
+        """
+        cache = self.artifact_cache
+        if cache is None or not profile.artifact_caches:
             return
-        native_dir = workspace.repo_dir / "packages" / "natives" / "native"
-        # NOTE: we deliberately do NOT require `native_dir.exists()` here. On
-        # a cache miss `populate_workspace` returns None without creating any
-        # directory; on a hit it mkdirs and copies in. That's the right
-        # behavior — a hit by definition implies this repo's source state
-        # produces natives, so creating the dir is correct.
-        try:
-            key = natives_compute_key(workspace.repo_dir)
-        except (subprocess.SubprocessError, RuntimeError, OSError) as exc:
-            log.debug(
-                "natives_cache key compute failed",
-                extra={"workspace": workspace.workspace_key, "err": redact_credentials(str(exc))},
+        owner = (slot_uid, slot_uid) if _slot_permissions_active(slot_uid) and slot_uid is not None else None
+        for spec in profile.artifact_caches:
+            try:
+                key = artifact_compute_key(workspace.repo_dir, spec)
+            except (subprocess.SubprocessError, RuntimeError, OSError) as exc:
+                log.debug(
+                    "artifact_cache key compute failed",
+                    extra={
+                        "workspace": workspace.workspace_key,
+                        "spec": spec.name,
+                        "err": redact_credentials(str(exc)),
+                    },
+                )
+                continue
+            try:
+                hit = cache.populate_workspace(
+                    spec,
+                    workspace.repo_full_name,
+                    key,
+                    workspace.repo_dir / spec.output_dir,
+                    owner=owner,
+                )
+            except OSError as exc:
+                log.warning(
+                    "artifact_cache populate failed",
+                    extra={"workspace": workspace.workspace_key, "spec": spec.name, "key": key, "err": str(exc)},
+                )
+                continue
+            log.info(
+                "artifact_cache",
+                extra={
+                    "action": "hit" if hit is not None else "miss",
+                    "workspace": workspace.workspace_key,
+                    "repo": workspace.repo_full_name,
+                    "spec": spec.name,
+                    "key": key,
+                    "files": [p.name for p in hit.files] if hit is not None else [],
+                },
             )
-            return
-        try:
-            owner = (slot_uid, slot_uid) if _slot_permissions_active(slot_uid) and slot_uid is not None else None
-            hit = cache.populate_workspace(workspace.repo_full_name, key, native_dir, owner=owner)
-        except OSError as exc:
-            log.warning(
-                "natives_cache populate failed",
-                extra={"workspace": workspace.workspace_key, "key": key, "err": str(exc)},
-            )
-            return
-        log.info(
-            "natives_cache",
-            extra={
-                "action": "hit" if hit is not None else "miss",
-                "workspace": workspace.workspace_key,
-                "repo": workspace.repo_full_name,
-                "key": key,
-                "files": [str(p.name) for p in hit.files] if hit is not None else [],
-            },
-        )
 
     def remove_workspace(self, *, repo: str, number: int | str) -> None:
         with self._repo_lock(repo):
@@ -1241,20 +1309,25 @@ class SandboxManager:
     def reclaim_workspace_caches(self, *, repo: str, number: int | str) -> bool:
         """Strip re-creatable dependency caches from an idle workspace.
 
-        Every task run reinstalls ``node_modules`` (see
-        ``host_tools.ensure_workspace_dependencies``), so between runs the
-        checkout's ``node_modules`` and the workspace-private bun install
-        cache are dead weight — multiple GB per issue that would otherwise
-        persist until the issue closes, which is exactly how the host runs
-        out of disk. ``--continue`` resumes are unaffected: session
+        Every task run re-bootstraps the workspace (see
+        ``host_tools.bootstrap_workspace``), so between runs the repo's
+        configured ``workspace.reclaim_dirs`` and the workspace-private XDG
+        cache are dead weight — potentially GBs per issue that would
+        otherwise persist until the issue closes, which is exactly how the
+        host runs out of disk. ``--continue`` resumes are unaffected: session
         transcripts, context, artifacts and the worktree survive.
 
         The rename pass runs under the per-repo lock (serialized against
         ``ensure_workspace``); the slow deletes happen after the lock is
         dropped. Returns True when anything was reclaimed.
         """
+        ws_config = self._profile(repo).workspace
         with self._repo_lock(repo):
-            staged = _stage_workspace_trash(self.workspace_root(repo, number))
+            staged = _stage_workspace_trash(
+                self.workspace_root(repo, number),
+                reclaim_dirs=ws_config.reclaim_dirs,
+                max_depth=ws_config.reclaim_max_depth,
+            )
         _purge_trash(staged)
         return bool(staged)
 
@@ -1264,7 +1337,9 @@ class SandboxManager:
         Crash-leftover recovery: called from ``WorkerPool.start()`` before
         the dispatch loop comes online, so no task can be touching a
         workspace and the per-repo locks are deliberately skipped. Returns
-        the number of workspaces that had something to reclaim.
+        the number of workspaces that had something to reclaim. Each
+        workspace's repo (and so its reclaim policy) is recovered from the
+        ``<owner>__<repo>__<number>`` directory name.
         """
         if not self.root.is_dir():
             return 0
@@ -1272,11 +1347,26 @@ class SandboxManager:
         for entry in sorted(self.root.iterdir()):
             if entry.name == "_pool" or entry.name.startswith(".") or not entry.is_dir():
                 continue
-            staged = _stage_workspace_trash(entry)
+            ws_config = self._profile_for_workspace_dir(entry.name).workspace
+            staged = _stage_workspace_trash(
+                entry,
+                reclaim_dirs=ws_config.reclaim_dirs,
+                max_depth=ws_config.reclaim_max_depth,
+            )
             if staged:
                 _purge_trash(staged)
                 count += 1
         return count
+
+    def _profile_for_workspace_dir(self, name: str) -> RepoProfile:
+        """Resolve the profile for a ``workspace_key`` dir name; default profile if unparseable."""
+        # GitHub owners cannot contain `_`, so the first `__` ends the owner;
+        # the last `__` starts the issue number (repo names may contain `__`).
+        prefix, _sep, _number = name.rpartition("__")
+        owner, sep, repo_name = prefix.partition("__")
+        if not sep or not owner or not repo_name:
+            return self._default_profile
+        return self._profile(f"{owner}/{repo_name}")
 
 
 __all__ = [
@@ -1287,7 +1377,7 @@ __all__ = [
     "Workspace",
     "make_branch",
     "rename_workspace_branch",
-    "validate_branch_slug",
     "redact_credentials",
+    "validate_branch_slug",
     "workspace_key",
 ]

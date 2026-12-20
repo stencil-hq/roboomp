@@ -19,7 +19,22 @@ from robomp.db import Database
 from robomp.git_ops import PushResult
 from robomp.github_client import GitHubClient, IssueIndexEntry, IssueInfo, RepoInfo
 from robomp.host_tools import AbortController, ReleaseToolContext, ToolBindings, build
+from robomp.repo_config import BootstrapStep, GateSpec, GateStage, PrivateCacheSpec, RepoProfile, WorkspaceConfig
 from robomp.sandbox import LocalGitTransport, Workspace
+
+# A JS/bun-style toolchain: autofix (mutating), typecheck, and a suite that only
+# gates PR creation. Each is skipped when `package.json` lacks the script.
+_BUN_FIX_GATE = GateSpec(name="fix", command=("bun", "run", "fix"), mutates=True, when_package_json_script="fix")
+_BUN_CHECK_GATE = GateSpec(name="check", command=("bun", "check"), when_package_json_script="check")
+_BUN_TEST_GATE = GateSpec(
+    name="test", command=("bun", "run", "test"), on=("open_pr",), when_package_json_script="test", timeout=3600.0
+)
+_BUN_PROFILE = RepoProfile(gates=(_BUN_FIX_GATE, _BUN_CHECK_GATE, _BUN_TEST_GATE))
+_BUN_CACHE_PROFILE = RepoProfile(
+    workspace=WorkspaceConfig(
+        private_caches=(PrivateCacheSpec(name="bun-install", relpath="bun-install", env="BUN_INSTALL_CACHE_DIR"),)
+    )
+)
 
 
 def _stub_workspace(tmp_path: Path) -> Workspace:
@@ -92,7 +107,12 @@ def _stop_loop(loop: asyncio.AbstractEventLoop, t: threading.Thread) -> None:
 
 
 def _bindings(
-    db: Database, tmp_path: Path, transport: httpx.MockTransport, *, slot_uid: int | None = None
+    db: Database,
+    tmp_path: Path,
+    transport: httpx.MockTransport,
+    *,
+    slot_uid: int | None = None,
+    repo_profile: RepoProfile | None = None,
 ) -> tuple[ToolBindings, asyncio.AbstractEventLoop, threading.Thread]:
     github = GitHubClient("token", transport=transport)
     loop, thread = _make_loop_in_background()
@@ -107,6 +127,7 @@ def _bindings(
         author_name="robomp-bot",
         author_email="robomp-bot@example.invalid",
         slot_uid=slot_uid,
+        repo_profile=repo_profile if repo_profile is not None else RepoProfile(),
     )
     db.upsert_issue(
         key=bindings.issue_key,
@@ -131,7 +152,13 @@ def test_repo_command_env_scrubs_secrets_and_uses_workspace_cache(
     monkeypatch.setenv("ROBOMP_GH_PROXY_HMAC_KEY", "secret-proxy")
     monkeypatch.setenv("BUN_INSTALL_CACHE_DIR", "/data/cache/bun-cache")
 
-    bindings, loop, thread = _bindings(db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)), slot_uid=2001)
+    bindings, loop, thread = _bindings(
+        db,
+        tmp_path,
+        httpx.MockTransport(lambda _r: httpx.Response(500)),
+        slot_uid=2001,
+        repo_profile=_BUN_CACHE_PROFILE,
+    )
     try:
         env = host_tools._repo_command_env(bindings)
     finally:
@@ -158,13 +185,19 @@ def test_run_repo_command_uses_slot_identity_kwargs(
 ) -> None:
     import subprocess
 
-    bindings, loop, thread = _bindings(db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)), slot_uid=2001)
+    bindings, loop, thread = _bindings(
+        db,
+        tmp_path,
+        httpx.MockTransport(lambda _r: httpx.Response(500)),
+        slot_uid=2001,
+        repo_profile=_BUN_CACHE_PROFILE,
+    )
     captured: dict[str, Any] = {}
 
     monkeypatch.setattr(
         host_tools,
         "_slot_subprocess_kwargs",
-        lambda uid: {"user": uid, "group": uid, "extra_groups": [2000], "umask": 0o002},
+        lambda uid, *, slot_group: {"user": uid, "group": uid, "extra_groups": [2000], "umask": 0o002},
     )
 
     def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -189,108 +222,444 @@ def test_run_repo_command_uses_slot_identity_kwargs(
     assert kwargs["env"]["BUN_INSTALL_CACHE_DIR"].endswith("/.omp-xdg/cache/bun-install")
 
 
-def _write_bun_repo(repo_dir: Path) -> None:
-    repo_dir.mkdir(parents=True, exist_ok=True)
+def _record_repo_commands(
+    monkeypatch: pytest.MonkeyPatch,
+    respond: Any = None,
+) -> list[tuple[str, ...]]:
+    """Replace `_run_repo_command` with a recorder; `respond(cmd)` builds each result (default: exit 0)."""
+    captured: list[tuple[str, ...]] = []
+
+    def fake_run_repo_command(
+        _b: ToolBindings, cmd: list[str] | tuple[str, ...], **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        captured.append(tuple(cmd))
+        if respond is not None:
+            return respond(tuple(cmd))
+        return subprocess.CompletedProcess(list(cmd), 0, "", "")
+
+    monkeypatch.setattr(host_tools, "_run_repo_command", fake_run_repo_command)
+    return captured
+
+
+_BUN_INSTALL_STEP = BootstrapStep(
+    name="bun-install",
+    command=("bun", "install", "--frozen-lockfile", "--ignore-scripts"),
+    when_files=("package.json", "bun.lock"),
+)
+_UV_SYNC_STEP = BootstrapStep(name="uv-sync", command=("uv", "sync", "--frozen"), when_files=("pyproject.toml",))
+
+
+def test_bootstrap_workspace_runs_applicable_steps_in_order(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = RepoProfile(
+        workspace=WorkspaceConfig(
+            bootstrap=(
+                _BUN_INSTALL_STEP,
+                _UV_SYNC_STEP,
+                BootstrapStep(name="cargo-fetch", command=("cargo", "fetch"), when_files=("Cargo.toml",)),
+            )
+        )
+    )
+    bindings, loop, thread = _bindings(
+        db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)), repo_profile=profile
+    )
+    repo_dir = bindings.workspace.repo_dir
     (repo_dir / "package.json").write_text('{"name":"x"}', encoding="utf-8")
     (repo_dir / "bun.lock").write_text("{}", encoding="utf-8")
-
-
-def test_ensure_workspace_dependencies_installs_when_missing(
-    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import subprocess
-
-    bindings, loop, thread = _bindings(db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)))
-    _write_bun_repo(bindings.workspace.repo_dir)
-    captured: list[tuple[str, ...]] = []
-
-    def fake_run_repo_command(
-        _b: ToolBindings, cmd: list[str] | tuple[str, ...], *, timeout: float | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        captured.append(tuple(cmd))
-        return subprocess.CompletedProcess(list(cmd), 0, "449 packages installed", "")
-
-    monkeypatch.setattr(host_tools, "_run_repo_command", fake_run_repo_command)
+    (repo_dir / "pyproject.toml").write_text("[project]\nname = 'x'\n", encoding="utf-8")
+    captured = _record_repo_commands(monkeypatch)
     try:
-        host_tools.ensure_workspace_dependencies(bindings)
+        host_tools.bootstrap_workspace(bindings)
     finally:
         _stop_loop(loop, thread)
 
-    assert captured == [("bun", "install", "--frozen-lockfile", "--ignore-scripts")]
+    # No Cargo.toml → cargo-fetch skipped; the rest ran in configured order.
+    assert captured == [
+        ("bun", "install", "--frozen-lockfile", "--ignore-scripts"),
+        ("uv", "sync", "--frozen"),
+    ]
 
 
-def test_ensure_workspace_dependencies_reinstalls_when_node_modules_present(
+def test_bootstrap_workspace_skips_step_when_any_when_file_missing(
     db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # A bare node_modules/ dir is NOT a "fully installed" sentinel: a prior
-    # install that timed out or crashed half-way leaves a partial tree. The
-    # frozen install must still run so bun re-links anything missing, instead
-    # of skipping forever and leaving the resolver broken.
-    import subprocess
-
-    bindings, loop, thread = _bindings(db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)))
-    _write_bun_repo(bindings.workspace.repo_dir)
-    (bindings.workspace.repo_dir / "node_modules").mkdir()
-    captured: list[tuple[str, ...]] = []
-
-    def fake_run_repo_command(
-        _b: ToolBindings, cmd: list[str] | tuple[str, ...], *, timeout: float | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        captured.append(tuple(cmd))
-        return subprocess.CompletedProcess(list(cmd), 0, "Checked 449 packages", "")
-
-    monkeypatch.setattr(host_tools, "_run_repo_command", fake_run_repo_command)
+    profile = RepoProfile(workspace=WorkspaceConfig(bootstrap=(_BUN_INSTALL_STEP,)))
+    bindings, loop, thread = _bindings(
+        db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)), repo_profile=profile
+    )
+    # package.json alone is not enough: bun.lock is also required.
+    (bindings.workspace.repo_dir / "package.json").write_text('{"name":"x"}', encoding="utf-8")
+    captured = _record_repo_commands(monkeypatch)
     try:
-        host_tools.ensure_workspace_dependencies(bindings)
+        host_tools.bootstrap_workspace(bindings)
     finally:
         _stop_loop(loop, thread)
 
-    assert captured == [("bun", "install", "--frozen-lockfile", "--ignore-scripts")]
+    assert captured == []
 
 
-def test_ensure_workspace_dependencies_skips_non_bun_repo(
+def test_bootstrap_workspace_default_profile_runs_nothing(
     db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # repo_dir exists (created by _stub_workspace) but has no package.json/bun.lock.
     bindings, loop, thread = _bindings(db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)))
-    called = False
-
-    def fail_run(*_a: Any, **_k: Any) -> Any:
-        nonlocal called
-        called = True
-        raise AssertionError("must not install in a non-bun repo")
-
-    monkeypatch.setattr(host_tools, "_run_repo_command", fail_run)
+    (bindings.workspace.repo_dir / "package.json").write_text('{"name":"x"}', encoding="utf-8")
+    (bindings.workspace.repo_dir / "bun.lock").write_text("{}", encoding="utf-8")
+    captured = _record_repo_commands(monkeypatch)
     try:
-        host_tools.ensure_workspace_dependencies(bindings)
+        host_tools.bootstrap_workspace(bindings)
     finally:
         _stop_loop(loop, thread)
 
-    assert called is False
+    assert captured == []
 
 
-def test_ensure_workspace_dependencies_swallows_install_failure(
+def test_bootstrap_workspace_best_effort_failures_continue_to_next_step(
     db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import subprocess
+    profile = RepoProfile(
+        workspace=WorkspaceConfig(
+            bootstrap=(
+                BootstrapStep(name="missing-tool", command=("no-such-tool", "setup")),
+                BootstrapStep(name="stale-lock", command=("uv", "sync", "--frozen")),
+                BootstrapStep(name="hangs", command=("make", "deps"), timeout=1.0),
+                BootstrapStep(name="last", command=("true",)),
+            )
+        )
+    )
+    bindings, loop, thread = _bindings(
+        db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)), repo_profile=profile
+    )
 
-    bindings, loop, thread = _bindings(db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)))
-    _write_bun_repo(bindings.workspace.repo_dir)
+    def respond(cmd: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "no-such-tool":
+            raise FileNotFoundError(2, "No such file or directory", "no-such-tool")
+        if cmd[0] == "make":
+            raise subprocess.TimeoutExpired(list(cmd), 1.0)
+        if cmd[0] == "uv":
+            return subprocess.CompletedProcess(list(cmd), 1, "", "lockfile out of date")
+        return subprocess.CompletedProcess(list(cmd), 0, "", "")
 
-    def failing_run(
-        _b: ToolBindings, cmd: list[str] | tuple[str, ...], *, timeout: float | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(list(cmd), 1, "", "lockfile out of date")
-
-    monkeypatch.setattr(host_tools, "_run_repo_command", failing_run)
+    captured = _record_repo_commands(monkeypatch, respond)
     try:
-        # A stale frozen lockfile (e.g. a PR that bumped deps) must not raise —
-        # the agent can still install itself or report the gap.
-        host_tools.ensure_workspace_dependencies(bindings)
+        host_tools.bootstrap_workspace(bindings)
     finally:
         _stop_loop(loop, thread)
 
-    assert not (bindings.workspace.repo_dir / "node_modules").exists()
+    assert [cmd[0] for cmd in captured] == ["no-such-tool", "uv", "make", "true"]
+
+
+@pytest.mark.parametrize("failure", ["exit", "missing"])
+def test_bootstrap_workspace_required_step_failure_raises_and_stops(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    profile = RepoProfile(
+        workspace=WorkspaceConfig(
+            bootstrap=(
+                BootstrapStep(name="toolchain", command=("rustup", "show"), best_effort=False),
+                BootstrapStep(name="after", command=("true",)),
+            )
+        )
+    )
+    bindings, loop, thread = _bindings(
+        db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)), repo_profile=profile
+    )
+
+    def respond(cmd: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+        if failure == "missing":
+            raise FileNotFoundError(2, "No such file or directory", cmd[0])
+        return subprocess.CompletedProcess(list(cmd), 3, "", "toolchain not installed")
+
+    captured = _record_repo_commands(monkeypatch, respond)
+    try:
+        with pytest.raises(RuntimeError, match="toolchain"):
+            host_tools.bootstrap_workspace(bindings)
+    finally:
+        _stop_loop(loop, thread)
+
+    assert captured == [("rustup", "show")]
+
+
+_GIT_STATUS = ("git", "status", "--porcelain", "--untracked-files=normal")
+_RUFF_FORMAT_GATE = GateSpec(
+    name="ruff-format", command=("ruff", "format", "."), mutates=True, when_files=("pyproject.toml",)
+)
+_RUFF_CHECK_GATE = GateSpec(name="ruff-check", command=("ruff", "check", "."), when_files=("pyproject.toml",))
+_PYTEST_GATE = GateSpec(name="pytest", command=("pytest", "-q"), on=("open_pr",), timeout=5.0)
+_CLIPPY_GATE = GateSpec(name="clippy", command=("cargo", "clippy"), when_files=("Cargo.toml",))
+_PY_PROFILE = RepoProfile(gates=(_RUFF_FORMAT_GATE, _RUFF_CHECK_GATE, _CLIPPY_GATE, _PYTEST_GATE))
+
+
+def _audit_rows(db: Database, tool: str) -> list[tuple[dict[str, Any], str | None]]:
+    rows = db._conn.execute("SELECT result_json, error FROM tool_calls WHERE tool=? ORDER BY id", (tool,)).fetchall()
+    return [(json.loads(r["result_json"] or "{}"), r["error"]) for r in rows]
+
+
+def test_pre_publish_gates_default_profile_runs_nothing(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bindings, loop, thread = _bindings(db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)))
+    # Even a repo that looks like a JS project gets no implicit gates.
+    (bindings.workspace.repo_dir / "package.json").write_text(
+        json.dumps({"scripts": {"fix": "biome", "check": "tsc", "test": "bun test"}}), encoding="utf-8"
+    )
+    captured = _record_repo_commands(monkeypatch)
+    stages: tuple[GateStage, ...] = ("push", "open_pr", "retag")
+    try:
+        for stage in stages:
+            for skip in (False, True):
+                host_tools._run_pre_publish_gates(
+                    bindings, {}, tool_name="gh_push_branch", stage=stage, stage_label=stage, skip_checks=skip
+                )
+    finally:
+        _stop_loop(loop, thread)
+
+    assert captured == []
+    assert _audit_rows(db, "gh_push_branch") == []
+
+
+@pytest.mark.parametrize(
+    ("stage", "expected"),
+    [
+        ("push", [_GIT_STATUS, ("ruff", "format", "."), _GIT_STATUS, ("ruff", "check", ".")]),
+        ("open_pr", [_GIT_STATUS, ("ruff", "format", "."), _GIT_STATUS, ("ruff", "check", "."), ("pytest", "-q")]),
+    ],
+)
+def test_pre_publish_gates_run_configured_non_js_toolchain_for_stage(
+    db: Database,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: GateStage,
+    expected: list[tuple[str, ...]],
+) -> None:
+    bindings, loop, thread = _bindings(
+        db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)), repo_profile=_PY_PROFILE
+    )
+    # pyproject.toml present, Cargo.toml absent → clippy is skipped by `when_files`.
+    (bindings.workspace.repo_dir / "pyproject.toml").write_text("[project]\nname = 'x'\n", encoding="utf-8")
+    captured = _record_repo_commands(monkeypatch)
+    try:
+        host_tools._run_pre_publish_gates(bindings, {}, tool_name="gh_open_pr", stage=stage, stage_label=stage)
+    finally:
+        _stop_loop(loop, thread)
+
+    assert captured == expected
+
+
+def test_pre_publish_gates_skip_package_json_gate_without_script(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bindings, loop, thread = _bindings(
+        db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)), repo_profile=_BUN_PROFILE
+    )
+    (bindings.workspace.repo_dir / "package.json").write_text(
+        json.dumps({"scripts": {"check": "tsc --noEmit"}}), encoding="utf-8"
+    )
+    captured = _record_repo_commands(monkeypatch)
+    try:
+        host_tools._run_pre_publish_gates(bindings, {}, tool_name="gh_open_pr", stage="open_pr", stage_label="open PR")
+    finally:
+        _stop_loop(loop, thread)
+
+    # No `scripts.fix` / `scripts.test`: neither the formatter nor its dirty-tree probe ran.
+    assert captured == [("bun", "check")]
+
+
+def test_pre_publish_gates_skip_checks_audits_each_gate_but_still_probes_before_mutating(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bindings, loop, thread = _bindings(
+        db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)), repo_profile=_PY_PROFILE
+    )
+    (bindings.workspace.repo_dir / "pyproject.toml").write_text("[project]\nname = 'x'\n", encoding="utf-8")
+    captured = _record_repo_commands(monkeypatch)
+    try:
+        host_tools._run_pre_publish_gates(
+            bindings, {}, tool_name="gh_open_pr", stage="open_pr", stage_label="open PR", skip_checks=True
+        )
+    finally:
+        _stop_loop(loop, thread)
+
+    assert captured == [_GIT_STATUS]
+    assert [result for result, _err in _audit_rows(db, "gh_open_pr")] == [
+        {"skipped": "ruff-format", "command": "ruff format .", "reason": "skip_checks=true"},
+        {"skipped": "ruff-check", "command": "ruff check .", "reason": "skip_checks=true"},
+        {"skipped": "pytest", "command": "pytest -q", "reason": "skip_checks=true"},
+    ]
+
+
+@pytest.mark.parametrize("skip_checks", [False, True])
+def test_pre_publish_gates_refuse_dirty_tree_before_mutating_gate(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skip_checks: bool
+) -> None:
+    bindings, loop, thread = _bindings(
+        db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)), repo_profile=_PY_PROFILE
+    )
+    (bindings.workspace.repo_dir / "pyproject.toml").write_text("[project]\nname = 'x'\n", encoding="utf-8")
+
+    def respond(cmd: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+        stdout = "?? stowaway.py\n" if cmd == _GIT_STATUS else ""
+        return subprocess.CompletedProcess(list(cmd), 0, stdout, "")
+
+    captured = _record_repo_commands(monkeypatch, respond)
+    try:
+        with pytest.raises(RpcCommandError) as exc:
+            host_tools._run_pre_publish_gates(
+                bindings, {}, tool_name="gh_push_branch", stage="push", stage_label="push", skip_checks=skip_checks
+            )
+    finally:
+        _stop_loop(loop, thread)
+
+    assert "refusing to push: dirty worktree before `ruff format .`" in str(exc.value)
+    assert "stowaway.py" in str(exc.value)
+    assert captured == [_GIT_STATUS]
+
+
+@pytest.mark.parametrize(
+    ("rev_list", "head_identity", "expected"),
+    [
+        ("", "robomp-bot\x1frobomp-bot@example.invalid\n", "no commit of yours to fold them into"),
+        ("abc123\n", "alice\x1falice@example.com\n", "HEAD is authored by alice <alice@example.com>"),
+    ],
+)
+def test_pre_publish_gates_refuse_to_amend_mutating_diff_into_unsafe_head(
+    db: Database,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rev_list: str,
+    head_identity: str,
+    expected: str,
+) -> None:
+    bindings, loop, thread = _bindings(
+        db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)), repo_profile=_PY_PROFILE
+    )
+    (bindings.workspace.repo_dir / "pyproject.toml").write_text("[project]\nname = 'x'\n", encoding="utf-8")
+    status_calls = 0
+
+    def respond(cmd: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+        nonlocal status_calls
+        stdout = ""
+        if cmd == _GIT_STATUS:
+            status_calls += 1
+            # Clean before the formatter, dirty after it.
+            stdout = "" if status_calls == 1 else " M src.py\n"
+        elif cmd[:3] == ("git", "rev-list", "-n"):
+            stdout = rev_list
+        elif cmd[:2] == ("git", "log"):
+            stdout = head_identity
+        return subprocess.CompletedProcess(list(cmd), 0, stdout, "")
+
+    captured = _record_repo_commands(monkeypatch, respond)
+    try:
+        with pytest.raises(RpcCommandError) as exc:
+            host_tools._run_pre_publish_gates(
+                bindings, {}, tool_name="gh_push_branch", stage="push", stage_label="push"
+            )
+    finally:
+        _stop_loop(loop, thread)
+
+    msg = str(exc.value)
+    assert "refusing to push: `ruff format .` changed files" in msg
+    assert expected in msg
+    assert ("git", "add", "-A") not in captured
+    assert ("git", "commit", "--amend", "--no-edit") not in captured
+    # The refusal stops before any later gate runs.
+    assert ("ruff", "check", ".") not in captured
+
+
+def test_pre_publish_gates_amend_mutating_diff_into_bot_head(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bindings, loop, thread = _bindings(
+        db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)), repo_profile=_PY_PROFILE
+    )
+    (bindings.workspace.repo_dir / "pyproject.toml").write_text("[project]\nname = 'x'\n", encoding="utf-8")
+    status_calls = 0
+
+    def respond(cmd: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+        nonlocal status_calls
+        stdout = ""
+        if cmd == _GIT_STATUS:
+            status_calls += 1
+            stdout = "" if status_calls == 1 else " M src.py\n"
+        elif cmd[:3] == ("git", "rev-list", "-n"):
+            stdout = "abc123\n"
+        elif cmd[:2] == ("git", "log"):
+            stdout = "robomp-bot\x1frobomp-bot@example.invalid\n"
+        return subprocess.CompletedProcess(list(cmd), 0, stdout, "")
+
+    captured = _record_repo_commands(monkeypatch, respond)
+    try:
+        host_tools._run_pre_publish_gates(
+            bindings, {"base": "release"}, tool_name="gh_open_pr", stage="push", stage_label="push"
+        )
+    finally:
+        _stop_loop(loop, thread)
+
+    assert captured == [
+        _GIT_STATUS,
+        ("ruff", "format", "."),
+        _GIT_STATUS,
+        ("git", "rev-list", "-n", "1", "origin/release..HEAD"),
+        ("git", "log", "-1", "--format=%an%x1f%ae", "HEAD"),
+        ("git", "add", "-A"),
+        ("git", "commit", "--amend", "--no-edit"),
+        ("ruff", "check", "."),
+    ]
+
+
+def test_pre_publish_gates_timeout_reports_gate_and_truncated_output(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = RepoProfile(gates=(_PYTEST_GATE,))
+    bindings, loop, thread = _bindings(
+        db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)), repo_profile=profile
+    )
+    huge = "x" * (host_tools._PRE_PR_CHECK_MAX_OUTPUT + 500) + "LAST-LINE"
+
+    def respond(cmd: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(list(cmd), 5.0, output=huge)
+
+    _record_repo_commands(monkeypatch, respond)
+    try:
+        with pytest.raises(RpcCommandError) as exc:
+            host_tools._run_pre_publish_gates(
+                bindings, {}, tool_name="gh_open_pr", stage="open_pr", stage_label="open PR"
+            )
+    finally:
+        _stop_loop(loop, thread)
+
+    assert isinstance(exc.value.error, dict)
+    msg = exc.value.error["message"]
+    assert "refusing to open PR: the `pytest` gate (`pytest -q`) timed out after 5s" in msg
+    assert f"output truncated to last {host_tools._PRE_PR_CHECK_MAX_OUTPUT} characters" in msg
+    assert msg.count("x") <= host_tools._PRE_PR_CHECK_MAX_OUTPUT + 200
+    assert "LAST-LINE" in msg
+    (_result, error) = _audit_rows(db, "gh_open_pr")[-1]
+    assert error is not None and "timed out" in error
+
+
+def test_pre_publish_gates_missing_executable_names_the_command(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = RepoProfile(gates=(_PYTEST_GATE,))
+    bindings, loop, thread = _bindings(
+        db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)), repo_profile=profile
+    )
+
+    def respond(cmd: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+        raise FileNotFoundError(2, "No such file or directory", cmd[0])
+
+    _record_repo_commands(monkeypatch, respond)
+    try:
+        with pytest.raises(RpcCommandError) as exc:
+            host_tools._run_pre_publish_gates(
+                bindings, {}, tool_name="gh_open_pr", stage="open_pr", stage_label="open PR"
+            )
+    finally:
+        _stop_loop(loop, thread)
+
+    assert "the `pytest` gate (`pytest -q`) is required before open PR, but `pytest` is not on PATH" in str(exc.value)
 
 
 def test_guarded_push_branch_rev_parse_runs_via_repo_command_and_passes_slot_uid(
@@ -338,7 +707,7 @@ def test_guarded_push_branch_rev_parse_runs_via_repo_command_and_passes_slot_uid
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(host_tools, "_run_repo_command", fake_run_repo_command)
-    monkeypatch.setattr(host_tools, "_share_git_metadata_with_slots", lambda _repo_dir, _slot_uid: None)
+    monkeypatch.setattr(host_tools, "_share_git_metadata_with_slots", lambda _repo_dir, _slot_uid, **_kw: None)
     try:
         head = host_tools._guarded_push_branch(bindings, {}, "gh_push_branch", bindings.workspace.branch)
     finally:
@@ -3026,7 +3395,7 @@ def test_gh_open_pr_refuses_failed_bun_check_before_push_or_pr(
             },
         )
 
-    bindings, loop, t = _bindings(db, tmp_path, httpx.MockTransport(handler))
+    bindings, loop, t = _bindings(db, tmp_path, httpx.MockTransport(handler), repo_profile=_BUN_PROFILE)
     db.set_issue_classification(bindings.issue_key, "bug")
     fakebin = tmp_path / "fakebin"
     fakebin.mkdir()
@@ -3055,7 +3424,7 @@ def test_gh_open_pr_refuses_failed_bun_check_before_push_or_pr(
 
     msg = str(exc.value)
     assert "refusing to open PR" in msg
-    assert "`bun check` failed before open PR" in msg
+    assert "the `check` gate (`bun check`) failed before open PR" in msg
     assert "TypeError: property missing" in msg
     assert not opened_pr
     row = db._conn.execute("SELECT error FROM tool_calls WHERE tool='gh_open_pr' ORDER BY id DESC LIMIT 1").fetchone()
@@ -3085,7 +3454,7 @@ def test_gh_open_pr_refuses_failed_bun_run_test_before_push_or_pr(
             },
         )
 
-    bindings, loop, t = _bindings(db, tmp_path, httpx.MockTransport(handler))
+    bindings, loop, t = _bindings(db, tmp_path, httpx.MockTransport(handler), repo_profile=_BUN_PROFILE)
     db.set_issue_classification(bindings.issue_key, "bug")
     fakebin = tmp_path / "fakebin"
     fakebin.mkdir()
@@ -3118,7 +3487,7 @@ def test_gh_open_pr_refuses_failed_bun_run_test_before_push_or_pr(
 
     msg = str(exc.value)
     assert "refusing to open PR" in msg
-    assert "`bun run test` failed before open PR" in msg
+    assert "the `test` gate (`bun run test`) failed before open PR" in msg
     assert "expect(received).toBe(expected)" in msg
     assert not opened_pr
     row = db._conn.execute("SELECT error FROM tool_calls WHERE tool='gh_open_pr' ORDER BY id DESC LIMIT 1").fetchone()
@@ -3369,6 +3738,7 @@ def test_gh_push_branch_runs_fix_and_check_before_pushing(
             loop=loop,
             author_name="robomp-bot",
             author_email="robomp-bot@example.invalid",
+            repo_profile=_BUN_PROFILE,
         )
         db.upsert_issue(
             key=bindings.issue_key,
@@ -3693,6 +4063,7 @@ def test_gh_push_branch_aborts_on_failed_bun_check(
             loop=loop,
             author_name="robomp-bot",
             author_email="robomp-bot@example.invalid",
+            repo_profile=_BUN_PROFILE,
         )
         db.upsert_issue(
             key=bindings.issue_key,
@@ -3711,7 +4082,7 @@ def test_gh_push_branch_aborts_on_failed_bun_check(
 
     msg = str(exc.value)
     assert "refusing to push" in msg
-    assert "`bun check` failed before push" in msg
+    assert "the `check` gate (`bun check`) failed before push" in msg
     assert "TypeError: property missing" in msg
     # The branch must not have reached the remote.
     refs = subprocess.run(
@@ -3849,6 +4220,7 @@ def test_gh_push_branch_skip_checks_bypasses_failing_bun_check(
             loop=loop,
             author_name="robomp-bot",
             author_email="robomp-bot@example.invalid",
+            repo_profile=_BUN_PROFILE,
         )
         db.upsert_issue(
             key=bindings.issue_key,
@@ -3881,8 +4253,10 @@ def test_gh_push_branch_skip_checks_bypasses_failing_bun_check(
         "SELECT tool, result_json FROM tool_calls WHERE tool='gh_push_branch' ORDER BY id"
     ).fetchall()
     skipped = [json.loads(r["result_json"] or "{}") for r in rows]
-    assert any(s.get("skipped") == "bun_run_fix" for s in skipped)
-    assert any(s.get("skipped") == "bun_check" for s in skipped)
+    assert {"skipped": "fix", "command": "bun run fix", "reason": "skip_checks=true"} in skipped
+    assert {"skipped": "check", "command": "bun check", "reason": "skip_checks=true"} in skipped
+    # The suite gates PR creation only, so a push never even audits it.
+    assert not any(s.get("skipped") == "test" for s in skipped)
 
 
 def test_gh_push_branch_skip_checks_still_refuses_dirty_worktree(
@@ -3937,14 +4311,11 @@ def test_gh_push_branch_skip_checks_still_refuses_dirty_worktree(
         author_name="robomp-bot",
         author_email="robomp-bot@example.invalid",
     )
-    # package.json declares scripts.fix so the dirty-tree gate inside
-    # _run_pre_publish_bun_fix actually runs (the helper short-circuits to
-    # a no-op when there is no scripts.fix entry).
-    (ws.repo_dir / "package.json").write_text(
-        json.dumps({"scripts": {"fix": "ruff format"}}) + "\n",
-        encoding="utf-8",
-    )
-    subprocess.run(["git", "-C", str(ws.repo_dir), "add", "package.json"], check=True, capture_output=True)
+    # A non-JS mutating gate guarded by `when_files`: pyproject.toml is
+    # committed, so the gate applies and its dirty-tree check runs even
+    # though skip_checks bypasses the formatter itself.
+    (ws.repo_dir / "pyproject.toml").write_text("[project]\nname = 'widget'\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(ws.repo_dir), "add", "pyproject.toml"], check=True, capture_output=True)
     subprocess.run(
         [
             "git",
@@ -3987,6 +4358,16 @@ def test_gh_push_branch_skip_checks_still_refuses_dirty_worktree(
             loop=loop,
             author_name="robomp-bot",
             author_email="robomp-bot@example.invalid",
+            repo_profile=RepoProfile(
+                gates=(
+                    GateSpec(
+                        name="ruff-format",
+                        command=("ruff", "format", "."),
+                        mutates=True,
+                        when_files=("pyproject.toml",),
+                    ),
+                )
+            ),
         )
         db.upsert_issue(
             key=bindings.issue_key,
@@ -4004,7 +4385,7 @@ def test_gh_push_branch_skip_checks_still_refuses_dirty_worktree(
         _stop_loop(loop, thread)
 
     msg = str(exc.value)
-    assert "dirty worktree" in msg
+    assert "dirty worktree before `ruff format .`" in msg
     # Branch did NOT reach the remote.
     refs = subprocess.run(
         ["git", "-C", str(bare), "for-each-ref", "--format=%(refname)"],
@@ -4154,6 +4535,7 @@ def test_gh_open_pr_runs_fix_then_check_and_amends_formatter_diff(
             loop=loop,
             author_name="robomp-bot",
             author_email="robomp-bot@example.invalid",
+            repo_profile=_BUN_PROFILE,
         )
         db.upsert_issue(
             key=bindings.issue_key,
@@ -4335,6 +4717,7 @@ def test_gh_open_pr_skip_checks_bypasses_failing_bun_run_test(
             loop=loop,
             author_name="robomp-bot",
             author_email="robomp-bot@example.invalid",
+            repo_profile=_BUN_PROFILE,
         )
         db.upsert_issue(
             key=bindings.issue_key,
@@ -4356,9 +4739,9 @@ def test_gh_open_pr_skip_checks_bypasses_failing_bun_run_test(
     assert not bun_invocations.exists(), bun_invocations.read_text()
     rows = db._conn.execute("SELECT result_json FROM tool_calls WHERE tool='gh_open_pr' ORDER BY id").fetchall()
     skipped = [json.loads(r["result_json"] or "{}") for r in rows]
-    assert any(s.get("skipped") == "bun_run_fix" for s in skipped)
-    assert any(s.get("skipped") == "bun_check" for s in skipped)
-    assert any(s.get("skipped") == "bun_run_test" for s in skipped)
+    assert {"skipped": "fix", "command": "bun run fix", "reason": "skip_checks=true"} in skipped
+    assert {"skipped": "check", "command": "bun check", "reason": "skip_checks=true"} in skipped
+    assert {"skipped": "test", "command": "bun run test", "reason": "skip_checks=true"} in skipped
 
 
 def test_gh_open_pr_refuses_dirty_worktree_before_fix(
@@ -4486,6 +4869,7 @@ def test_gh_open_pr_refuses_dirty_worktree_before_fix(
             loop=loop,
             author_name="robomp-bot",
             author_email="robomp-bot@example.invalid",
+            repo_profile=_BUN_PROFILE,
         )
         db.upsert_issue(
             key=bindings.issue_key,
@@ -4662,6 +5046,7 @@ def test_gh_open_pr_skips_fix_when_no_script(db: Database, tmp_path: Path, monke
             loop=loop,
             author_name="robomp-bot",
             author_email="robomp-bot@example.invalid",
+            repo_profile=_BUN_PROFILE,
         )
         db.upsert_issue(
             key=bindings.issue_key,
