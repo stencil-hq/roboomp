@@ -9,7 +9,7 @@ dataclasses (`IssueInfo`, `RepoInfo`, …) defined in `github_client`.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from robomp.github_client import (
     CommentInfo,
@@ -22,6 +22,7 @@ from robomp.github_client import (
     ReactionInfo,
     ReleaseInfo,
     RepoInfo,
+    RepoLabelInfo,
     ReviewCommentInfo,
     WorkflowJobInfo,
     WorkflowRunInfo,
@@ -100,6 +101,10 @@ class GitHubBackend(Protocol):
 
     async def add_issue_labels(self, repo: str, number: int, labels: list[str]) -> tuple[str, ...]: ...
     async def remove_issue_label(self, repo: str, number: int, label: str) -> None: ...
+    async def list_repo_labels(self, repo: str) -> list[RepoLabelInfo]: ...
+    async def ensure_repo_label(
+        self, repo: str, *, name: str, color: str, description: str = ""
+    ) -> Literal["created", "updated", "unchanged"]: ...
 
     async def submit_pr_review(
         self,

@@ -14,12 +14,14 @@ import pytest
 from omp_rpc import HostToolContext, RpcCommandError
 
 from robomp import host_tools
+from robomp.artifact_cache import ArtifactCache
 from robomp.config import Settings
 from robomp.db import Database
 from robomp.git_ops import PushResult
 from robomp.github_client import GitHubClient, IssueIndexEntry, IssueInfo, RepoInfo
 from robomp.host_tools import AbortController, ReleaseToolContext, ToolBindings, build
 from robomp.repo_config import (
+    ArtifactCacheSpec,
     BootstrapStep,
     CustomLabelDimension,
     GateSpec,
@@ -399,6 +401,115 @@ def test_bootstrap_workspace_required_step_failure_raises_and_stops(
         _stop_loop(loop, thread)
 
     assert captured == [("rustup", "show")]
+
+
+def _build_spec(*, build_on_miss: bool) -> ArtifactCacheSpec:
+    return ArtifactCacheSpec(
+        name="native",
+        key_paths=("crates",),
+        output_dir="dist",
+        required_files=("native.node",),
+        build_command=("cargo", "build", "--release"),
+        build_on_miss=build_on_miss,
+    )
+
+
+def _artifact_build_bindings(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spec: ArtifactCacheSpec
+) -> tuple[ToolBindings, asyncio.AbstractEventLoop, threading.Thread, ArtifactCache]:
+    monkeypatch.setattr(host_tools, "artifact_compute_key", lambda _repo_dir, _spec: "k1")
+    bindings, loop, thread = _bindings(
+        db,
+        tmp_path,
+        httpx.MockTransport(lambda _r: httpx.Response(500)),
+        repo_profile=RepoProfile(artifact_caches=(spec,)),
+    )
+    return bindings, loop, thread, ArtifactCache(tmp_path / "artifact-cache")
+
+
+def _writing_build(bindings: ToolBindings, *, returncode: int = 0) -> Any:
+    def respond(cmd: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+        out = bindings.workspace.repo_dir / "dist"
+        out.mkdir(exist_ok=True)
+        (out / "native.node").write_bytes(b"binary")
+        return subprocess.CompletedProcess(list(cmd), returncode, "", "boom" if returncode else "")
+
+    return respond
+
+
+def test_build_missing_artifact_caches_hit_populates_without_building(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = _build_spec(build_on_miss=True)
+    bindings, loop, thread, cache = _artifact_build_bindings(db, tmp_path, monkeypatch, spec)
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "native.node").write_bytes(b"cached")
+    assert cache.capture(spec, "octo/widget", "k1", seed) is not None
+    captured = _record_repo_commands(monkeypatch)
+    try:
+        results = host_tools.build_missing_artifact_caches(bindings, artifact_cache=cache)
+    finally:
+        _stop_loop(loop, thread)
+
+    assert results == [{"name": "native", "key": "k1", "status": "hit"}]
+    assert captured == []
+    assert (bindings.workspace.repo_dir / "dist" / "native.node").read_bytes() == b"cached"
+
+
+def test_build_missing_artifact_caches_builds_and_captures_on_miss(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = _build_spec(build_on_miss=True)
+    bindings, loop, thread, cache = _artifact_build_bindings(db, tmp_path, monkeypatch, spec)
+    captured = _record_repo_commands(monkeypatch, _writing_build(bindings))
+    try:
+        results = host_tools.build_missing_artifact_caches(bindings, artifact_cache=cache)
+    finally:
+        _stop_loop(loop, thread)
+
+    assert results == [{"name": "native", "key": "k1", "status": "built"}]
+    assert captured == [("cargo", "build", "--release")]
+    entry = cache.lookup(spec, "octo/widget", "k1")
+    assert entry is not None
+    assert (entry / "native.node").read_bytes() == b"binary"
+
+
+def test_build_missing_artifact_caches_respects_build_on_miss_unless_forced(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = _build_spec(build_on_miss=False)
+    bindings, loop, thread, cache = _artifact_build_bindings(db, tmp_path, monkeypatch, spec)
+    captured = _record_repo_commands(monkeypatch, _writing_build(bindings))
+    try:
+        skipped = host_tools.build_missing_artifact_caches(bindings, artifact_cache=cache)
+        assert captured == []
+        assert cache.lookup(spec, "octo/widget", "k1") is None
+        forced = host_tools.build_missing_artifact_caches(bindings, artifact_cache=cache, force_build_on_miss=True)
+    finally:
+        _stop_loop(loop, thread)
+
+    assert skipped == []
+    assert forced == [{"name": "native", "key": "k1", "status": "built"}]
+    assert captured == [("cargo", "build", "--release")]
+    assert cache.lookup(spec, "octo/widget", "k1") is not None
+
+
+def test_build_missing_artifact_caches_reports_failed_build_without_capturing(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = _build_spec(build_on_miss=True)
+    bindings, loop, thread, cache = _artifact_build_bindings(db, tmp_path, monkeypatch, spec)
+    _record_repo_commands(monkeypatch, _writing_build(bindings, returncode=101))
+    try:
+        results = host_tools.build_missing_artifact_caches(bindings, artifact_cache=cache)
+    finally:
+        _stop_loop(loop, thread)
+
+    assert len(results) == 1
+    assert results[0]["status"] == "failed"
+    assert "exited 101" in results[0]["error"]
+    assert cache.lookup(spec, "octo/widget", "k1") is None
 
 
 _GIT_STATUS = ("git", "status", "--porcelain", "--untracked-files=normal")

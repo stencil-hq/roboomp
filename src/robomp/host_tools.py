@@ -22,13 +22,15 @@ from typing import Any, NoReturn
 from omp_rpc import HostTool, HostToolContext, RpcCommandError, host_tool
 
 from robomp import persona
+from robomp.artifact_cache import ArtifactCache, _match_required_files
+from robomp.artifact_cache import compute_key as artifact_compute_key
 from robomp.config import Settings
 from robomp.db import Database, IssueState, issue_key
 from robomp.git_ops import GitCommandError, HeadDriftError
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import GitHubError, IssueInfo, PullRequestFileInfo, RepoInfo
 from robomp.issue_index import entry_state, parse_search_query
-from robomp.repo_config import CustomLabelDimension, GateSpec, GateStage, RepoProfile
+from robomp.repo_config import ArtifactCacheSpec, CustomLabelDimension, GateSpec, GateStage, RepoProfile
 from robomp.sandbox import (
     GitTransport,
     Workspace,
@@ -270,6 +272,8 @@ def _repo_command_env(bindings: ToolBindings) -> dict[str, str]:
             bindings.workspace,
             bindings.slot_uid,
             workspace_config=bindings.repo_profile.workspace,
+            toolchains=bindings.repo_profile.toolchains,
+            toolchains_root=settings.toolchains_root if settings is not None else None,
         )
     )
     env.update(_safe_directory_env(bindings.workspace.repo_dir))
@@ -399,6 +403,93 @@ def bootstrap_workspace(bindings: ToolBindings) -> None:
         if not step.best_effort:
             raise RuntimeError(failure)
         log.warning("workspace bootstrap step failed", extra=extra)
+
+
+def _workspace_has_outputs(output_dir: Path, spec: ArtifactCacheSpec) -> bool:
+    try:
+        return _match_required_files(output_dir, spec) is not None
+    except OSError:
+        return False
+
+
+def build_missing_artifact_caches(
+    bindings: ToolBindings,
+    *,
+    artifact_cache: ArtifactCache | None,
+    force_build_on_miss: bool = False,
+) -> list[dict[str, Any]]:
+    """Build and capture artifact caches whose key misses, before the agent starts.
+
+    Runs each spec's `build_command` in the checkout (same scrubbed, slot-owned
+    env as bootstrap/gates) when the cache has no entry for the current source
+    state and the spec opts in via `build_on_miss` (or `force_build_on_miss`,
+    used by `robomp cache warm`). A hit is (re)populated into the worktree if
+    its outputs are missing. Best-effort: build/capture failures are logged and
+    reported as `failed` entries, never raised, so the agent can still start
+    and recover the build itself.
+    """
+    if artifact_cache is None:
+        return []
+    repo = bindings.repo.full_name
+    repo_dir = bindings.workspace.repo_dir
+    slot_active = _slot_permissions_active(bindings.slot_uid)
+    owner = (bindings.slot_uid, bindings.slot_uid) if slot_active and bindings.slot_uid is not None else None
+    results: list[dict[str, Any]] = []
+    for spec in bindings.repo_profile.artifact_caches:
+        if not spec.build_command:
+            results.append({"name": spec.name, "status": "no_build_command"})
+            continue
+        if not force_build_on_miss and not spec.build_on_miss:
+            continue
+        extra: dict[str, Any] = {"workspace": bindings.workspace.workspace_key, "repo": repo, "cache": spec.name}
+        try:
+            key = artifact_compute_key(repo_dir, spec)
+        except (subprocess.SubprocessError, RuntimeError, OSError) as exc:
+            log.warning("artifact_cache build key compute failed", extra={**extra, "err": str(exc)})
+            results.append({"name": spec.name, "status": "failed", "error": f"key compute failed: {exc}"})
+            continue
+        extra["key"] = key
+        output_dir = repo_dir / spec.output_dir
+        if artifact_cache.lookup(spec, repo, key) is not None:
+            if not _workspace_has_outputs(output_dir, spec):
+                try:
+                    artifact_cache.populate_workspace(spec, repo, key, output_dir, owner=owner)
+                except OSError as exc:
+                    log.warning("artifact_cache populate failed", extra={**extra, "err": str(exc)})
+            results.append({"name": spec.name, "key": key, "status": "hit"})
+            continue
+        error: str
+        try:
+            proc = _run_repo_command(bindings, spec.build_command, timeout=spec.build_timeout)
+        except (OSError, subprocess.SubprocessError) as exc:
+            # FileNotFoundError (missing executable) is an OSError; TimeoutExpired a SubprocessError.
+            error = str(exc)
+        else:
+            if proc.returncode == 0:
+                try:
+                    stored = artifact_cache.capture(
+                        spec,
+                        repo,
+                        key,
+                        output_dir,
+                        source_workspace=bindings.workspace.workspace_key,
+                        expected_uid=bindings.slot_uid if slot_active else None,
+                    )
+                except (OSError, ValueError, RuntimeError) as exc:
+                    error = f"capture failed: {exc}"
+                else:
+                    if stored is not None:
+                        log.info("artifact_cache built", extra={**extra, "cache_dir": str(stored)})
+                        results.append({"name": spec.name, "key": key, "status": "built"})
+                        continue
+                    error = f"build succeeded but {spec.output_dir!r} lacks the required outputs"
+            else:
+                output = _format_process_output(proc.stdout, proc.stderr)
+                extra["output"] = output
+                error = f"build command exited {proc.returncode}:\n{output}"
+        log.warning("artifact_cache build failed", extra={**extra, "err": error})
+        results.append({"name": spec.name, "key": key, "status": "failed", "error": error})
+    return results
 
 
 def _publish_base(bindings: ToolBindings, args: Mapping[str, Any]) -> str:

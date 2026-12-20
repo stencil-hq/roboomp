@@ -17,7 +17,7 @@ import logging
 import time
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 
 import httpx
 
@@ -34,6 +34,7 @@ from robomp.github_client import (
     ReactionInfo,
     ReleaseInfo,
     RepoInfo,
+    RepoLabelInfo,
     ReviewCommentInfo,
     WorkflowJobInfo,
     WorkflowRunInfo,
@@ -364,6 +365,32 @@ class GitHubProxyClient:
             "/gh/v1/remove_issue_label",
             json_body={"repo": repo, "number": number, "label": label},
         )
+
+    async def list_repo_labels(self, repo: str) -> list[RepoLabelInfo]:
+        data = await self._request("POST", "/gh/v1/list_repo_labels", json_body={"repo": repo})
+        items = (data.get("items") if isinstance(data, dict) else None) or []
+        return [
+            RepoLabelInfo(
+                name=str(i.get("name") or ""),
+                color=str(i.get("color") or ""),
+                description=str(i.get("description") or ""),
+            )
+            for i in items
+            if isinstance(i, dict)
+        ]
+
+    async def ensure_repo_label(
+        self, repo: str, *, name: str, color: str, description: str = ""
+    ) -> Literal["created", "updated", "unchanged"]:
+        data = await self._request(
+            "POST",
+            "/gh/v1/ensure_repo_label",
+            json_body={"repo": repo, "name": name, "color": color, "description": description},
+        )
+        result = data.get("result") if isinstance(data, dict) else None
+        if result not in ("created", "updated", "unchanged"):
+            raise GitHubError(502, f"gh-proxy: unexpected ensure_repo_label result {result!r}")
+        return cast(Literal["created", "updated", "unchanged"], result)
 
     async def submit_pr_review(
         self,

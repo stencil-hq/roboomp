@@ -3,11 +3,16 @@
 Precedence (highest first): explicit init kwargs > process env > `.env` >
 `robomp.toml` global tables > field defaults. `load_settings()` is the
 entrypoint that reads `robomp.toml`; a bare `Settings()` is env-only.
+
+`robomp.toml` is located via an explicit path, else `ROBOMP_CONFIG` (env /
+`.env`; set it blank to disable discovery), else `/config/robomp.toml` when
+that file exists.
 """
 
 from __future__ import annotations
 
 import random
+from collections.abc import Iterable
 from contextvars import ContextVar
 from functools import cache
 from pathlib import Path
@@ -20,6 +25,7 @@ from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, Settings
 from robomp.repo_config import (
     ArtifactCacheSpec,
     FileConfig,
+    GatewayConfig,
     PolicyOverrides,
     PrReviewConfig,
     ReleaseConfig,
@@ -27,7 +33,7 @@ from robomp.repo_config import (
     load_file_config,
 )
 
-ThinkingLevel = Literal["off", "low", "medium", "high", "xhigh", "max"]
+ThinkingLevel = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 GitHubMode = Literal["auto", "proxy", "direct"]
 ForgePlatform = Literal["github", "forgejo"]
 
@@ -37,11 +43,48 @@ ForgePlatform = Literal["github", "forgejo"]
 _LOADING_FILE_CONFIG: ContextVar[FileConfig | None] = ContextVar("robomp_loading_file_config", default=None)
 _EMPTY_FILE_CONFIG = FileConfig()
 
+# Auto-discovered `robomp.toml` when neither a path nor `ROBOMP_CONFIG` is given.
+DEFAULT_CONFIG_PATH = Path("/config/robomp.toml")
+
+# `robomp.toml` keys (as `Settings` field names) the gh-proxy process honours.
+_PROXY_TOML_FIELDS = frozenset(
+    {
+        "forge_platform",
+        "forge_api_url",
+        "forge_web_url",
+        "gh_proxy_bind_host",
+        "gh_proxy_bind_port",
+        "gh_proxy_max_body_bytes",
+        "gh_proxy_git_timeout_seconds",
+        "repo_allowlist_raw",
+    }
+)
+
 
 def _blank_to_none(value: object) -> object:
     if isinstance(value, str) and not value.strip():
         return None
     return value
+
+
+def _coerce_csv(value: object) -> str:
+    """TOML lists / scalars -> the comma-separated form the `*_raw` fields hold."""
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        return ",".join(str(item) for item in value)
+    return str(value)
+
+
+def _parse_logins(items: Iterable[str], *, strip_bot_suffix: bool = False) -> frozenset[str]:
+    logins = (item.strip().lstrip("@").lower() for item in items)
+    if strip_bot_suffix:
+        logins = (login.removesuffix("[bot]") for login in logins)
+    return frozenset(login for login in logins if login)
+
+
+def _parse_model_pool(value: str | None) -> tuple[str, ...]:
+    return tuple(piece.strip() for piece in (value or "").split(",") if piece.strip())
 
 
 def _normalize_forge_url(value: str) -> str:
@@ -53,7 +96,14 @@ def _normalize_forge_url(value: str) -> str:
 
 class _TomlDefaultsSource(PydanticBaseSettingsSource):
     """Lowest-precedence source: `robomp.toml` global tables, keyed by env alias
-    so env / `.env` values for the same field win in the source merge."""
+    so env / `.env` values for the same field win in the source merge.
+
+    `only` restricts the source to those field names (gh-proxy reads a subset).
+    """
+
+    def __init__(self, settings_cls: type[BaseSettings], *, only: frozenset[str] | None = None) -> None:
+        super().__init__(settings_cls)
+        self._only = only
 
     def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
         return None, field_name, False
@@ -63,7 +113,11 @@ class _TomlDefaultsSource(PydanticBaseSettingsSource):
         if file_config is None:
             return {}
         fields = self.settings_cls.model_fields
-        return {(fields[name].alias or name): value for name, value in file_config.flat_env_defaults().items()}
+        return {
+            (fields[name].alias or name): value
+            for name, value in file_config.flat_env_defaults().items()
+            if self._only is None or name in self._only
+        }
 
 
 class Settings(BaseSettings):
@@ -187,6 +241,8 @@ class Settings(BaseSettings):
     # `RepoProfile.prompts_dirs` (after repo/profile/global `robomp.toml` dirs).
     prompts_dir: Path | None = Field(None, alias="ROBOMP_PROMPTS_DIR")
     agent_home_dir: Path | None = Field(None, alias="ROBOMP_AGENT_HOME_DIR")
+    # Toolchains installed by `robomp.provision` (mise tools, rustup, shims).
+    toolchains_root: Path = Field(Path("/data/toolchains"), alias="ROBOMP_TOOLCHAINS_ROOT")
 
     # Sandbox: per-slot unix users for agent processes.
     slot_group: str = Field("omp", alias="ROBOMP_SLOT_GROUP")
@@ -379,24 +435,68 @@ class Settings(BaseSettings):
             return "proxy"
         return "direct"
 
-    @field_validator("repo_allowlist_raw", mode="before")
+    @field_validator(
+        "repo_allowlist_raw",
+        "rate_limit_unlimited_raw",
+        "maintainer_logins_raw",
+        "reviewer_bots_raw",
+        "pr_review_skip_bots_raw",
+        "event_retry_delays_raw",
+        mode="before",
+    )
     @classmethod
-    def _coerce_allowlist(cls, v: object) -> str:
-        if v is None:
-            return ""
-        if isinstance(v, str):
-            return v
-        if isinstance(v, (list, tuple)):
-            return ",".join(str(item) for item in v)
-        return str(v)
+    def _coerce_csv_fields(cls, value: object) -> str:
+        return _coerce_csv(value)
 
     @property
     def repo_allowlist(self) -> frozenset[str]:
-        """`ROBOMP_REPO_ALLOWLIST` plus every `[repos]` key of `robomp.toml`."""
+        """`ROBOMP_REPO_ALLOWLIST` plus every enabled `[repos]` key of `robomp.toml`;
+        repos declared with `enabled = false` are excluded."""
         items = {piece.strip().lower() for piece in self.repo_allowlist_raw.split(",")}
         if self._file_config is not None:
-            items |= self._file_config.configured_repos()
+            enabled = self._file_config.configured_repos()
+            items |= enabled
+            items -= self._file_config.all_declared_repos() - enabled
         return frozenset(item for item in items if item)
+
+    @property
+    def file_config(self) -> FileConfig | None:
+        """Parsed `robomp.toml` (None for env-only deployments)."""
+        return self._file_config
+
+    @property
+    def gateway(self) -> GatewayConfig | None:
+        """`[gateway]` of `robomp.toml`, if configured."""
+        return None if self._file_config is None else self._file_config.gateway
+
+    def maintainers_for_repo(self, repo: str) -> frozenset[str]:
+        """Profile / repo `maintainers` override, else the global maintainer logins."""
+        override = self.for_repo(repo).maintainers
+        if override is None:
+            return self.maintainer_logins
+        return _parse_logins(override, strip_bot_suffix=True)
+
+    def reviewer_bots_for_repo(self, repo: str) -> frozenset[str]:
+        """Profile / repo `reviewer_bots` override, else the global reviewer bots."""
+        override = self.for_repo(repo).reviewer_bots
+        if override is None:
+            return self.reviewer_bots
+        return _parse_logins(override)
+
+    def model_pool_for_repo(self, repo: str) -> tuple[str, ...]:
+        """Profile / repo `agent.model` pool, else the global pool (always non-empty)."""
+        return _parse_model_pool(self.for_repo(repo).agent.model) or self.model_pool
+
+    def pick_model_for_repo(self, repo: str) -> str:
+        return random.choice(self.model_pool_for_repo(repo))
+
+    def provider_for_repo(self, repo: str) -> str | None:
+        override = self.for_repo(repo).agent.provider
+        return override if override is not None else self.provider
+
+    def thinking_for_repo(self, repo: str) -> ThinkingLevel:
+        override = self.for_repo(repo).agent.thinking
+        return override if override is not None else self.thinking_level
 
     def for_repo(self, repo: str) -> RepoProfile:
         """Resolved per-repo policy: `robomp.toml` layers with env settings bridged in.
@@ -464,60 +564,21 @@ class Settings(BaseSettings):
             return True
         return any(self.for_repo(repo).release.enabled for repo in self.repo_allowlist)
 
-    @field_validator("rate_limit_unlimited_raw", mode="before")
-    @classmethod
-    def _coerce_unlimited(cls, v: object) -> str:
-        if v is None:
-            return ""
-        if isinstance(v, str):
-            return v
-        if isinstance(v, (list, tuple)):
-            return ",".join(str(item) for item in v)
-        return str(v)
-
     @property
     def rate_limit_unlimited(self) -> frozenset[str]:
-        items = [piece.strip().lstrip("@").lower() for piece in self.rate_limit_unlimited_raw.split(",")]
-        return frozenset(item for item in items if item)
-
-    @field_validator("maintainer_logins_raw", mode="before")
-    @classmethod
-    def _coerce_maintainers(cls, v: object) -> str:
-        if v is None:
-            return ""
-        if isinstance(v, str):
-            return v
-        if isinstance(v, (list, tuple)):
-            return ",".join(str(item) for item in v)
-        return str(v)
-
-    @field_validator("reviewer_bots_raw", "pr_review_skip_bots_raw", mode="before")
-    @classmethod
-    def _coerce_reviewer_bots(cls, v: object) -> str:
-        if v is None:
-            return ""
-        if isinstance(v, str):
-            return v
-        if isinstance(v, (list, tuple)):
-            return ",".join(str(item) for item in v)
-        return str(v)
+        return _parse_logins(self.rate_limit_unlimited_raw.split(","))
 
     @property
     def reviewer_bots(self) -> frozenset[str]:
-        items = [piece.strip().lstrip("@").lower() for piece in self.reviewer_bots_raw.split(",")]
-        return frozenset(item for item in items if item)
+        return _parse_logins(self.reviewer_bots_raw.split(","))
 
     @property
     def pr_review_skip_bots(self) -> frozenset[str]:
-        items = [piece.strip().lstrip("@").lower() for piece in self.pr_review_skip_bots_raw.split(",")]
-        return frozenset(item for item in items if item)
+        return _parse_logins(self.pr_review_skip_bots_raw.split(","))
 
     @property
     def maintainer_logins(self) -> frozenset[str]:
-        items = [
-            piece.strip().lstrip("@").lower().removesuffix("[bot]") for piece in self.maintainer_logins_raw.split(",")
-        ]
-        return frozenset(item for item in items if item)
+        return _parse_logins(self.maintainer_logins_raw.split(","), strip_bot_suffix=True)
 
     def allows(self, full_name: str) -> bool:
         return full_name.lower() in self.repo_allowlist
@@ -526,8 +587,7 @@ class Settings(BaseSettings):
     def model_pool(self) -> tuple[str, ...]:
         """ROBOMP_MODEL may be a single id or a comma-separated list; this
         returns the parsed pool (always non-empty)."""
-        items = [piece.strip() for piece in self.model.split(",") if piece.strip()]
-        return tuple(items) or (self.model,)
+        return _parse_model_pool(self.model) or (self.model,)
 
     def pick_model(self) -> str:
         """Random selection from the pool (uniform). One-element pools return that one."""
@@ -536,23 +596,13 @@ class Settings(BaseSettings):
     @property
     def release_model_pool(self) -> tuple[str, ...]:
         """Release-specific model pool, falling back to the general pool."""
-        items = [piece.strip() for piece in (self.release_model or "").split(",") if piece.strip()]
-        return tuple(items) or self.model_pool
+        return _parse_model_pool(self.release_model) or self.model_pool
 
     def pick_release_model(self) -> str:
         """Select a release model, falling back to the general selector."""
         if not self.release_model or not self.release_model.strip():
             return self.pick_model()
         return random.choice(self.release_model_pool)
-
-    @field_validator("event_retry_delays_raw", mode="before")
-    @classmethod
-    def _coerce_retry_delays(cls, v: object) -> str:
-        if v is None:
-            return ""
-        if isinstance(v, (list, tuple)):
-            return ",".join(str(item) for item in v)
-        return str(v)
 
     @property
     def event_retry_delays(self) -> tuple[float, ...]:
@@ -608,13 +658,23 @@ class _ConfigLocator(BaseSettings):
         return _blank_to_none(value)
 
 
+def _discover_config_path(config_path: Path | None) -> Path | None:
+    """`config_path`, else `ROBOMP_CONFIG` (env / `.env`; blank disables
+    discovery), else `DEFAULT_CONFIG_PATH` when it is a file."""
+    if config_path is not None:
+        return Path(config_path).expanduser()
+    locator = _ConfigLocator()
+    if "config_file" in locator.model_fields_set:
+        return None if locator.config_file is None else locator.config_file.expanduser()
+    return DEFAULT_CONFIG_PATH if DEFAULT_CONFIG_PATH.is_file() else None
+
+
 def load_settings(config_path: Path | None = None) -> Settings:
-    """Build `Settings`, layering `robomp.toml` (`config_path`, else
-    `ROBOMP_CONFIG`) underneath env / `.env` and attaching the parsed file."""
-    path = config_path if config_path is not None else _ConfigLocator().config_file
+    """Build `Settings`, layering the discovered `robomp.toml` underneath env /
+    `.env` and attaching the parsed file."""
+    path = _discover_config_path(config_path)
     if path is None:
         return Settings()  # type: ignore[call-arg]
-    path = Path(path).expanduser()
     file_config = load_file_config(path)
     token = _LOADING_FILE_CONFIG.set(file_config)
     try:
@@ -665,11 +725,29 @@ class _ProxyEnvLoader(BaseSettings):
     forge_platform: ForgePlatform = Field("github", alias="ROBOMP_FORGE_PLATFORM")
     forge_api_url: str = Field("https://api.github.com", alias="ROBOMP_FORGE_API_URL")
     forge_web_url: str = Field("https://github.com", alias="ROBOMP_FORGE_WEB_URL")
+    repo_allowlist_raw: str = Field("", alias="ROBOMP_REPO_ALLOWLIST")
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        toml_source = _TomlDefaultsSource(settings_cls, only=_PROXY_TOML_FIELDS)
+        return (init_settings, env_settings, dotenv_settings, file_secret_settings, toml_source)
 
     @field_validator("forge_api_url", "forge_web_url", mode="after")
     @classmethod
     def _normalize_forge_urls(cls, value: str) -> str:
         return _normalize_forge_url(value)
+
+    @field_validator("repo_allowlist_raw", mode="before")
+    @classmethod
+    def _coerce_allowlist(cls, value: object) -> str:
+        return _coerce_csv(value)
 
     @field_validator("github_token", "gh_proxy_hmac_key", mode="before")
     @classmethod
@@ -683,7 +761,7 @@ class _ProxyEnvLoader(BaseSettings):
         return value
 
 
-def load_proxy_settings() -> Settings:
+def load_proxy_settings(config_path: Path | None = None) -> Settings:
     """Build a `Settings` instance suitable for the gh-proxy process.
 
     Only the env vars the proxy actually consumes are required; the
@@ -691,9 +769,20 @@ def load_proxy_settings() -> Settings:
     inert placeholders since `proxy.server` never reads them. Skips the
     `Settings()` cross-field validator (which presumes orchestrator
     semantics) by routing through `model_construct`.
+
+    The shared `robomp.toml` (discovered like `load_settings`) supplies the
+    `[github]` forge / proxy keys and the repo allowlist underneath env.
     """
-    loader = _ProxyEnvLoader()  # type: ignore[call-arg]
-    return Settings.model_construct(
+    path = _discover_config_path(config_path)
+    file_config = None if path is None else load_file_config(path)
+    token = _LOADING_FILE_CONFIG.set(file_config)
+    try:
+        loader = _ProxyEnvLoader()  # type: ignore[call-arg]
+    finally:
+        _LOADING_FILE_CONFIG.reset(token)
+    settings = Settings.model_construct(
+        config_file=path,
+        repo_allowlist_raw=loader.repo_allowlist_raw,
         github_token=loader.github_token,
         github_webhook_secret=SecretStr(""),
         bot_login="gh-proxy",
@@ -710,3 +799,5 @@ def load_proxy_settings() -> Settings:
         forge_api_url=loader.forge_api_url,
         forge_web_url=loader.forge_web_url,
     )
+    settings._file_config = file_config
+    return settings

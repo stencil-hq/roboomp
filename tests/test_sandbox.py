@@ -32,6 +32,7 @@ from robomp.repo_config import (
     PrTemplateConfig,
     RepoProfile,
     SharedCacheSpec,
+    ToolchainConfig,
     WorkspaceConfig,
 )
 from robomp.sandbox import (
@@ -950,6 +951,51 @@ def test_prepare_slot_runtime_env_applies_workspace_config(tmp_path: Path) -> No
     assert env["XDG_STATE_HOME"] == "/custom/state"
     assert env["XDG_CACHE_HOME"] == str(xdg_cache)
     assert env["TMPDIR"] == str(ws.root / ".omp-tmp")
+
+
+def test_prepare_slot_runtime_env_wraps_path_with_toolchain_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = _workspace(tmp_path)
+    root = tmp_path / "toolchains"
+    toolchains = ToolchainConfig(
+        tools={"node": "22"}, prepend_shims={"python": "python3"}, append_shims={"cc": "clang"}
+    )
+    seen: list[tuple[ToolchainConfig, Path]] = []
+    node_bin, prepend, append = root / "node" / "bin", root / "shims" / "prepend", root / "shims" / "append"
+
+    def fake_entries(cfg: ToolchainConfig, toolchains_root: Path) -> tuple[list[Path], list[Path]]:
+        seen.append((cfg, toolchains_root))
+        return [node_bin, prepend], [append]
+
+    monkeypatch.setattr("robomp.sandbox.toolchain_path_entries", fake_entries)
+    monkeypatch.setenv("PATH", "/usr/bin::/bin")
+
+    env = _prepare_slot_runtime_env(ws, None, toolchains=toolchains, toolchains_root=root)
+    assert seen == [(toolchains, root)]
+    assert env["PATH"] == os.pathsep.join([str(node_bin), str(prepend), "/usr/bin", "/bin", str(append)])
+
+    # A workspace-config PATH is the base instead of the process PATH.
+    env = _prepare_slot_runtime_env(
+        ws,
+        None,
+        workspace_config=WorkspaceConfig(env={"PATH": "/opt/repo/bin"}),
+        toolchains=toolchains,
+        toolchains_root=root,
+    )
+    assert env["PATH"] == os.pathsep.join([str(node_bin), str(prepend), "/opt/repo/bin", str(append)])
+
+
+def test_prepare_slot_runtime_env_leaves_path_alone_without_toolchain_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("robomp.sandbox.toolchain_path_entries", lambda _cfg, _root: ([], []))
+
+    env = _prepare_slot_runtime_env(
+        _workspace(tmp_path), None, toolchains=ToolchainConfig(), toolchains_root=tmp_path / "toolchains"
+    )
+
+    assert "PATH" not in env
 
 
 def test_share_git_metadata_keeps_pool_writable_for_retry_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

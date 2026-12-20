@@ -560,3 +560,75 @@ def test_default_base_url_is_github_api() -> None:
     client = GitHubClient("tok", transport=httpx.MockTransport(handler))
     client.request_sync("GET", "/repos/o/r")
     assert seen[0].host == "api.github.com"
+
+
+def test_list_repo_labels_paginates_and_normalizes_color() -> None:
+    pages: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/repos/octo/widget/labels"
+        page = request.url.params["page"]
+        pages.append(page)
+        if page == "1":
+            return httpx.Response(
+                200, json=[{"name": f"l{i}", "color": "#ABCDEF", "description": None} for i in range(100)]
+            )
+        return httpx.Response(200, json=[{"name": "bug", "color": "d73a4a", "description": "broken"}])
+
+    client = GitHubClient("tok", transport=httpx.MockTransport(handler))
+    labels = _run_async(client.list_repo_labels("octo/widget"))
+    assert pages == ["1", "2"]
+    assert len(labels) == 101
+    assert labels[0].color == "abcdef" and labels[0].description == ""
+    assert (labels[-1].name, labels[-1].color, labels[-1].description) == ("bug", "d73a4a", "broken")
+
+
+@pytest.mark.parametrize(
+    ("existing", "expected", "write"),
+    [
+        (None, "created", ("POST", "/repos/octo/widget/labels")),
+        (
+            {"name": "robomp", "color": "000000", "description": ""},
+            "updated",
+            ("PATCH", "/repos/octo/widget/labels/robomp"),
+        ),
+        ({"name": "robomp", "color": "FF0000", "description": "bot"}, "unchanged", None),
+    ],
+)
+def test_ensure_repo_label_github(existing, expected, write) -> None:
+    writes: list[tuple[str, str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            assert request.url.path == "/repos/octo/widget/labels/robomp"
+            return (
+                httpx.Response(200, json=existing) if existing else httpx.Response(404, json={"message": "Not Found"})
+            )
+        writes.append((request.method, request.url.path, json.loads(request.content)))
+        return httpx.Response(201, json={})
+
+    client = GitHubClient("tok", transport=httpx.MockTransport(handler))
+    result = _run_async(client.ensure_repo_label("octo/widget", name="robomp", color="#ff0000", description="bot"))
+    assert result == expected
+    if write is None:
+        assert writes == []
+    else:
+        assert [(m, p) for m, p, _ in writes] == [write]
+        assert writes[0][2]["color"] == "ff0000"
+        assert writes[0][2]["description"] == "bot"
+
+
+def test_ensure_repo_label_forgejo_patches_by_id() -> None:
+    writes: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            assert request.url.path == "/repos/octo/widget/labels"
+            return httpx.Response(200, json=[{"id": 7, "name": "RoboMP", "color": "000000", "description": ""}])
+        writes.append((request.method, request.url.path))
+        return httpx.Response(200, json={})
+
+    client = GitHubClient("tok", transport=httpx.MockTransport(handler), platform="forgejo")
+    result = _run_async(client.ensure_repo_label("octo/widget", name="robomp", color="ff0000"))
+    assert result == "updated"
+    assert writes == [("PATCH", "/repos/octo/widget/labels/7")]

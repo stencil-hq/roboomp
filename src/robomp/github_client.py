@@ -7,7 +7,7 @@ import logging
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx
@@ -42,6 +42,13 @@ class IssueInfo:
     # GitHub's `state_reason`: `completed` / `not_planned` / `duplicate` when
     # closed, `reopened` once anyone reopened it, "" otherwise.
     state_reason: str = ""
+
+
+@dataclass(slots=True, frozen=True)
+class RepoLabelInfo:
+    name: str
+    color: str
+    description: str
 
 
 @dataclass(slots=True, frozen=True)
@@ -203,6 +210,14 @@ class ReactionInfo:
     content: str
     user_login: str
     user_type: str
+
+
+def _label_info(data: Mapping[str, Any]) -> RepoLabelInfo:
+    return RepoLabelInfo(
+        name=str(data.get("name") or ""),
+        color=str(data.get("color") or "").lstrip("#").lower(),
+        description=str(data.get("description") or ""),
+    )
 
 
 def _parse_retry_after(resp: httpx.Response) -> float | None:
@@ -726,6 +741,58 @@ class GitHubClient:
             json={"labels": labels},
         )
         return tuple(str(lbl["name"]) if isinstance(lbl, dict) else str(lbl) for lbl in (data or []))
+
+    _LABEL_PAGE_CAP = 10
+
+    async def _list_repo_labels_raw(self, repo: str) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for page in range(1, self._LABEL_PAGE_CAP + 1):
+            data = await self.request("GET", f"/repos/{repo}/labels", params={"per_page": 100, "page": page})
+            if not isinstance(data, list) or not data:
+                break
+            out.extend(d for d in data if isinstance(d, dict))
+            if len(data) < 100:
+                break
+        return out
+
+    async def list_repo_labels(self, repo: str) -> list[RepoLabelInfo]:
+        """All labels defined on `repo` (color lowercase, no leading `#`)."""
+        return [_label_info(d) for d in await self._list_repo_labels_raw(repo)]
+
+    async def ensure_repo_label(
+        self, repo: str, *, name: str, color: str, description: str = ""
+    ) -> Literal["created", "updated", "unchanged"]:
+        """Create `name` on `repo` or bring its color/description in line."""
+        want_color = color.lstrip("#").lower()
+        payload = {"color": want_color, "description": description}
+        if self._platform == "forgejo":
+            # Forgejo addresses labels by numeric id, not name.
+            lowered = name.lower()
+            existing = next(
+                (d for d in await self._list_repo_labels_raw(repo) if str(d.get("name") or "").lower() == lowered),
+                None,
+            )
+            if existing is None:
+                await self.request("POST", f"/repos/{repo}/labels", json={"name": name, **payload})
+                return "created"
+            info = _label_info(existing)
+            if info.color == want_color and info.description == description:
+                return "unchanged"
+            await self.request("PATCH", f"/repos/{repo}/labels/{existing['id']}", json=payload)
+            return "updated"
+        encoded = quote(name, safe="")
+        try:
+            data = await self.request("GET", f"/repos/{repo}/labels/{encoded}")
+        except GitHubError as exc:
+            if exc.status != 404:
+                raise
+            await self.request("POST", f"/repos/{repo}/labels", json={"name": name, **payload})
+            return "created"
+        info = _label_info(data if isinstance(data, dict) else {})
+        if info.color == want_color and info.description == description:
+            return "unchanged"
+        await self.request("PATCH", f"/repos/{repo}/labels/{encoded}", json=payload)
+        return "updated"
 
     async def remove_issue_label(self, repo: str, number: int, label: str) -> None:
         """Remove one label from an issue (or PR)."""
