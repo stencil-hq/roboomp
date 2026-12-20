@@ -20,6 +20,7 @@ import pytest
 from robomp import worker
 from robomp.config import Settings, load_settings
 from robomp.git_ops import DirtyState
+from robomp.github_client import CommentInfo, GitHubError
 from robomp.repo_config import ArtifactCacheSpec, PrivateCacheSpec, RepoProfile, TriageConfig, WorkspaceConfig
 
 
@@ -137,6 +138,16 @@ _SEEDED_PHASES = [
 ]
 
 
+def _reaction_recorder() -> SimpleNamespace:
+    """GitHub stub for `run_task`'s pickup reaction; records `(repo, subject, id, content)` in `reactions`."""
+    calls: list[tuple[str, str, int, str]] = []
+
+    async def add_reaction(repo: str, *, subject: str, subject_id: int, content: str) -> None:
+        calls.append((repo, subject, subject_id, content))
+
+    return SimpleNamespace(add_reaction=add_reaction, reactions=calls)
+
+
 def _make_inputs(
     tmp_path: Path, settings: Settings, *, session_has_jsonl: bool, slot_uid: int | None = None
 ) -> tuple[worker.TaskInputs, SimpleNamespace]:
@@ -159,7 +170,7 @@ def _make_inputs(
     issue = SimpleNamespace(repo="acme/widgets", number=1, title="bug")
 
     db = SimpleNamespace(set_event_model=lambda _did, _model: None, get_issue=lambda _key: None)
-    github = SimpleNamespace()
+    github = _reaction_recorder()
 
     inputs = worker.TaskInputs(
         settings=settings,

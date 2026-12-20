@@ -54,7 +54,7 @@ from robomp.git_ops import (
 from robomp.git_ops import (
     push_release as git_push_release,
 )
-from robomp.github_client import IMAGE_EXTENSIONS, GitHubClient, GitHubError
+from robomp.github_client import IMAGE_EXTENSIONS, REACTION_CONTENTS, REACTION_SUBJECTS, GitHubClient, GitHubError
 from robomp.proxy_hmac import HEADER_SIGNATURE, HEADER_TIMESTAMP, verify
 from robomp.repo_config import MediaConfig
 from robomp.sandbox import _safe_directory_env, _slot_subprocess_kwargs
@@ -926,6 +926,24 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         except GitHubError as exc:
             return _gh_error_response(exc)
         return JSONResponse({"items": [_serialize(r) for r in reactions]})
+
+    @app.post("/gh/v1/add_reaction")
+    async def add_reaction(request: Request) -> JSONResponse:
+        data = await _json_body(request)
+        repo = _require_str(data.get("repo"), "repo")
+        subject = data.get("subject")
+        if subject not in REACTION_SUBJECTS:
+            raise HTTPException(400, "missing/invalid 'subject'")
+        subject_id = _require_int(data.get("subject_id"), "subject_id")
+        content = data.get("content")
+        if content not in REACTION_CONTENTS:
+            raise HTTPException(400, "missing/invalid 'content'")
+        github: GitHubClient = request.app.state.github
+        try:
+            await github.add_reaction(repo, subject=subject, subject_id=subject_id, content=content)
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        return JSONResponse({"ok": True})
 
     @app.post("/gh/v1/close_issue")
     async def close_issue(request: Request) -> JSONResponse:

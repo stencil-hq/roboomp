@@ -10,7 +10,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 from urllib.parse import quote
 
 import httpx
@@ -269,6 +269,13 @@ class ReactionInfo:
     content: str
     user_login: str
     user_type: str
+
+
+ReactionSubject = Literal["issue", "issue_comment", "review_comment"]
+"""What a reaction lands on: an issue or PR, a conversation comment, or a PR review (diff) comment."""
+
+REACTION_SUBJECTS: frozenset[str] = frozenset(get_args(ReactionSubject))
+REACTION_CONTENTS: frozenset[str] = frozenset({"+1", "-1", "laugh", "confused", "heart", "hooray", "rocket", "eyes"})
 
 
 def _label_info(data: Mapping[str, Any]) -> RepoLabelInfo:
@@ -1008,6 +1015,27 @@ class GitHubClient:
             params={"content": "-1", "per_page": 100},
         )
         return tuple(_reaction_from_payload(item) for item in (data or []))
+
+    async def add_reaction(self, repo: str, *, subject: ReactionSubject, subject_id: int, content: str) -> None:
+        """React to an issue or PR, a conversation comment, or a PR review comment.
+
+        Idempotent: GitHub answers an identical existing reaction with 200 instead of adding a second.
+
+        Raises:
+            ValueError: `content` is not one of `REACTION_CONTENTS`.
+            GitHubError: the API call failed; on Forgejo a review comment has no reactions (501).
+        """
+        if content not in REACTION_CONTENTS:
+            raise ValueError(f"unsupported reaction {content!r}")
+        if subject == "issue":
+            path = f"/repos/{repo}/issues/{subject_id}/reactions"
+        elif subject == "issue_comment":
+            path = f"/repos/{repo}/issues/comments/{subject_id}/reactions"
+        elif self._platform == "forgejo":
+            raise GitHubError(501, "review-comment reactions are only supported on GitHub")
+        else:
+            path = f"/repos/{repo}/pulls/comments/{subject_id}/reactions"
+        await self.request("POST", path, json={"content": content})
 
     async def close_issue(self, repo: str, number: int, *, reason: str = "completed") -> None:
         """Close an issue with `state_reason` (`completed`/`not_planned`/`duplicate`)."""

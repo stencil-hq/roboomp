@@ -33,6 +33,7 @@ from robomp.github_client import (
     PullRequestInfo,
     PullRequestReviewInfo,
     ReactionInfo,
+    ReactionSubject,
     ReleaseInfo,
     RepoInfo,
     RepoLabelInfo,
@@ -449,6 +450,13 @@ class GitHubProxyClient:
         )
         items = data.get("items") if isinstance(data, dict) else None
         return tuple(_reaction_from(item) for item in items or ())
+
+    async def add_reaction(self, repo: str, *, subject: ReactionSubject, subject_id: int, content: str) -> None:
+        await self._request(
+            "POST",
+            "/gh/v1/add_reaction",
+            json_body={"repo": repo, "subject": subject, "subject_id": subject_id, "content": content},
+        )
 
     async def close_issue(self, repo: str, number: int, *, reason: str = "completed") -> None:
         await self._request(

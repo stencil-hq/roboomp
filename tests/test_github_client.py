@@ -407,6 +407,40 @@ def test_list_comment_reactions_filters_to_thumbs_down() -> None:
     assert all(r.content == "-1" for r in reactions)
 
 
+@pytest.mark.parametrize(
+    ("subject", "path"),
+    [
+        ("issue", "/repos/octo/widget/issues/7/reactions"),
+        ("issue_comment", "/repos/octo/widget/issues/comments/7/reactions"),
+        ("review_comment", "/repos/octo/widget/pulls/comments/7/reactions"),
+    ],
+)
+def test_add_reaction_posts_to_the_subject(subject: str, path: str) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(201, json={"id": 1, "content": "eyes"})
+
+    client = GitHubClient("tok", transport=httpx.MockTransport(handler))
+    _run_async(client.add_reaction("octo/widget", subject=subject, subject_id=7, content="eyes"))
+    assert [(r.method, r.url.path, json.loads(r.content)) for r in requests] == [("POST", path, {"content": "eyes"})]
+
+
+def test_add_reaction_rejects_forgejo_review_comments_without_a_request() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(201, json={})
+
+    client = GitHubClient("tok", transport=httpx.MockTransport(handler), platform="forgejo")
+    with pytest.raises(GitHubError) as excinfo:
+        _run_async(client.add_reaction("octo/widget", subject="review_comment", subject_id=7, content="eyes"))
+    assert excinfo.value.status == 501
+    assert requests == []
+
+
 def test_close_issue_sends_completed_state_reason() -> None:
     captured: dict[str, object] = {}
 

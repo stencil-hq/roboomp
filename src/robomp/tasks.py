@@ -708,7 +708,7 @@ async def handle_comment(
             artifact_cache=sandbox.artifact_cache,
         )
         directive = await _attach_thread(github, directive, repo.full_name, issue.number, is_pr=False)
-        await run_task(task_kind="triage_issue", inputs=inputs, directive=directive)
+        await run_task(task_kind="triage_issue", inputs=inputs, comment=comment, directive=directive)
         return
 
     if existing.state in ("merged", "closed", "abandoned"):
@@ -869,6 +869,7 @@ async def handle_review(
     comment = payload.get("comment") or {}
     user = comment.get("user") or {}
     review_payload = {
+        "comment_id": comment.get("id"),
         "author": str(user.get("login") or ""),
         "body": str(comment.get("body") or ""),
         "path": str(comment.get("path") or ""),

@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import httpx
 from omp_rpc import (
     HostToolCompletedEvent,
     MessageUpdateEvent,
@@ -43,7 +44,7 @@ from robomp.config import Settings
 from robomp.db import Database, issue_key
 from robomp.git_ops import DirtyState, inspect_dirty_state
 from robomp.github_backend import GitHubBackend
-from robomp.github_client import CommentInfo, IssueInfo, PullRequestInfo, RepoInfo
+from robomp.github_client import CommentInfo, GitHubError, IssueInfo, PullRequestInfo, ReactionSubject, RepoInfo
 from robomp.host_tools import AbortController, ReleaseToolContext, ToolBindings, _git_identity_env
 from robomp.issue_index import duplicate_candidates
 from robomp.provision import gateway_env
@@ -917,6 +918,9 @@ async def run_task(
     thread: tuple[ThreadMessage, ...] = (),
 ) -> str | None:
     """Async wrapper that runs the synchronous RPC driver on a worker thread."""
+    await _acknowledge_pickup(
+        inputs, task_kind=task_kind, comment=comment, pr_number=pr_number, review_payload=review_payload
+    )
     review_mode = _is_pr_head_checkout(task_kind, inputs.workspace)
     repo_profile = inputs.settings.for_repo(inputs.repo.full_name)
     loop = asyncio.get_running_loop()
@@ -985,6 +989,43 @@ async def run_task(
         if not review_mode:
             await asyncio.to_thread(_capture_artifact_caches, inputs)
         return result
+
+
+async def _acknowledge_pickup(
+    inputs: TaskInputs,
+    *,
+    task_kind: str,
+    comment: CommentInfo | None,
+    pr_number: int | None,
+    review_payload: dict[str, Any] | None,
+) -> None:
+    """React 👀 on whatever triggered this task as it starts, so its author sees it was picked up.
+
+    The trigger is the review comment, else the conversation comment, else the
+    issue or PR itself; release runs have none. Best-effort: a failed reaction
+    is logged and never fails the task.
+    """
+    if task_kind == "handle_release_ci":
+        return
+    review_comment_id = review_payload.get("comment_id") if review_payload else None
+    subject: ReactionSubject
+    if isinstance(review_comment_id, int):
+        subject, subject_id = "review_comment", review_comment_id
+    elif comment is not None:
+        subject, subject_id = "issue_comment", comment.id
+    elif pr_number is not None:
+        subject, subject_id = "issue", pr_number
+    elif inputs.issue is not None:
+        subject, subject_id = "issue", inputs.issue.number
+    else:
+        return
+    try:
+        await inputs.github.add_reaction(inputs.repo.full_name, subject=subject, subject_id=subject_id, content="eyes")
+    except (GitHubError, httpx.HTTPError) as exc:
+        log.warning(
+            "pickup reaction failed",
+            extra={"repo": inputs.repo.full_name, "subject": subject, "id": subject_id, "err": str(exc)},
+        )
 
 
 def _is_pr_head_checkout(task_kind: str, workspace: Workspace) -> bool:

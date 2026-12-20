@@ -591,6 +591,44 @@ async def test_comment_reactions(proxy_settings: Settings) -> None:
     assert req.url.params.get("content") == "-1"
 
 
+async def test_add_reaction(proxy_settings: Settings) -> None:
+    captured: dict[str, httpx.Request] = {}
+
+    def gh(req: httpx.Request) -> httpx.Response:
+        captured["req"] = req
+        return httpx.Response(201, json={"id": 1, "content": "eyes"})
+
+    app = _build_app(proxy_settings, gh)
+    body = b'{"repo":"octo/widget","subject":"review_comment","subject_id":99,"content":"eyes"}'
+    async with await _async_client(app) as client:
+        resp = await client.post(
+            "/gh/v1/add_reaction",
+            content=body,
+            headers={**_signed("POST", "/gh/v1/add_reaction", body), "Content-Type": "application/json"},
+        )
+    assert resp.status_code == 200
+    req = captured["req"]
+    assert (req.method, req.url.path) == ("POST", "/repos/octo/widget/pulls/comments/99/reactions")
+    import json
+
+    assert json.loads(req.content) == {"content": "eyes"}
+
+
+async def test_add_reaction_rejects_unknown_content(proxy_settings: Settings) -> None:
+    def gh(req: httpx.Request) -> httpx.Response:
+        raise AssertionError("must not reach GitHub")
+
+    app = _build_app(proxy_settings, gh)
+    body = b'{"repo":"octo/widget","subject":"issue","subject_id":7,"content":"thumbsup"}'
+    async with await _async_client(app) as client:
+        resp = await client.post(
+            "/gh/v1/add_reaction",
+            content=body,
+            headers={**_signed("POST", "/gh/v1/add_reaction", body), "Content-Type": "application/json"},
+        )
+    assert resp.status_code == 400
+
+
 async def test_close_issue(proxy_settings: Settings) -> None:
     captured: dict[str, httpx.Request] = {}
 

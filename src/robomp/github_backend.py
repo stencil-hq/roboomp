@@ -20,6 +20,7 @@ from robomp.github_client import (
     PullRequestInfo,
     PullRequestReviewInfo,
     ReactionInfo,
+    ReactionSubject,
     ReleaseInfo,
     RepoInfo,
     RepoLabelInfo,
@@ -122,6 +123,7 @@ class GitHubBackend(Protocol):
     async def add_assignees(self, repo: str, number: int, assignees: list[str]) -> None: ...
 
     async def list_comment_reactions(self, repo: str, comment_id: int) -> tuple[ReactionInfo, ...]: ...
+    async def add_reaction(self, repo: str, *, subject: ReactionSubject, subject_id: int, content: str) -> None: ...
 
     async def close_issue(self, repo: str, number: int, *, reason: str = "completed") -> None: ...
 
