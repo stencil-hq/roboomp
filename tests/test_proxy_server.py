@@ -1729,6 +1729,33 @@ async def test_repo_allowlist_blocks_unlisted_repo_query(proxy_settings: Setting
     assert resp.status_code == 403
 
 
+async def test_open_pull_requests_lists_allowlisted_repo_only(proxy_settings: Settings) -> None:
+    calls: list[httpx.Request] = []
+
+    def gh(req: httpx.Request) -> httpx.Response:
+        calls.append(req)
+        return httpx.Response(200, json=[{"number": 4, "html_url": "u", "state": "open", "draft": True}])
+
+    app = _build_app(proxy_settings, gh)
+    async with await _async_client(app) as client:
+        refused_params = {"repo": "evil/other"}
+        refused = await client.get(
+            "/gh/v1/open_pull_requests",
+            params=refused_params,
+            headers=_signed("GET", "/gh/v1/open_pull_requests", params=refused_params),
+        )
+        params = {"repo": "octo/widget"}
+        resp = await client.get(
+            "/gh/v1/open_pull_requests",
+            params=params,
+            headers=_signed("GET", "/gh/v1/open_pull_requests", params=params),
+        )
+    assert refused.status_code == 403
+    assert resp.status_code == 200
+    assert [(i["number"], i["draft"]) for i in resp.json()["items"]] == [(4, True)]
+    assert [c.url.path for c in calls] == ["/repos/octo/widget/pulls"]
+
+
 async def test_empty_repo_allowlist_is_permissive(tmp_path: Path) -> None:
     cfg = _build_settings(tmp_path).model_copy(update={"repo_allowlist_raw": ""})
     app = _build_app(cfg, lambda req: httpx.Response(200, json=[]))

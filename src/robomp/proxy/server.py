@@ -695,6 +695,16 @@ def create_proxy_app(settings: Settings) -> FastAPI:
             return _gh_error_response(exc)
         return JSONResponse(_serialize(info))
 
+    @app.get("/gh/v1/open_pull_requests")
+    async def list_open_pull_requests(request: Request, repo: str) -> JSONResponse:
+        await _authenticate(request)
+        github: GitHubClient = request.app.state.github
+        try:
+            prs = await github.list_open_pull_requests(repo)
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        return JSONResponse({"items": [_serialize(pr) for pr in prs]})
+
     @app.get("/gh/v1/pr_files")
     async def list_pr_files(request: Request, repo: str, pr_number: int) -> JSONResponse:
         await _authenticate(request)

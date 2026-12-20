@@ -193,6 +193,31 @@ def test_list_pr_files_parses_changed_file_summary() -> None:
     assert files[0].patch.startswith("@@ -8,3 +8,5")
 
 
+def test_list_open_pull_requests_pages_until_short_and_keeps_draft() -> None:
+    pages: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/repos/octo/widget/pulls"
+        assert request.url.params.get("state") == "open"
+        page = request.url.params.get("page")
+        pages.append(page)
+        first = page == "1"
+        numbers = range(1, 101) if first else (101,)
+        return httpx.Response(
+            200,
+            json=[
+                {"number": n, "html_url": f"u{n}", "state": "open", "draft": n == 101, "user": {"login": "a"}}
+                for n in numbers
+            ],
+        )
+
+    client = GitHubClient("tok", transport=httpx.MockTransport(handler))
+    prs = _run_async(client.list_open_pull_requests("octo/widget"))
+    assert pages == ["1", "2"]
+    assert [p.number for p in prs[-2:]] == [100, 101]
+    assert [p.draft for p in prs[-2:]] == [False, True]
+
+
 def test_list_pr_files_defaults_missing_patch_to_empty() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/repos/octo/widget/pulls/9/files"

@@ -241,6 +241,10 @@ class GitHubProxyClient:
         data = await self._request("GET", "/gh/v1/pull_request", params={"repo": repo, "number": number})
         return _pr_from(data)
 
+    async def list_open_pull_requests(self, repo: str) -> list[PullRequestInfo]:
+        data = await self._request("GET", "/gh/v1/open_pull_requests", params={"repo": repo})
+        return [_pr_from(item) for item in (data.get("items") if isinstance(data, dict) else None) or []]
+
     async def list_pr_files(self, repo: str, pr_number: int) -> list[PullRequestFileInfo]:
         data = await self._request(
             "GET",

@@ -21,8 +21,8 @@ from robomp import github_events
 from robomp.config import Settings
 from robomp.db import INACTIVE_EVENT_STATES, Database, issue_key
 from robomp.github_backend import GitHubBackend
-from robomp.github_client import IssueIndexEntry
-from robomp.manual_triage import build_issues_opened_payload
+from robomp.github_client import IssueIndexEntry, PullRequestInfo, RepoInfo
+from robomp.manual_triage import issues_opened_payload, repository_payload
 from robomp.tasks import pickup_reaction_target, react_eyes
 
 _PAGE = 100
@@ -65,6 +65,11 @@ async def sweep_backlog(
 
     triaged_label = settings.for_repo(repo).triage.triaged_label
     handled = await asyncio.to_thread(_handled_reasons, db, repo, entries, triaged_label=triaged_label)
+    # Synthesizing deliveries needs the repo once and, for PRs, draft/author/head:
+    # one paged listing instead of a fetch per item (big repos have thousands open).
+    info = await github.get_repo(repo)
+    untouched_prs = any(entry.is_pull_request and entry.number not in handled for entry in entries)
+    open_prs = {pr.number: pr for pr in await github.list_open_pull_requests(repo)} if untouched_prs else {}
     items: list[BacklogItem] = []
     for entry in sorted(entries, key=lambda e: e.number):
         kind: Literal["issue", "pr"] = "pr" if entry.is_pull_request else "issue"
@@ -73,11 +78,15 @@ async def sweep_backlog(
             items.append(BacklogItem(entry.number, kind, entry.title, queued=False, reason=skip))
             continue
         if entry.is_pull_request:
+            pr = open_prs.get(entry.number)
+            if pr is None:  # closed between the two listings
+                items.append(BacklogItem(entry.number, kind, entry.title, queued=False, reason="PR not open"))
+                continue
             event_type = "pull_request"
-            payload = await _pull_request_opened_payload(github, repo, entry.number)
+            payload = _pull_request_opened_payload(pr, info)
         else:
             event_type = "issues"
-            payload = await build_issues_opened_payload(github, repo, entry.number)
+            payload = issues_opened_payload(entry, info)
         decision = github_events.route_with_policy(event_type, payload, settings, resolve_issue_from_pr=resolve)
         if not decision.should_queue:
             items.append(BacklogItem(entry.number, kind, entry.title, queued=False, reason=decision.reason))
@@ -133,10 +142,8 @@ def _handled_reasons(
     return reasons
 
 
-async def _pull_request_opened_payload(github: GitHubBackend, repo: str, number: int) -> dict[str, Any]:
-    """Synthesize the `pull_request.opened` delivery for a live PR."""
-    pr = await github.get_pull_request(repo, number)
-    info = await github.get_repo(repo)
+def _pull_request_opened_payload(pr: PullRequestInfo, info: RepoInfo) -> dict[str, Any]:
+    """The `pull_request.opened` delivery GitHub would have sent for `pr`."""
     return {
         "action": "opened",
         "pull_request": {
@@ -150,10 +157,5 @@ async def _pull_request_opened_payload(github: GitHubBackend, repo: str, number:
             "head": {"ref": pr.head_ref, "sha": pr.head_sha, "repo": {"full_name": pr.head_repo}},
             "base": {"ref": pr.base_ref},
         },
-        "repository": {
-            "full_name": info.full_name,
-            "default_branch": info.default_branch,
-            "clone_url": info.clone_url,
-            "private": info.private,
-        },
+        "repository": repository_payload(info),
     }

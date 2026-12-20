@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 
 from robomp.db import INACTIVE_EVENT_STATES, Database, EventRow, issue_key
 from robomp.github_backend import GitHubBackend
+from robomp.github_client import IssueIndexEntry, IssueInfo, RepoInfo
 
 _ISSUE_REF = re.compile(r"^(?P<owner>[^/\s]+)/(?P<repo>[^#\s]+)#(?P<number>\d+)$")
 _ISSUE_PATH = r"(?P<owner>[^/\s]+)/(?P<repo>[^/\s]+)/issues/(?P<number>\d+)(?:[/?#].*)?$"
@@ -81,12 +82,18 @@ def manual_delivery_id(repo_full: str, number: int) -> str:
     return f"manual-{repo_full.replace('/', '__')}-{number}"
 
 
-async def build_issues_opened_payload(github: GitHubBackend, repo_full: str, number: int) -> dict[str, Any]:
-    """Fetch the issue + repo metadata and synthesize an `issues.opened` payload."""
-    issue = await github.get_issue(repo_full, number)
-    if issue.is_pull_request:
-        raise ManualTriageError(f"{repo_full}#{number} is a pull request, not an issue")
-    repo = await github.get_repo(repo_full)
+def repository_payload(repo: RepoInfo) -> dict[str, Any]:
+    """The `repository` object of a synthesized delivery."""
+    return {
+        "full_name": repo.full_name,
+        "default_branch": repo.default_branch,
+        "clone_url": repo.clone_url,
+        "private": repo.private,
+    }
+
+
+def issues_opened_payload(issue: IssueInfo | IssueIndexEntry, repo: RepoInfo) -> dict[str, Any]:
+    """The `issues.opened` delivery GitHub would have sent for `issue`."""
     return {
         "action": "opened",
         "issue": {
@@ -97,13 +104,16 @@ async def build_issues_opened_payload(github: GitHubBackend, repo_full: str, num
             "user": {"login": issue.author},
             "labels": [{"name": lbl} for lbl in issue.labels],
         },
-        "repository": {
-            "full_name": repo.full_name,
-            "default_branch": repo.default_branch,
-            "clone_url": repo.clone_url,
-            "private": repo.private,
-        },
+        "repository": repository_payload(repo),
     }
+
+
+async def build_issues_opened_payload(github: GitHubBackend, repo_full: str, number: int) -> dict[str, Any]:
+    """Fetch the issue + repo metadata and synthesize an `issues.opened` payload."""
+    issue = await github.get_issue(repo_full, number)
+    if issue.is_pull_request:
+        raise ManualTriageError(f"{repo_full}#{number} is a pull request, not an issue")
+    return issues_opened_payload(issue, await github.get_repo(repo_full))
 
 
 async def enqueue_manual_triage(*, db: Database, github: GitHubBackend, repo_full: str, number: int) -> str:
