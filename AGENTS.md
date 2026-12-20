@@ -91,6 +91,7 @@ HTTP inspection: `curl http://localhost:8080/{healthz,readyz,events,issues,relea
 - `src/robomp/worker.py` — synchronous omp RPC driver, prompt assembly via `persona`.
 - `src/robomp/persona.py` — layered template loader/renderer (overrides, `.append.md`, TOML merges, fragments).
 - `src/robomp/repo_config.py` — `robomp.toml` schema: global sections, `[profiles.*]`, `[repos.*]`, resolved `RepoProfile` (workspace, gates, artifact caches, triage, pr_review, pr_template, release, prompts).
+- `src/robomp/repo_config.py` (cont.) — `ManifestSet` / `load_manifests()`: several manifests in one deployment, validated for conflicts; one `Lane` (capacity = manifest `[runtime].max_concurrency`) per manifest, enforced by `WorkerPool` via `Database.claim_next_event(exclude_repos=...)`.
 - `src/robomp/artifact_cache.py` — content-keyed `[[artifact_caches]]` restore/store.
 - `src/robomp/init_cmd.py` — `robomp init` scaffolder.
 - `src/robomp/builtin_profiles.py` — `builtin:python-uv`, `builtin:rust-cargo`, `builtin:node-bun`, `builtin:go` presets usable via `profile` / `extends`.
@@ -100,6 +101,7 @@ HTTP inspection: `curl http://localhost:8080/{healthz,readyz,events,issues,relea
 - `src/robomp/host_tools.py` — audited forge/git tools, gate execution (`skip_checks`), release tools.
 - `src/robomp/sandbox.py` / `slot_pool.py` — worktree lifecycle, caches, bootstrap, UID slot isolation, credential redaction.
 - `src/robomp/github_backend.py` / `github_client.py` / `proxy_client.py` / `proxy_hmac.py` — forge access (direct or via gh-proxy).
+- Image publishing — `gh_open_pr` / `gh_post_comment` upload worktree images referenced in the body via `GitHubBackend.upload_image` (proxy `POST /gh/v1/upload_image`) to the `[media]` orphan branch and rewrite the links.
 - `src/robomp/github_events.py` — routing and HMAC verification.
 - `src/robomp/db.py` — sqlite schema and DAOs.
 - `src/robomp/config.py` — `Settings` model (`ROBOMP_*` env + `robomp.toml` global sections) and `get_settings()`.

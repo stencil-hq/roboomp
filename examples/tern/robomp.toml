@@ -196,8 +196,13 @@ parent_label = "gfx"
 description = "Only when scoped to a specific GPU backend (e.g. `gpu:metal`, `gpu:vulkan`, `gpu:d3d11`, `gpu:gl`, `gpu:webgpu`). Omit otherwise."
 
 # PR review inherits `review:p0`..`review:p3`, the conventional-commit type
-# labels, and the issue area/agent/gpu taxonomy above; the PR template keeps
-# the four-section `## Repro` / `## Cause` / `## Fix` / `## Verification` body.
+# labels, and the issue area/agent/gpu taxonomy above.
+
+# Tern's own PR template opens with `## What changed`; roboomp's bug-fix body
+# follows it. UI changes add `## Visual comparison` / `## Mobile` (see the
+# `triage_rules.md` fragment).
+[profiles.tern.pr_template]
+required_sections = ["## What changed", "## Repro", "## Cause", "## Fix", "## Verification"]
 
 [repos."stencil-hq/tern"]
 profile = "tern"

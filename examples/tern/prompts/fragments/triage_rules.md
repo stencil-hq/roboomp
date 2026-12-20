@@ -20,6 +20,20 @@ These are **bugs**, never mere polish: crashes or renderer death; windows/viewer
 - Runs here: `just fmt-check`, `just clippy`, `just boundary`, `bun run lint`, headless `just test` and `just tern-shots` (Mesa Vulkan), headless `tern serve` + `tern ctl`.
 - Cannot run here: macOS Metal, Windows D3D11/ConPTY, iOS/TestFlight, Android NDK. Diagnose statically only when the cause is unmistakable in code. Runtime repro required and impossible on Linux → NEVER guess a fix; comment naming the platform limit and what evidence is needed, label accordingly.
 
+## PR body: UI changes (Tern's `.github/pull_request_template.md`)
+Change alters rendered UI (layout, style, motion, new/removed element) → PR body MUST add `## Visual comparison` right after `## What changed` (the one allowed extra top-level heading, with `## Mobile`):
+```
+| Before (`main`) | After (this branch) |
+| --- | --- |
+| ![before](target/shots/before/<file>.png) | ![after](target/shots/after/<file>.png) |
+```
+- Shots: every affected scenario (`app/tern/goldens/<name>.txt`), same size/theme/state on both sides; one row per scenario/theme.
+- Before: `git worktree add "$TMPDIR/main" origin/main`, then from there `TERN_SHOT_OUT="$PWD/target/shots/before" just tern-shots <scenario> [--theme dark]` with `$PWD` = THIS worktree (set the absolute path before `cd`). After: same on the branch with `TERN_SHOT_OUT="$PWD/target/shots/after"`. Output MUST land inside this worktree's gitignored `target/`; NEVER commit shots. Remove the throwaway worktree after.
+- Body references shots by relative path (`![before](target/shots/before/<file>.png)`); robomp uploads them on `gh_open_pr`/`gh_post_comment`. NEVER external hosts or OS screenshots.
+- Read every PNG yourself before posting: both sides render, the after shot shows the claimed change, nothing else regressed. Shot contradicts the claim → fix first.
+- `## Mobile`: iOS/iPad/Android cannot be captured from this Linux container → one line saying so (and whether shared views/CSS reach mobile); NEVER fabricate shots.
+- No rendered change (logic/perf/bug fix without visual diff) → omit both sections, per Tern's template.
+
 ## Labels
 - `agent:<name>` for a specific agent integration; adds `agents`.
 - `gpu:<backend>` for a specific wgpu backend (Metal/D3D11/Vulkan/GL/WebGPU); adds `gfx`.
