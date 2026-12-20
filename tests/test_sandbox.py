@@ -26,15 +26,25 @@ from robomp.git_ops import (
 from robomp.git_ops import (
     fetch_ref as git_fetch_ref,
 )
+from robomp.repo_config import (
+    ArtifactCacheSpec,
+    PrivateCacheSpec,
+    PrTemplateConfig,
+    RepoProfile,
+    SharedCacheSpec,
+    WorkspaceConfig,
+)
 from robomp.sandbox import (
     _DEFAULT_SANDBOX_SUBPROCESS_TIMEOUT,
     SandboxManager,
     Workspace,
     _chown_workspace,
+    _find_reclaim_dirs,
     _prepare_slot_runtime_env,
     _prepare_slot_tmpdir,
     _provision_runtime_dirs,
     _reap_slot,
+    _resolve_slot_gid,
     _safe_directory_env,
     _share_git_metadata_with_slots,
     _slot_pids,
@@ -101,6 +111,13 @@ def test_workspace_key_and_branch_shape() -> None:
     parts = branch.split("/")
     assert len(parts) == 3 and len(parts[1]) == 8
     assert "json-parse-crashes" in parts[2]
+
+
+def test_make_branch_uses_configured_prefix() -> None:
+    branch = make_branch(issue_number=7, title="Fix it", seed="octo/widget#7", prefix="bot")
+    default = make_branch(issue_number=7, title="Fix it", seed="octo/widget#7")
+    assert branch.startswith("bot/")
+    assert branch.split("/", 1)[1] == default.split("/", 1)[1]
 
 
 def _init_worktree_repo(repo_dir: Path, branch: str) -> None:
@@ -224,7 +241,7 @@ def test_rename_workspace_branch_runs_git_as_slot_when_permissions_active(
     assert kwargs["cwd"] == str(repo_dir)
     assert kwargs["user"] == 2004
     assert kwargs["group"] == 2004
-    assert kwargs["extra_groups"] == [2000]
+    assert kwargs["extra_groups"] == [_resolve_slot_gid("omp")]
 
 
 def test_rename_workspace_branch_is_idempotent_when_slug_unchanged(tmp_path: Path) -> None:
@@ -309,6 +326,30 @@ def test_rename_workspace_branch_rejects_non_farm_branch(tmp_path: Path) -> None
     ws.branch = "main"
     with pytest.raises(ValueError):
         rename_workspace_branch(ws, "ok-slug")
+
+
+def test_rename_workspace_branch_honors_custom_prefix(tmp_path: Path) -> None:
+    root = tmp_path / "ws"
+    repo_dir = root / "repo"
+    initial = "bot/abc12345/old-slug"
+    _init_worktree_repo(repo_dir, initial)
+    ws = _workspace(root)
+    ws.branch = initial
+
+    # A branch outside the configured prefix is refused even if it is a farm branch.
+    with pytest.raises(ValueError):
+        rename_workspace_branch(ws, "new-slug")
+
+    assert rename_workspace_branch(ws, "new-slug", branch_prefix="bot") == "bot/abc12345/new-slug"
+    assert ws.branch == "bot/abc12345/new-slug"
+    head = subprocess.run(
+        ["git", "symbolic-ref", "HEAD"],
+        cwd=str(repo_dir),
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert head == "refs/heads/bot/abc12345/new-slug"
 
 
 def test_rename_workspace_branch_surfaces_git_failure(tmp_path: Path) -> None:
@@ -783,7 +824,22 @@ def test_provision_runtime_dirs_replaces_tmpdir_symlink_and_creates_xdg_tree(tmp
     for base in (tmp_path / ".omp-xdg" / "data", tmp_path / ".omp-xdg" / "state", tmp_path / ".omp-xdg" / "cache"):
         assert base.is_dir()
         assert (base / "omp").is_dir()
+    # No tool-specific cache dirs unless the repo profile declares them.
+    assert [p.name for p in (tmp_path / ".omp-xdg" / "cache").iterdir()] == ["omp"]
+
+
+def test_provision_runtime_dirs_creates_configured_private_caches(tmp_path: Path) -> None:
+    config = WorkspaceConfig(
+        private_caches=(
+            PrivateCacheSpec(name="bun", relpath="bun-install", env="BUN_INSTALL_CACHE_DIR"),
+            PrivateCacheSpec(name="pip", relpath="tools/pip", env="PIP_CACHE_DIR"),
+        )
+    )
+
+    _provision_runtime_dirs(tmp_path, workspace_config=config)
+
     assert (tmp_path / ".omp-xdg" / "cache" / "bun-install").is_dir()
+    assert (tmp_path / ".omp-xdg" / "cache" / "tools" / "pip").is_dir()
 
 
 def test_safe_directory_env_scopes_single_repo_path(tmp_path: Path) -> None:
@@ -803,9 +859,24 @@ def test_slot_subprocess_kwargs_run_as_slot_on_linux_root(monkeypatch: pytest.Mo
     assert _slot_subprocess_kwargs(2001) == {
         "user": 2001,
         "group": 2001,
-        "extra_groups": [2000],
+        "extra_groups": [_resolve_slot_gid("omp")],
         "umask": 0o002,
     }
+
+
+def test_resolve_slot_gid_looks_up_group_with_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_getgrnam(name: str) -> SimpleNamespace:
+        if name == "agents":
+            return SimpleNamespace(gr_gid=4242)
+        raise KeyError(name)
+
+    monkeypatch.setattr("robomp.sandbox.grp.getgrnam", fake_getgrnam)
+    monkeypatch.setattr("robomp.sandbox.platform.system", lambda: "Linux")
+    monkeypatch.setattr("robomp.sandbox.os.geteuid", lambda: 0)
+
+    assert _resolve_slot_gid("agents") == 4242
+    assert _resolve_slot_gid("missing") == 2000
+    assert _slot_subprocess_kwargs(2001, slot_group="agents")["extra_groups"] == [4242]
 
 
 def test_chown_workspace_normalizes_to_root_when_slots_disabled(
@@ -842,19 +913,43 @@ def test_prepare_slot_runtime_env_returns_workspace_private_paths_without_chown(
     monkeypatch.setattr("robomp.sandbox.subprocess.run", lambda cmd, **_kwargs: calls.append(cmd))
 
     ws = _workspace(tmp_path)
-    bun_cache = ws.root / ".omp-xdg" / "cache" / "bun-install"
 
     env = _prepare_slot_runtime_env(ws, 2001)
 
-    assert env["TMPDIR"] == str(ws.root / ".omp-tmp")
-    assert env["XDG_CACHE_HOME"] == str(ws.root / ".omp-xdg" / "cache")
-    assert env["BUN_INSTALL_CACHE_DIR"] == str(bun_cache)
+    assert env == {
+        "TMPDIR": str(ws.root / ".omp-tmp"),
+        "TMP": str(ws.root / ".omp-tmp"),
+        "TEMP": str(ws.root / ".omp-tmp"),
+        "XDG_DATA_HOME": str(ws.root / ".omp-xdg" / "data"),
+        "XDG_STATE_HOME": str(ws.root / ".omp-xdg" / "state"),
+        "XDG_CACHE_HOME": str(ws.root / ".omp-xdg" / "cache"),
+    }
     for base in (ws.root / ".omp-xdg" / "data", ws.root / ".omp-xdg" / "state", ws.root / ".omp-xdg" / "cache"):
         assert base.is_dir()
         assert (base / "omp").is_dir()
-    assert bun_cache.is_dir()
     assert chowns == []
     assert calls == []
+
+
+def test_prepare_slot_runtime_env_applies_workspace_config(tmp_path: Path) -> None:
+    ws = _workspace(tmp_path)
+    xdg_cache = ws.root / ".omp-xdg" / "cache"
+    config = WorkspaceConfig(
+        private_caches=(PrivateCacheSpec(name="bun", relpath="bun-install", env="BUN_INSTALL_CACHE_DIR"),),
+        shared_caches=(SharedCacheSpec(name="cargo", path="/data/cache/cargo", env="CARGO_HOME"),),
+        env={"RUST_BACKTRACE": "1", "XDG_STATE_HOME": "/custom/state"},
+    )
+
+    env = _prepare_slot_runtime_env(ws, None, workspace_config=config)
+
+    assert env["BUN_INSTALL_CACHE_DIR"] == str(xdg_cache / "bun-install")
+    assert (xdg_cache / "bun-install").is_dir()
+    assert env["CARGO_HOME"] == "/data/cache/cargo"
+    assert env["RUST_BACKTRACE"] == "1"
+    # Explicit overlay keys win; unnamed runtime keys keep their workspace-private values.
+    assert env["XDG_STATE_HOME"] == "/custom/state"
+    assert env["XDG_CACHE_HOME"] == str(xdg_cache)
+    assert env["TMPDIR"] == str(ws.root / ".omp-tmp")
 
 
 def test_share_git_metadata_keeps_pool_writable_for_retry_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -893,7 +988,9 @@ def test_share_git_metadata_keeps_pool_writable_for_retry_slot(tmp_path: Path, m
     monkeypatch.setattr("robomp.sandbox.os.geteuid", lambda: 0)
     monkeypatch.setattr("robomp.sandbox.os.chown", lambda path, uid, gid: chowns.append((Path(path), uid, gid)))
 
-    _share_git_metadata_with_slots(repo_dir, 2002)
+    monkeypatch.setattr("robomp.sandbox.grp.getgrnam", lambda name: SimpleNamespace(gr_gid=3333))
+
+    _share_git_metadata_with_slots(repo_dir, 2002, slot_group="agents")
 
     assert object_dir.stat().st_mode & stat.S_IWGRP
     assert object_dir.stat().st_mode & stat.S_ISGID
@@ -902,7 +999,7 @@ def test_share_git_metadata_keeps_pool_writable_for_retry_slot(tmp_path: Path, m
     assert ref_file.stat().st_mode & stat.S_IWGRP
     assert log_file.stat().st_mode & stat.S_IWGRP
     assert index_file.stat().st_mode & stat.S_IWGRP
-    assert (git_dir, -1, 2000) in chowns
+    assert (git_dir, -1, 3333) in chowns
 
 
 def test_ensure_workspace_refreshes_permissions_for_retry_slot_and_session(
@@ -918,9 +1015,9 @@ def test_ensure_workspace_refreshes_permissions_for_retry_slot_and_session(
         # Delegate so subsequent slot-identity git ops can stat the tree.
         real_chown(root, slot_uid)
 
-    def record_share(repo_dir: Path, slot_uid: int | None) -> None:
+    def record_share(repo_dir: Path, slot_uid: int | None, **kwargs: str) -> None:
         shared.append((repo_dir, slot_uid))
-        real_share(repo_dir, slot_uid)
+        real_share(repo_dir, slot_uid, **kwargs)
 
     monkeypatch.setattr("robomp.sandbox._chown_workspace", record_chown)
     monkeypatch.setattr("robomp.sandbox._share_git_metadata_with_slots", record_share)
@@ -1029,7 +1126,7 @@ def test_ensure_workspace_runs_existing_worktree_git_as_slot_after_chown(
     monkeypatch.setattr("robomp.sandbox.os.geteuid", lambda: 0)
     monkeypatch.setattr("robomp.sandbox.subprocess.run", fake_run)
     monkeypatch.setattr("robomp.sandbox._chown_workspace", record_chown)
-    monkeypatch.setattr("robomp.sandbox._share_git_metadata_with_slots", lambda _repo_dir, _slot_uid: None)
+    monkeypatch.setattr("robomp.sandbox._share_git_metadata_with_slots", lambda *a, **k: None)
 
     ws2 = mgr.ensure_workspace(
         repo="octo/widget",
@@ -1111,7 +1208,12 @@ def test_ensure_workspace_provisions_and_slot_owns_runtime_dirs(
         real_chown(ws_root, slot_uid)
 
     monkeypatch.setattr("robomp.sandbox._chown_workspace", record_chown)
-    mgr = SandboxManager(tmp_path / "workspaces")
+    profile = RepoProfile(
+        workspace=WorkspaceConfig(
+            private_caches=(PrivateCacheSpec(name="bun", relpath="bun-install", env="BUN_INSTALL_CACHE_DIR"),)
+        )
+    )
+    mgr = SandboxManager(tmp_path / "workspaces", profile_resolver=lambda _repo: profile)
 
     ws = mgr.ensure_workspace(
         repo="octo/widget",
@@ -1136,6 +1238,36 @@ def test_ensure_workspace_provisions_and_slot_owns_runtime_dirs(
         ws.root / ".omp-xdg" / "cache" / "bun-install",
     }
     assert set(owned.values()) == {(2001, 2001)}
+
+
+def test_ensure_workspace_uses_profile_branch_prefix(tmp_path: Path, upstream_repo: Path) -> None:
+    profiles: list[str] = []
+
+    def resolver(repo: str) -> RepoProfile:
+        profiles.append(repo)
+        return RepoProfile(pr_template=PrTemplateConfig(branch_prefix="bot"))
+
+    mgr = SandboxManager(tmp_path / "workspaces", profile_resolver=resolver)
+    ws = mgr.ensure_workspace(
+        repo="octo/widget",
+        number=48,
+        title="custom prefix",
+        clone_url=str(upstream_repo),
+        default_branch="main",
+        author_name="robomp-bot",
+        author_email="robomp-bot@example.invalid",
+    )
+
+    assert ws.branch.startswith("bot/")
+    assert "octo/widget" in profiles
+    head = subprocess.run(
+        ["git", "symbolic-ref", "--short", "HEAD"],
+        cwd=str(ws.repo_dir),
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert head == ws.branch
 
 
 def test_ensure_workspace_is_idempotent(tmp_path: Path, upstream_repo: Path) -> None:
@@ -1753,18 +1885,24 @@ def test_fetch_pr_head_backfills_missing_blobs_into_partial_clone(tmp_path: Path
 
 
 # ---------------------------------------------------------------------------
-# NativesCache integration into ensure_workspace
+# ArtifactCache integration into ensure_workspace
 # ---------------------------------------------------------------------------
 
 
-def _seed_native_dir(repo_dir: Path) -> Path:
-    native_dir = repo_dir / "packages" / "natives" / "native"
-    native_dir.mkdir(parents=True, exist_ok=True)
-    return native_dir
+_ARTIFACT_SPEC = ArtifactCacheSpec(
+    name="widget-build",
+    key_paths=("README.md",),
+    output_dir="build/out",
+    required_files=("lib.bin", "index.js"),
+)
 
 
-def test_ensure_workspace_without_cache_leaves_native_dir_untouched(tmp_path: Path, upstream_repo: Path) -> None:
-    mgr = SandboxManager(tmp_path / "workspaces")
+def _artifact_profile(*specs: ArtifactCacheSpec) -> RepoProfile:
+    return RepoProfile(artifact_caches=specs)
+
+
+def test_ensure_workspace_without_cache_leaves_output_dir_untouched(tmp_path: Path, upstream_repo: Path) -> None:
+    mgr = SandboxManager(tmp_path / "workspaces", profile_resolver=lambda _repo: _artifact_profile(_ARTIFACT_SPEC))
     ws = mgr.ensure_workspace(
         repo="octo/widget",
         number=10,
@@ -1774,17 +1912,21 @@ def test_ensure_workspace_without_cache_leaves_native_dir_untouched(tmp_path: Pa
         author_name="robomp-bot",
         author_email="robomp-bot@example.invalid",
     )
-    assert mgr.natives_cache is None
-    # No `packages/natives/native/` was tracked in the upstream, and no cache
-    # is configured → the directory wasn't created by populate.
-    assert not (ws.repo_dir / "packages" / "natives" / "native").exists()
+    assert mgr.artifact_cache is None
+    # No `build/out/` was tracked in the upstream, and no cache is
+    # configured → the directory wasn't created by populate.
+    assert not (ws.repo_dir / "build" / "out").exists()
 
 
-def test_ensure_workspace_populates_from_natives_cache(tmp_path: Path, upstream_repo: Path) -> None:
-    from robomp.natives_cache import NativesCache, compute_key, target_triple
+def test_ensure_workspace_populates_from_artifact_cache(tmp_path: Path, upstream_repo: Path) -> None:
+    from robomp.artifact_cache import ArtifactCache, compute_key
 
-    cache = NativesCache(tmp_path / "natives-cache")
-    mgr = SandboxManager(tmp_path / "workspaces", natives_cache=cache)
+    cache = ArtifactCache(tmp_path / "artifact-cache")
+    mgr = SandboxManager(
+        tmp_path / "workspaces",
+        artifact_cache=cache,
+        profile_resolver=lambda _repo: _artifact_profile(_ARTIFACT_SPEC),
+    )
 
     # First workspace: stage built artifacts, capture under the workspace's key.
     ws1 = mgr.ensure_workspace(
@@ -1796,20 +1938,15 @@ def test_ensure_workspace_populates_from_natives_cache(tmp_path: Path, upstream_
         author_name="robomp-bot",
         author_email="robomp-bot@example.invalid",
     )
-    native_dir1 = _seed_native_dir(ws1.repo_dir)
-    # Mirror the napi build output set. The filename must match the live
-    # `target_triple()` value or the populate path won't recognize it.
-    triple = target_triple()
-    (native_dir1 / f"pi_natives.{triple}.node").write_bytes(b"ELFx")
-    (native_dir1 / "index.d.ts").write_text("export const X: number;\n")
-    (native_dir1 / "index.js").write_text("export const X = 1;\n")
-    (native_dir1 / "embedded-addon.js").write_text("export const embeddedAddon = null;\n")
-    key = compute_key(ws1.repo_dir)  # default target = target_triple()
-    assert cache.capture("octo/widget", key, native_dir1) is not None
+    out_dir1 = ws1.repo_dir / _ARTIFACT_SPEC.output_dir
+    out_dir1.mkdir(parents=True)
+    (out_dir1 / "lib.bin").write_bytes(b"ELFx")
+    (out_dir1 / "index.js").write_text("export const X = 1;\n")
+    key = compute_key(ws1.repo_dir, _ARTIFACT_SPEC)  # default target = target_triple()
+    assert cache.capture(_ARTIFACT_SPEC, "octo/widget", key, out_dir1) is not None
 
-    # Second workspace on the same source HEAD: ensure_workspace auto-populates.
-    # compute_key uses target_triple() at call time. To make the test
-    # platform-independent, override populate to use the same key explicitly.
+    # Second workspace on the same source HEAD: ensure_workspace auto-populates
+    # with the same key (same tree hashes, same live target triple).
     ws2 = mgr.ensure_workspace(
         repo="octo/widget",
         number=12,
@@ -1819,23 +1956,25 @@ def test_ensure_workspace_populates_from_natives_cache(tmp_path: Path, upstream_
         author_name="robomp-bot",
         author_email="robomp-bot@example.invalid",
     )
-    native_dir2 = ws2.repo_dir / "packages" / "natives" / "native"
-    # The auto-populate path used the real target_triple() — which matches
-    # the host that just captured. So the same key applies and files appear.
-    assert native_dir2.is_dir(), "populate should have created native/ on hit"
-    node_name = f"pi_natives.{triple}.node"
-    assert (native_dir2 / node_name).read_bytes() == b"ELFx"
-    cached_node = cache.entry_dir("octo/widget", key) / node_name
-    ws2_node = native_dir2 / node_name
-    ws2_node.write_bytes(b"workspace rewrite")
-    assert cached_node.read_bytes() == b"ELFx"
+    out_dir2 = ws2.repo_dir / _ARTIFACT_SPEC.output_dir
+    assert out_dir2.is_dir(), "populate should have created the output dir on hit"
+    assert (out_dir2 / "lib.bin").read_bytes() == b"ELFx"
+    assert (out_dir2 / "index.js").read_text() == "export const X = 1;\n"
+    cached_bin = cache.entry_dir(_ARTIFACT_SPEC.name, "octo/widget", key) / "lib.bin"
+    ws2_bin = out_dir2 / "lib.bin"
+    ws2_bin.write_bytes(b"workspace rewrite")
+    assert cached_bin.read_bytes() == b"ELFx"
 
 
 def test_ensure_workspace_cache_miss_is_silent_noop(tmp_path: Path, upstream_repo: Path) -> None:
-    from robomp.natives_cache import NativesCache
+    from robomp.artifact_cache import ArtifactCache
 
-    cache = NativesCache(tmp_path / "empty-cache")
-    mgr = SandboxManager(tmp_path / "workspaces", natives_cache=cache)
+    cache = ArtifactCache(tmp_path / "empty-cache")
+    mgr = SandboxManager(
+        tmp_path / "workspaces",
+        artifact_cache=cache,
+        profile_resolver=lambda _repo: _artifact_profile(_ARTIFACT_SPEC),
+    )
     ws = mgr.ensure_workspace(
         repo="octo/widget",
         number=13,
@@ -1847,7 +1986,50 @@ def test_ensure_workspace_cache_miss_is_silent_noop(tmp_path: Path, upstream_rep
     )
     # Cache is empty so the workspace ends up identical to the no-cache case.
     assert ws.repo_dir.is_dir()
-    assert not (ws.repo_dir / "packages" / "natives" / "native").exists()
+    assert not (ws.repo_dir / "build" / "out").exists()
+
+
+def test_populate_artifact_caches_runs_every_spec_best_effort(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    broken = ArtifactCacheSpec(name="broken", key_paths=("x",), output_dir="broken/out", required_files=("a",))
+    first = ArtifactCacheSpec(name="first", key_paths=("x",), output_dir="first/out", required_files=("a",))
+    second = ArtifactCacheSpec(name="second", key_paths=("y",), output_dir="nested/second", required_files=("b",))
+    populated: list[tuple[str, str, str, Path, object]] = []
+
+    def fake_key(repo_dir: Path, spec: ArtifactCacheSpec) -> str:
+        if spec.name == "broken":
+            raise RuntimeError("git cat-file failed")
+        return f"key-{spec.name}"
+
+    def fake_populate(
+        spec: ArtifactCacheSpec, repo: str, key: str, dest_dir: Path, *, owner: tuple[int, int] | None = None
+    ) -> None:
+        populated.append((spec.name, repo, key, dest_dir, owner))
+        if spec.name == "first":
+            raise OSError("disk full")
+
+    monkeypatch.setattr("robomp.sandbox.artifact_compute_key", fake_key)
+    mgr = SandboxManager(tmp_path / "workspaces")
+    mgr.artifact_cache = SimpleNamespace(populate_workspace=fake_populate)  # type: ignore[assignment]
+    ws = _workspace(tmp_path / "ws")
+
+    mgr._populate_artifact_caches(ws, profile=_artifact_profile(broken, first, second), slot_uid=None)
+
+    # A key failure skips only its spec; a populate failure does not stop later specs.
+    assert populated == [
+        ("first", "octo/widget", "key-first", ws.repo_dir / "first/out", None),
+        ("second", "octo/widget", "key-second", ws.repo_dir / "nested/second", None),
+    ]
+
+
+def test_populate_artifact_caches_skips_without_specs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(*_a: object, **_k: object) -> None:
+        raise AssertionError("must not compute keys or populate without configured specs")
+
+    monkeypatch.setattr("robomp.sandbox.artifact_compute_key", fail)
+    mgr = SandboxManager(tmp_path / "workspaces")
+    mgr.artifact_cache = SimpleNamespace(populate_workspace=fail)  # type: ignore[assignment]
+
+    mgr._populate_artifact_caches(_workspace(tmp_path / "ws"), profile=RepoProfile(), slot_uid=None)
 
 
 def test_repo_lock_is_per_repo_identity(tmp_path: Path) -> None:
@@ -1926,7 +2108,7 @@ def test_repo_lock_allows_distinct_repos_to_overlap(tmp_path: Path) -> None:
 
 def test_ensure_workspace_acquires_repo_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     mgr = SandboxManager(tmp_path)
-    mgr.natives_cache = None
+    mgr.artifact_cache = None
     real = threading.RLock()
     events: list[str | tuple[str, str]] = []
 
@@ -2035,7 +2217,7 @@ def test_ensure_workspace_raises_when_local_branch_probe_times_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mgr = SandboxManager(tmp_path)
-    mgr.natives_cache = None
+    mgr.artifact_cache = None
     mgr.transport = SimpleNamespace(
         clone_pool=lambda **k: None,
         fetch_pool=lambda **k: None,
@@ -2072,7 +2254,7 @@ def test_ensure_workspace_raises_when_remote_branch_probe_times_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mgr = SandboxManager(tmp_path)
-    mgr.natives_cache = None
+    mgr.artifact_cache = None
     mgr.transport = SimpleNamespace(
         clone_pool=lambda **k: None,
         fetch_pool=lambda **k: None,
@@ -2111,7 +2293,7 @@ def test_ensure_workspace_raises_when_symbolic_ref_probe_times_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mgr = SandboxManager(tmp_path)
-    mgr.natives_cache = None
+    mgr.artifact_cache = None
     mgr.transport = SimpleNamespace(
         clone_pool=lambda **k: None,
         fetch_pool=lambda **k: None,
@@ -2457,11 +2639,15 @@ def _seed_reclaimable_workspace(mgr: SandboxManager, repo: str, number: int) -> 
     return ws_root
 
 
+_NODE_MODULES_PROFILE = RepoProfile(workspace=WorkspaceConfig(reclaim_dirs=("node_modules",)))
+
+
 def test_reclaim_workspace_caches_strips_dep_caches_and_preserves_state(tmp_path: Path) -> None:
-    # Contract: node_modules (root + nested) and the XDG cache/tmp go away;
-    # everything a `--continue` resume needs (session, source, artifacts,
-    # non-cache XDG state) survives; no `.trash-*` staging dirs are left.
-    mgr = SandboxManager(tmp_path / "workspaces")
+    # Contract: configured reclaim dirs (root + nested) and the XDG cache/tmp
+    # go away; everything a `--continue` resume needs (session, source,
+    # artifacts, non-cache XDG state) survives; no `.trash-*` staging dirs
+    # are left.
+    mgr = SandboxManager(tmp_path / "workspaces", profile_resolver=lambda _repo: _NODE_MODULES_PROFILE)
     ws_root = _seed_reclaimable_workspace(mgr, "octo/widget", 7)
 
     assert mgr.reclaim_workspace_caches(repo="octo/widget", number=7) is True
@@ -2480,6 +2666,42 @@ def test_reclaim_workspace_caches_strips_dep_caches_and_preserves_state(tmp_path
     assert mgr.reclaim_workspace_caches(repo="octo/widget", number=7) is False
 
 
+def test_reclaim_workspace_caches_default_profile_keeps_repo_dirs(tmp_path: Path) -> None:
+    # No `reclaim_dirs` configured: repo contents (even dirs named like dep
+    # caches) are never touched, but the workspace-private tmp/XDG cache are.
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws_root = _seed_reclaimable_workspace(mgr, "octo/widget", 8)
+
+    assert mgr.reclaim_workspace_caches(repo="octo/widget", number=8) is True
+
+    assert (ws_root / "repo/node_modules/left-pad/index.js").exists()
+    assert (ws_root / "repo/packages/tui/node_modules/dep/index.js").exists()
+    assert (ws_root / "repo/src/keep.ts").exists()
+    assert not (ws_root / ".omp-xdg/cache").exists()
+    assert not (ws_root / ".omp-tmp").exists()
+    assert (ws_root / ".omp-xdg/state/omp/state.json").exists()
+    assert not list(ws_root.glob(".trash-*"))
+
+
+def test_find_reclaim_dirs_empty_names_never_walks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_walk(*_a: object, **_k: object) -> None:
+        raise AssertionError("os.walk must not run without reclaim dir names")
+
+    monkeypatch.setattr("robomp.sandbox.os.walk", fail_walk)
+    assert _find_reclaim_dirs(tmp_path, ()) == []
+    assert _find_reclaim_dirs(tmp_path, ("",)) == []
+
+
+def test_find_reclaim_dirs_matches_names_within_depth(tmp_path: Path) -> None:
+    for rel in ("target", "a/node_modules/inner/node_modules", "a/b/c/d/target", ".git/target"):
+        (tmp_path / rel).mkdir(parents=True)
+
+    found = _find_reclaim_dirs(tmp_path, ("node_modules", "target"), max_depth=3)
+
+    # Matches are not descended into, `.git` is pruned, depth past max_depth is skipped.
+    assert sorted(found) == sorted([tmp_path / "target", tmp_path / "a" / "node_modules"])
+
+
 def test_reclaim_workspace_caches_missing_workspace_is_noop(tmp_path: Path) -> None:
     mgr = SandboxManager(tmp_path / "workspaces")
     assert mgr.reclaim_workspace_caches(repo="octo/widget", number=404) is False
@@ -2489,7 +2711,13 @@ def test_reclaim_all_caches_sweeps_workspaces_not_pool(tmp_path: Path) -> None:
     # Startup sweep: every workspace dir is stripped (including `.trash-*`
     # leftovers from a reclaim that died mid-delete); the shared clone pool
     # is never touched.
-    mgr = SandboxManager(tmp_path / "workspaces")
+    resolved: list[str] = []
+
+    def resolver(repo: str) -> RepoProfile:
+        resolved.append(repo)
+        return _NODE_MODULES_PROFILE
+
+    mgr = SandboxManager(tmp_path / "workspaces", profile_resolver=resolver)
     ws_a = _seed_reclaimable_workspace(mgr, "octo/widget", 1)
     ws_b = _seed_reclaimable_workspace(mgr, "octo/gadget", 2)
     (ws_b / ".trash-dead").mkdir()
@@ -2498,6 +2726,7 @@ def test_reclaim_all_caches_sweeps_workspaces_not_pool(tmp_path: Path) -> None:
     pool_marker.mkdir(parents=True)
 
     assert mgr.reclaim_all_caches() == 2
+    assert sorted(resolved) == ["octo/gadget", "octo/widget"]
 
     for ws_root in (ws_a, ws_b):
         assert not (ws_root / "repo/node_modules").exists()
@@ -2505,3 +2734,18 @@ def test_reclaim_all_caches_sweeps_workspaces_not_pool(tmp_path: Path) -> None:
         assert not list(ws_root.glob(".trash-*"))
     assert pool_marker.exists(), "sweep must never touch the shared clone pool"
     assert mgr.reclaim_all_caches() == 0
+
+
+def test_reclaim_all_caches_resolves_each_workspace_profile(tmp_path: Path) -> None:
+    # Reclaim policy is per repo: the repo is recovered from the workspace dir
+    # name (repo names may themselves contain `__`).
+    profiles = {"octo/widget": _NODE_MODULES_PROFILE, "octo/my__repo": RepoProfile()}
+    mgr = SandboxManager(tmp_path / "workspaces", profile_resolver=lambda repo: profiles[repo])
+    ws_widget = _seed_reclaimable_workspace(mgr, "octo/widget", 3)
+    ws_other = _seed_reclaimable_workspace(mgr, "octo/my__repo", 4)
+
+    assert mgr.reclaim_all_caches() == 2
+
+    assert not (ws_widget / "repo/node_modules").exists()
+    assert (ws_other / "repo/node_modules/left-pad/index.js").exists()
+    assert not (ws_other / ".omp-tmp").exists()

@@ -18,6 +18,7 @@ from pydantic.fields import FieldInfo
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 from robomp.repo_config import (
+    ArtifactCacheSpec,
     FileConfig,
     PolicyOverrides,
     PrReviewConfig,
@@ -234,17 +235,13 @@ class Settings(BaseSettings):
     # repo has a sync watermark.
     issue_index_sync_seconds: float = Field(900.0, alias="ROBOMP_ISSUE_INDEX_SYNC_SECONDS")
 
-    # omp-natives build-output cache. Copies pre-built
-    # `packages/natives/native/*.node` (and its companions) into new
-    # workspaces keyed by the git tree-hashes of inputs that determine the
-    # build output. Misses are captured automatically when a task that
-    # finishes successfully has fresh artifacts. Disable to fall back to
-    # per-workspace builds.
-    natives_cache_enabled: bool = Field(True, alias="ROBOMP_NATIVES_CACHE_ENABLED")
-    natives_cache_root: Path = Field(Path("/data/natives-cache"), alias="ROBOMP_NATIVES_CACHE_ROOT")
-    natives_cache_max_entries_per_repo: int = Field(8, alias="ROBOMP_NATIVES_CACHE_MAX_ENTRIES_PER_REPO")
-    natives_cache_max_bytes: int = Field(4 * 1024**3, alias="ROBOMP_NATIVES_CACHE_MAX_BYTES")
-    natives_cache_gc_interval_seconds: float = Field(3600.0, alias="ROBOMP_NATIVES_CACHE_GC_INTERVAL_SECONDS")
+    # Build-output caches declared per repo via `[[artifact_caches]]` in
+    # `robomp.toml`. Entries live under `<root>/<cache name>/<repo>/<key>`,
+    # keyed by the git tree hashes of each cache's `key_paths`; per-cache
+    # limits come from the spec. GC sweeps every configured cache on this
+    # interval; <= 0 disables the periodic sweep.
+    artifact_cache_root: Path = Field(Path("/data/artifact-cache"), alias="ROBOMP_ARTIFACT_CACHE_ROOT")
+    artifact_cache_gc_interval_seconds: float = Field(3600.0, alias="ROBOMP_ARTIFACT_CACHE_GC_INTERVAL_SECONDS")
 
     # Post-run workspace cache reclamation. Every task run reinstalls
     # node_modules (`ensure_workspace_dependencies`), so between runs the
@@ -414,6 +411,23 @@ class Settings(BaseSettings):
         if self.prompts_dir is not None and self.prompts_dir not in profile.prompts_dirs:
             profile = profile.model_copy(update={"prompts_dirs": (*profile.prompts_dirs, self.prompts_dir)})
         return profile
+
+    def all_artifact_cache_specs(self) -> tuple[ArtifactCacheSpec, ...]:
+        """Every configured artifact cache, unique by name (first declaration wins).
+
+        Order: top-level `robomp.toml` defaults, then profiles, then each
+        allowlisted repo's resolved policy.
+        """
+        specs: dict[str, ArtifactCacheSpec] = {}
+        layers: list[tuple[ArtifactCacheSpec, ...]] = []
+        if self._file_config is not None:
+            layers.append(self._file_config.resolve_repo("_default").artifact_caches)
+            layers.extend(profile.artifact_caches or () for profile in self._file_config.profiles.values())
+        layers.extend(self.for_repo(repo).artifact_caches for repo in sorted(self.repo_allowlist))
+        for caches in layers:
+            for spec in caches:
+                specs.setdefault(spec.name, spec)
+        return tuple(specs.values())
 
     def _env_policy_overrides(self) -> PolicyOverrides:
         """Env policy fields as a policy layer.

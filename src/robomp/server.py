@@ -8,7 +8,6 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Protocol
 
 from fastapi import Body, FastAPI, Header, HTTPException, Request, status
@@ -16,6 +15,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from robomp import github_events, issue_index
+from robomp.artifact_cache import ArtifactCache
 from robomp.autoclose import AutocloseScheduler
 from robomp.config import Settings, get_settings
 from robomp.dashboard import render_index, static_dir, tail_jsonl
@@ -39,7 +39,6 @@ from robomp.manual_triage import (
     enqueue_manual_triage,
     parse_issue_ref,
 )
-from robomp.natives_cache import NativesCache
 from robomp.proxy_client import GitHubProxyClient, ProxyGitTransport
 from robomp.queue import WorkerPool
 from robomp.repo_config import RepoProfile
@@ -321,20 +320,26 @@ def _build_worker_pool(
 def _build_state(settings: Settings, pool_factory: _PoolFactory) -> dict[str, Any]:
     db = get_database(settings.sqlite_path)
     github, git_transport = _build_github_and_transport(settings)
-    natives_cache: NativesCache | None = None
-    if settings.natives_cache_enabled:
-        natives_cache = NativesCache(
-            settings.natives_cache_root,
-            max_entries_per_repo=settings.natives_cache_max_entries_per_repo,
-            max_bytes=settings.natives_cache_max_bytes,
-        )
-        seed_dir = Path("/opt/pi-natives-seed")
-        if seed_dir.is_dir():
-            natives_cache.import_image_seed(seed_dir)
+    cache_specs = settings.all_artifact_cache_specs()
+    artifact_cache: ArtifactCache | None = ArtifactCache(settings.artifact_cache_root) if cache_specs else None
+    if artifact_cache is not None:
+        for spec in cache_specs:
+            if spec.seed_dir is None or not spec.seed_dir.is_dir():
+                continue
+            try:
+                artifact_cache.import_image_seed(spec, spec.seed_dir)
+            except Exception:
+                log.warning(
+                    "artifact cache seed import failed",
+                    exc_info=True,
+                    extra={"spec": spec.name, "seed_dir": str(spec.seed_dir)},
+                )
     sandbox = SandboxManager(
         settings.workspace_root,
         transport=git_transport,
-        natives_cache=natives_cache,
+        artifact_cache=artifact_cache,
+        profile_resolver=settings.for_repo,
+        slot_group=settings.slot_group,
     )
     pool = pool_factory(settings, db, github, sandbox, git_transport)
     autoclose = AutocloseScheduler(settings=settings, db=db, github=github)
@@ -345,7 +350,7 @@ def _build_state(settings: Settings, pool_factory: _PoolFactory) -> dict[str, An
         "github": github,
         "git_transport": git_transport,
         "sandbox": sandbox,
-        "natives_cache": natives_cache,
+        "artifact_cache": artifact_cache,
         "pool": pool,
         "issue_browse_cache": _IssueBrowseCache(),
         "autoclose": autoclose,

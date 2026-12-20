@@ -48,7 +48,7 @@ async def test_triage_issue_keeps_event_loop_live_while_workspace_setup_blocks(d
         captured["release_seen_in_time"] = release.wait(1.0)
         return SimpleNamespace(branch="farm/x/y", session_dir=str(tmp_path / "sess"))
 
-    sandbox = SimpleNamespace(natives_cache=None, ensure_workspace=_blocking_ensure)
+    sandbox = SimpleNamespace(artifact_cache=None, ensure_workspace=_blocking_ensure)
 
     async def _noop_run_task(**_kwargs):
         return None
@@ -213,7 +213,7 @@ async def test_triage_issue_reopen_tears_down_finalized_workspace(db, settings, 
         raise AssertionError("closing-PR guard must not run when a DB row already exists")
 
     github = SimpleNamespace(list_closing_pull_requests=_fail_closing)
-    sandbox = SimpleNamespace(natives_cache=None, ensure_workspace=_ensure, remove_workspace=_remove)
+    sandbox = SimpleNamespace(artifact_cache=None, ensure_workspace=_ensure, remove_workspace=_remove)
 
     async def _noop_run_task(**_kwargs):
         return None
@@ -271,7 +271,7 @@ async def test_triage_issue_reopen_drops_prior_verdict(db, settings, monkeypatch
 
     github = SimpleNamespace(remove_issue_label=_remove_label)
     sandbox = SimpleNamespace(
-        natives_cache=None,
+        artifact_cache=None,
         ensure_workspace=lambda **_k: SimpleNamespace(branch="farm/x/y", session_dir=str(tmp_path / "sess")),
         remove_workspace=lambda **_k: None,
     )

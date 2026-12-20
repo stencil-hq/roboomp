@@ -47,8 +47,8 @@ class WorkerPool:
         if slot_pool is not None:
             self._slot_pool = slot_pool
             self._semaphore = None
-        elif os.geteuid() == 0:
-            self._slot_pool = SlotPool(range(2001, 2001 + settings.max_concurrency))
+        elif settings.slot_isolation == "enabled" or (settings.slot_isolation == "auto" and os.geteuid() == 0):
+            self._slot_pool = SlotPool(range(settings.slot_uid_base, settings.slot_uid_base + settings.max_concurrency))
             self._semaphore = None
         else:
             self._slot_pool = None
@@ -102,10 +102,10 @@ class WorkerPool:
             log.info("resolved interrupted events on startup", extra={"count": recovered})
         # Single dispatcher loop is simpler than N workers; concurrency is gated by the slot pool.
         self._workers.append(asyncio.create_task(self._dispatch_loop(), name=_DISPATCH_TASK_NAME))
-        # Periodic natives-cache GC, if enabled. Sleep-first so a freshly
+        # Periodic artifact-cache GC, if enabled. Sleep-first so a freshly
         # restarted orchestrator doesn't burn CPU on a cold cache.
-        if self.sandbox.natives_cache is not None and self.settings.natives_cache_gc_interval_seconds > 0:
-            self._workers.append(asyncio.create_task(self._natives_cache_gc_loop(), name="robomp-natives-gc"))
+        if self.sandbox.artifact_cache is not None and self.settings.artifact_cache_gc_interval_seconds > 0:
+            self._workers.append(asyncio.create_task(self._artifact_cache_gc_loop(), name="robomp-artifact-gc"))
 
     async def stop(self, *, drain_timeout: float = 25.0, kill_timeout: float = 5.0) -> None:
         """Halt the dispatcher, then drain (or kill) in-flight `_run_event` tasks.
@@ -166,18 +166,18 @@ class WorkerPool:
         with suppress(TimeoutError):
             await asyncio.wait(still_running, timeout=kill_timeout)
 
-    async def _natives_cache_gc_loop(self) -> None:
+    async def _artifact_cache_gc_loop(self) -> None:
         """Periodic sweep over every per-repo cache directory.
 
         Each iteration sleeps the configured interval first, then runs the
         synchronous GC on a worker thread. Cancellation is the only exit;
         any per-sweep failure is logged and the loop continues.
         """
-        cache = self.sandbox.natives_cache
+        cache = self.sandbox.artifact_cache
         if cache is None:  # pragma: no cover — checked by caller
             return
-        interval = self.settings.natives_cache_gc_interval_seconds
-        log.info("natives_cache gc loop online", extra={"interval": interval})
+        interval = self.settings.artifact_cache_gc_interval_seconds
+        log.info("artifact_cache gc loop online", extra={"interval": interval})
         try:
             while not self._stop.is_set():
                 try:
@@ -186,11 +186,11 @@ class WorkerPool:
                 except TimeoutError:
                     pass
                 try:
-                    evicted = await asyncio.to_thread(cache.gc)
+                    evicted = await asyncio.to_thread(cache.gc, self.settings.all_artifact_cache_specs())
                     if evicted:
-                        log.info("natives_cache gc swept", extra={"evicted": evicted})
+                        log.info("artifact_cache gc swept", extra={"evicted": evicted})
                 except Exception:
-                    log.exception("natives_cache gc raised")
+                    log.exception("artifact_cache gc raised")
         except asyncio.CancelledError:
             raise
 

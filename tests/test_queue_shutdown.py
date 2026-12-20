@@ -24,7 +24,7 @@ class _StubGitHub:
 class _StubSandbox:
     """Sentinel; queue tests don't touch the workspace pool."""
 
-    natives_cache = None
+    artifact_cache = None
 
     def reclaim_workspace_caches(self, *, repo: str, number: int | str) -> bool:
         del repo, number

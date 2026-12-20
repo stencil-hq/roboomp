@@ -20,6 +20,7 @@ import pytest
 from robomp import worker
 from robomp.config import Settings
 from robomp.git_ops import DirtyState
+from robomp.repo_config import ArtifactCacheSpec, PrivateCacheSpec, RepoProfile, WorkspaceConfig
 
 
 class _FakeRpcClient:
@@ -179,6 +180,7 @@ def _make_inputs(
         issue_key=f"{repo.full_name}#{issue.number}",
         abort=None,
         entered_tool_calls=set(),
+        repo_profile=settings.for_repo(repo.full_name),
     )
     return inputs, bindings
 
@@ -193,6 +195,7 @@ def _patch_worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr("robomp.worker.RpcClient", _FakeRpcClient)
     monkeypatch.setattr("robomp.worker._AGENT_HOME_STAGE", tmp_path / "missing-agent-home-stage")
     monkeypatch.setattr("robomp.worker.host_tools.build", lambda _b: ())
+    monkeypatch.setattr("robomp.worker.host_tools.bootstrap_workspace", lambda _b: None)
     monkeypatch.setattr(
         "robomp.worker.persona.system_append",
         lambda *, repo, issue, workspace, bot_login: "SYS",
@@ -318,6 +321,7 @@ def test_build_extra_env_stages_agent_home(tmp_path: Path, settings: Settings, m
     agent_home = tmp_path / "agent-home"
     monkeypatch.setattr(worker, "_AGENT_HOME_STAGE", stage_home)
     monkeypatch.setattr(worker, "_AGENT_HOME", agent_home)
+    agent_home.mkdir()
 
     agent_dir = stage_home / ".agent"
     agent_rules_dir = agent_dir / "rules"
@@ -412,6 +416,13 @@ async def test_run_rpc_uses_workspace_xdg_dirs_for_slot_without_chown(
     monkeypatch.setattr("robomp.sandbox.platform.system", lambda: "Linux")
     monkeypatch.setattr("robomp.sandbox.os.geteuid", lambda: 0)
     monkeypatch.setattr("robomp.sandbox.os.chown", lambda path, uid, gid: chown_calls.append((Path(path), uid, gid)))
+    assert not any(c.env == "BUN_INSTALL_CACHE_DIR" for c in WorkspaceConfig().private_caches)
+    profile = RepoProfile(
+        workspace=WorkspaceConfig(
+            private_caches=(PrivateCacheSpec(name="bun", relpath="bun-install", env="BUN_INSTALL_CACHE_DIR"),)
+        )
+    )
+    monkeypatch.setattr(Settings, "for_repo", lambda self, _repo: profile)
 
     inputs, bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False, slot_uid=2001)
     loop = asyncio.new_event_loop()
@@ -431,7 +442,9 @@ async def test_run_rpc_uses_workspace_xdg_dirs_for_slot_without_chown(
         base = Path(env[key])
         assert base.is_dir()
         assert (base / "omp").is_dir()
-    assert Path(env["BUN_INSTALL_CACHE_DIR"]).is_dir()
+    bun_cache = Path(env["BUN_INSTALL_CACHE_DIR"])
+    assert bun_cache.is_dir()
+    assert bun_cache.name == "bun-install"
     assert chown_calls == []
 
 
@@ -1039,32 +1052,42 @@ async def test_run_rpc_caps_dirty_state_reminders_at_budget(
 # ---------------------------------------------------------------------------
 
 
-class _RecordingNativesCache:
-    """Test double for `NativesCache`: records `capture` calls, optionally
+class _RecordingArtifactCache:
+    """Test double for `ArtifactCache`: records `capture` calls, optionally
     raises so we can verify exception swallowing."""
 
     def __init__(self, *, raise_on_capture: bool = False) -> None:
-        self.capture_calls: list[tuple[str, str, Path]] = []
+        self.capture_calls: list[tuple[str, str, str, Path]] = []
         self.raise_on_capture = raise_on_capture
 
-    def capture(self, repo: str, key: str, native_dir: Path, **_kwargs) -> Path | None:
-        self.capture_calls.append((repo, key, native_dir))
+    def capture(self, spec: ArtifactCacheSpec, repo: str, key: str, src_dir: Path, **_kwargs) -> Path | None:
+        self.capture_calls.append((spec.name, repo, key, src_dir))
         if self.raise_on_capture:
             raise RuntimeError("simulated cache failure")
-        return native_dir
+        return src_dir
+
+
+_CAPTURE_SPEC = ArtifactCacheSpec(
+    name="natives",
+    key_paths=("crates",),
+    output_dir="packages/natives/native",
+    required_files=("index.js",),
+)
 
 
 def _make_capture_inputs(
     tmp_path: Path,
     settings: Settings,
     *,
-    cache: _RecordingNativesCache | None,
+    cache: _RecordingArtifactCache | None,
     with_native_artifacts: bool,
+    specs: tuple[ArtifactCacheSpec, ...] = (_CAPTURE_SPEC,),
 ) -> worker.TaskInputs:
-    """Build a `TaskInputs` whose workspace optionally has built natives."""
+    """Build a `TaskInputs` whose workspace optionally has built artifacts."""
     inputs, _ = _make_inputs(tmp_path, settings, session_has_jsonl=False)
+    profile = RepoProfile(artifact_caches=specs)
     # Replace the SimpleNamespace workspace with one carrying the fields
-    # `_capture_natives_cache` needs (workspace_key + repo_full_name).
+    # `_capture_artifact_caches` needs (workspace_key + repo_full_name).
     ws = SimpleNamespace(
         root=inputs.workspace.root,
         session_dir=inputs.workspace.session_dir,
@@ -1081,7 +1104,7 @@ def _make_capture_inputs(
         (native_dir / "index.js").write_text("")
         (native_dir / "embedded-addon.js").write_text("")
     return worker.TaskInputs(
-        settings=settings,
+        settings=SimpleNamespace(for_repo=lambda _repo: profile),  # type: ignore[arg-type]
         db=inputs.db,
         github=inputs.github,
         git_transport=inputs.git_transport,
@@ -1091,59 +1114,80 @@ def _make_capture_inputs(
         delivery_id=inputs.delivery_id,
         attempts=inputs.attempts,
         slot_uid=inputs.slot_uid,
-        natives_cache=cache,  # type: ignore[arg-type]
+        artifact_cache=cache,  # type: ignore[arg-type]
     )
 
 
-def test_capture_natives_cache_no_op_without_cache(tmp_path: Path, settings: Settings) -> None:
+def test_capture_artifact_caches_no_op_without_cache(tmp_path: Path, settings: Settings) -> None:
     inputs = _make_capture_inputs(tmp_path, settings, cache=None, with_native_artifacts=True)
     # Just must not raise.
-    worker._capture_natives_cache(inputs)
+    worker._capture_artifact_caches(inputs)
 
 
-def test_capture_natives_cache_skips_without_artifacts(tmp_path: Path, settings: Settings) -> None:
-    cache = _RecordingNativesCache()
+def test_capture_artifact_caches_no_op_without_specs(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = _RecordingArtifactCache()
+    inputs = _make_capture_inputs(tmp_path, settings, cache=cache, with_native_artifacts=True, specs=())
+    monkeypatch.setattr(worker, "artifact_compute_key", lambda _repo_dir, _spec: "cafef00d")
+    worker._capture_artifact_caches(inputs)
+    assert cache.capture_calls == []
+
+
+def test_capture_artifact_caches_skips_without_artifacts(tmp_path: Path, settings: Settings) -> None:
+    cache = _RecordingArtifactCache()
     inputs = _make_capture_inputs(tmp_path, settings, cache=cache, with_native_artifacts=False)
-    worker._capture_natives_cache(inputs)
+    worker._capture_artifact_caches(inputs)
     # No artifacts → no key compute, no capture.
     assert cache.capture_calls == []
 
 
-def test_capture_natives_cache_swallows_key_compute_failure(
+def test_capture_artifact_caches_swallows_key_compute_failure(
     tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    cache = _RecordingNativesCache()
+    cache = _RecordingArtifactCache()
     inputs = _make_capture_inputs(tmp_path, settings, cache=cache, with_native_artifacts=True)
-    # Repo dir is not a git repo → natives_compute_key raises.
-    # Already true for the SimpleNamespace workspace (repo_dir is plain tmp dir).
-    worker._capture_natives_cache(inputs)
+
+    def _boom(_repo_dir: Path, _spec: ArtifactCacheSpec) -> str:
+        raise RuntimeError("not a git repo")
+
+    monkeypatch.setattr(worker, "artifact_compute_key", _boom)
+    worker._capture_artifact_caches(inputs)
     assert cache.capture_calls == []
 
 
-def test_capture_natives_cache_swallows_capture_exception(
+def test_capture_artifact_caches_swallows_capture_exception(
     tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    cache = _RecordingNativesCache(raise_on_capture=True)
+    cache = _RecordingArtifactCache(raise_on_capture=True)
     inputs = _make_capture_inputs(tmp_path, settings, cache=cache, with_native_artifacts=True)
     # Bypass git: stub the key compute so capture is reached.
-    monkeypatch.setattr(worker, "natives_compute_key", lambda _repo_dir: "deadbeef")
+    monkeypatch.setattr(worker, "artifact_compute_key", lambda _repo_dir, _spec: "deadbeef")
     # Must not propagate the RuntimeError.
-    worker._capture_natives_cache(inputs)
+    worker._capture_artifact_caches(inputs)
     assert len(cache.capture_calls) == 1
 
 
-def test_capture_natives_cache_records_on_success(
+def test_capture_artifact_caches_records_each_present_spec(
     tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    cache = _RecordingNativesCache()
-    inputs = _make_capture_inputs(tmp_path, settings, cache=cache, with_native_artifacts=True)
-    monkeypatch.setattr(worker, "natives_compute_key", lambda _repo_dir: "cafef00d")
-    worker._capture_natives_cache(inputs)
-    assert len(cache.capture_calls) == 1
-    repo, key, native_dir = cache.capture_calls[0]
-    assert repo == "acme/widgets"
-    assert key == "cafef00d"
-    assert native_dir == inputs.workspace.repo_dir / "packages" / "natives" / "native"
+    cache = _RecordingArtifactCache()
+    missing = ArtifactCacheSpec(
+        name="wasm", key_paths=("wasm",), output_dir="packages/wasm/dist", required_files=("index.js",)
+    )
+    inputs = _make_capture_inputs(
+        tmp_path, settings, cache=cache, with_native_artifacts=True, specs=(missing, _CAPTURE_SPEC)
+    )
+    monkeypatch.setattr(worker, "artifact_compute_key", lambda _repo_dir, spec: f"key-{spec.name}")
+    worker._capture_artifact_caches(inputs)
+    assert cache.capture_calls == [
+        (
+            "natives",
+            "acme/widgets",
+            "key-natives",
+            inputs.workspace.repo_dir / "packages" / "natives" / "native",
+        )
+    ]
 
 
 def _release_inputs(

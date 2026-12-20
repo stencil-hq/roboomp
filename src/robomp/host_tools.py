@@ -28,6 +28,7 @@ from robomp.git_ops import GitCommandError, HeadDriftError
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import GitHubError, IssueInfo, PullRequestFileInfo, RepoInfo
 from robomp.issue_index import entry_state, parse_search_query
+from robomp.repo_config import GateSpec, GateStage, RepoProfile
 from robomp.sandbox import (
     GitTransport,
     Workspace,
@@ -42,11 +43,6 @@ from robomp.sandbox import (
 )
 
 log = logging.getLogger(__name__)
-_PRE_PR_FIX_COMMAND = ("bun", "run", "fix")
-_PRE_PR_CHECK_COMMAND = ("bun", "check")
-_PRE_PR_TEST_COMMAND = ("bun", "run", "test")
-_BUN_INSTALL_COMMAND = ("bun", "install", "--frozen-lockfile", "--ignore-scripts")
-_BUN_INSTALL_TIMEOUT_SECONDS = 300.0
 _REPO_COMMAND_SCRUBBED_ENV_KEYS: tuple[str, ...] = (
     "GITHUB_TOKEN",
     "GITHUB_WEBHOOK_SECRET",
@@ -55,13 +51,7 @@ _REPO_COMMAND_SCRUBBED_ENV_KEYS: tuple[str, ...] = (
 )
 _NEEDS_INFO_LABEL = "needs-info"
 _AGENT_HOME = Path("/srv/agent-home")
-_PRE_PR_FIX_TIMEOUT_SECONDS = 600.0
-_PRE_PR_CHECK_TIMEOUT_SECONDS = 600.0
 _PRE_PR_CHECK_MAX_OUTPUT = 12_000
-# The suite is the slowest gate by an order of magnitude — CI splits this repo's
-# run across five 20-25 minute jobs — so it gets its own budget rather than
-# sharing the formatter/typecheck one.
-_PRE_PR_TEST_TIMEOUT_SECONDS = 3600.0
 _DIFF_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
@@ -119,6 +109,9 @@ class ToolBindings:
     author_name: str
     author_email: str
     settings: Settings | None = None
+    # Resolved per-repo policy: workspace bootstrap steps, pre-publish gates,
+    # branch prefix. The default profile configures no bootstrap and no gates.
+    repo_profile: RepoProfile = field(default_factory=RepoProfile)
     # Number of the GitHub thread the inbound webhook arrived on. For an
     # issue comment this is the issue; for a PR conversation or review
     # comment it's the PR. `gh_post_comment` defaults its target here so
@@ -246,19 +239,27 @@ def _git_identity_env(author_name: str, author_email: str) -> dict[str, str]:
 
 
 def _repo_command_env(bindings: ToolBindings) -> dict[str, str]:
-    """Environment for repo-owned commands (`bun`, formatter, local git).
+    """Environment for repo-owned commands (bootstrap steps, gates, local git).
 
     These commands execute code from the checked-out repository, so they must
     not inherit GitHub credentials from the orchestrator. They also need the
-    exact same HOME/XDG/TMP/Bun cache paths as the agent process; otherwise
+    exact same HOME/XDG/TMP/cache paths as the agent process; otherwise
     host-side pre-publish gates validate a different machine than the agent saw.
     """
     env = os.environ.copy()
     for key in _REPO_COMMAND_SCRUBBED_ENV_KEYS:
         env[key] = ""
-    if _AGENT_HOME.is_dir():
-        env["HOME"] = str(_AGENT_HOME)
-    env.update(_prepare_slot_runtime_env(bindings.workspace, bindings.slot_uid))
+    settings = bindings.settings
+    agent_home = settings.agent_home_dir if settings is not None and settings.agent_home_dir else _AGENT_HOME
+    if agent_home.is_dir():
+        env["HOME"] = str(agent_home)
+    env.update(
+        _prepare_slot_runtime_env(
+            bindings.workspace,
+            bindings.slot_uid,
+            workspace_config=bindings.repo_profile.workspace,
+        )
+    )
     env.update(_safe_directory_env(bindings.workspace.repo_dir))
     env.update(_git_identity_env(bindings.author_name, bindings.author_email))
     env["GIT_TERMINAL_PROMPT"] = "0"
@@ -284,16 +285,20 @@ def _run_repo_command(
         text=True,
         timeout=timeout,
         env=env,
-        **_slot_subprocess_kwargs(bindings.slot_uid),
+        **_slot_subprocess_kwargs(bindings.slot_uid, slot_group=_slot_group(bindings)),
     )
 
 
-def _has_bun_script(repo_dir: Path, name: str) -> bool:
+def _slot_group(bindings: ToolBindings) -> str:
+    return bindings.settings.slot_group if bindings.settings is not None else "omp"
+
+
+def _has_package_json_script(repo_dir: Path, name: str) -> bool:
     """Return True iff `package.json` defines a `scripts.<name>` entry.
 
     A malformed or unreadable `package.json` is treated as "present" so the
-    repository-native error surfaces from `bun` instead of being silently
-    swallowed here.
+    repository-native error surfaces from the gate command instead of being
+    silently swallowed here.
     """
     package_json = repo_dir / "package.json"
     if not package_json.is_file():
@@ -306,6 +311,17 @@ def _has_bun_script(repo_dir: Path, name: str) -> bool:
         return True
     scripts = package.get("scripts")
     return isinstance(scripts, Mapping) and isinstance(scripts.get(name), str)
+
+
+def _missing_files(repo_dir: Path, relpaths: tuple[str, ...]) -> bool:
+    return any(not (repo_dir / relpath).exists() for relpath in relpaths)
+
+
+def _gate_applies(repo_dir: Path, gate: GateSpec) -> bool:
+    """True iff the gate's `when_files` all exist and its `package.json` script (if any) is defined."""
+    if _missing_files(repo_dir, gate.when_files):
+        return False
+    return gate.when_package_json_script is None or _has_package_json_script(repo_dir, gate.when_package_json_script)
 
 
 def _format_process_output(stdout: Any, stderr: Any) -> str:
@@ -332,57 +348,45 @@ def _format_process_output(stdout: Any, stderr: Any) -> str:
     )
 
 
-def ensure_workspace_dependencies(bindings: ToolBindings) -> None:
-    """Bootstrap ``node_modules`` so the agent can resolve workspace packages.
+def bootstrap_workspace(bindings: ToolBindings) -> None:
+    """Run the repo profile's `workspace.bootstrap` steps before the agent starts.
 
-    A per-issue worktree is a bare source checkout (``git worktree add`` off
-    the shared clone pool): it has the repo's ``package.json``/``bun.lock`` but
-    no ``node_modules``. With bun's ``hoisted`` linker the workspace links
-    (``@oh-my-pi/pi-*``) only exist after an install, so without one any
-    ``bun test``/``bun check`` the agent runs fails instantly with "Cannot find
-    package" — the agent then reports it could not verify. We install before
-    the agent starts, mirroring how the natives cache pre-populates ``.node``
-    artifacts. The links resolve into *this* worktree's ``packages/*`` (not the
-    orchestrator's read-only ``/work/pi``), so tests exercise the PR's edited
-    source.
+    A per-issue worktree is a bare source checkout; dependency installs,
+    toolchain links and similar setup must happen before the agent's first
+    build/test or every verification it attempts fails for reasons unrelated
+    to its change. Steps run in order with the same scrubbed, slot-owned env
+    as the pre-publish gates, on every launch (including `--continue`
+    resumes), so an earlier half-finished step self-heals instead of being
+    skipped forever.
 
-    ``--frozen-lockfile`` keeps the lockfile pristine (no spurious diff for the
-    agent to commit) and ``--ignore-scripts`` skips lifecycle scripts so an
-    untrusted PR's ``postinstall``/``prepare`` cannot execute as the slot and
-    the cached native build is not redone. Runs with the same scrubbed,
-    slot-owned env as the other repo-owned bun commands (``bun run fix`` /
-    ``bun check``).
-
-    Skips non-bun repos. Otherwise runs unconditionally on every launch
-    (including ``--continue`` resumes): a frozen install verifies an intact
-    tree in ~20ms and re-links anything missing, so a previous install that
-    timed out or crashed half-way self-heals instead of being skipped forever
-    on a mere ``node_modules/`` directory existing. Best-effort: any failure
-    (offline, or a PR that bumped deps so the frozen lockfile is stale) is
-    logged and swallowed — the agent can still install itself or report the gap.
+    A step whose `when_files` are not all present in the checkout is skipped.
+    A failing `best_effort` step is logged and the next step runs; any other
+    failure raises `RuntimeError` so the task does not start on a broken
+    workspace.
     """
     repo_dir = bindings.workspace.repo_dir
-    if not (repo_dir / "package.json").is_file() or not (repo_dir / "bun.lock").is_file():
-        return
-    try:
-        proc = _run_repo_command(bindings, _BUN_INSTALL_COMMAND, timeout=_BUN_INSTALL_TIMEOUT_SECONDS)
-    except FileNotFoundError:
-        log.warning("bun_install bootstrap skipped: bun not on PATH", extra={"issue": bindings.issue_key})
-        return
-    except (OSError, subprocess.SubprocessError) as exc:
-        log.warning("bun_install bootstrap failed", extra={"issue": bindings.issue_key, "err": str(exc)})
-        return
-    if proc.returncode != 0:
-        log.warning(
-            "bun_install bootstrap nonzero exit",
-            extra={
-                "issue": bindings.issue_key,
-                "code": proc.returncode,
-                "output": _format_process_output(proc.stdout, proc.stderr),
-            },
-        )
-        return
-    log.info("bun_install bootstrap ok", extra={"issue": bindings.issue_key})
+    for step in bindings.repo_profile.workspace.bootstrap:
+        if _missing_files(repo_dir, step.when_files):
+            continue
+        extra: dict[str, Any] = {"issue": bindings.issue_key, "step": step.name}
+        failure: str
+        try:
+            proc = _run_repo_command(bindings, step.command, timeout=step.timeout)
+        except (OSError, subprocess.SubprocessError) as exc:
+            # FileNotFoundError (missing executable) is an OSError.
+            extra["err"] = str(exc)
+            failure = f"bootstrap step {step.name!r} failed: {exc}"
+        else:
+            if proc.returncode == 0:
+                log.info("workspace bootstrap step ok", extra=extra)
+                continue
+            output = _format_process_output(proc.stdout, proc.stderr)
+            extra["code"] = proc.returncode
+            extra["output"] = output
+            failure = f"bootstrap step {step.name!r} exited {proc.returncode}:\n{output}"
+        if not step.best_effort:
+            raise RuntimeError(failure)
+        log.warning("workspace bootstrap step failed", extra=extra)
 
 
 def _publish_base(bindings: ToolBindings, args: Mapping[str, Any]) -> str:
@@ -396,108 +400,131 @@ def _publish_base(bindings: ToolBindings, args: Mapping[str, Any]) -> str:
     return str(args.get("base") or bindings.repo.default_branch)
 
 
-def _run_pre_publish_bun_fix(
+def _run_pre_publish_gates(
     bindings: ToolBindings,
     args: Mapping[str, Any],
     *,
     tool_name: str,
-    stage: str,
+    stage: GateStage,
+    stage_label: str,
     skip_checks: bool = False,
 ) -> None:
-    """Run `bun run fix` then amend any working-tree diff into HEAD.
+    """Run the repo profile's gates for `stage`, in configured order.
 
-    Silently no-ops when the repository does not define a `scripts.fix`
-    entry. Anything the formatter touches gets amended into the agent's HEAD
-    commit so the downstream cleanliness gate sees a pristine worktree
-    without littering PR history with standalone `style:` commits. Amending
-    an already-pushed HEAD is safe: the push transport uses
-    `--force-with-lease`, which exists precisely to recover from local
-    history rewrites. When there is no commit that may safely absorb the
-    diff — HEAD sits on `origin/<base>` (pre-existing formatter drift) or is
-    foreign-authored — the tool refuses with instructions instead of
-    guessing.
+    Gates whose `when_files` / `when_package_json_script` preconditions are
+    not met are skipped. Any failure (missing executable, timeout, nonzero
+    exit) comes back to the agent as a `RpcCommandError` instead of becoming
+    a red PR or a broken remote ref.
 
-    `tool_name` is the host tool calling this (audit attribution).
-    `stage` is the human-readable verb used in error wording — "open PR"
-    when called from `gh_open_pr`, "push" when called from `gh_push_branch`.
+    A `mutates` gate (formatter, autofixer) may rewrite the tree: anything it
+    touches is amended into the agent's HEAD commit so the downstream
+    cleanliness gate sees a pristine worktree without littering PR history
+    with standalone `style:` commits. Amending an already-pushed HEAD is
+    safe: the push transport uses `--force-with-lease`. When no commit may
+    safely absorb the diff — HEAD sits on `origin/<base>` (pre-existing
+    drift) or is foreign-authored — the tool refuses with instructions
+    instead of guessing.
 
-    `skip_checks` is the agent-supplied escape hatch: when True, the
-    formatter is NOT invoked and any post-fix commit is skipped, so a
-    broken-formatter situation on `main` (unrelated to the agent's diff)
-    doesn't strand the push forever. The dirty-tree gate still runs — we
-    never let uncommitted changes leak into a remote ref.
+    `tool_name` is the host tool calling this (audit attribution);
+    `stage_label` is the human-readable verb used in error wording.
+
+    `skip_checks` is the agent-supplied escape hatch for breakage the
+    agent's diff did not cause: no gate command runs and each skip is
+    audited. The dirty-tree check in front of a mutating gate still runs —
+    uncommitted changes never leak into a remote ref.
     """
-    if not _has_bun_script(bindings.workspace.repo_dir, "fix"):
+    repo_dir = bindings.workspace.repo_dir
+    active_gates = [gate for gate in bindings.repo_profile.gates_for_stage(stage) if _gate_applies(repo_dir, gate)]
+    if not active_gates:
         return
-    # Dirty-tree gate BEFORE the formatter so any pre-existing uncommitted
-    # edit isn't silently swept into the formatter amend by the
-    # `git add -A` below. The agent owns the worktree end-to-end; any diff
-    # not already in a commit is a workflow bug it must resolve before we
-    # mutate the tree further.
-    pre_status = _run_repo_command(bindings, ["git", "status", "--porcelain", "--untracked-files=normal"])
-    if pre_status.stdout.strip():
-        dirty = "\n  ".join(pre_status.stdout.strip().splitlines())
-        msg = (
-            f"refusing to {stage}: dirty worktree before `bun run fix`.\n  "
-            f"{dirty}\n"
-            "Commit (or `git stash`) every change before invoking the formatter — "
-            "anything left uncommitted would be amended into your HEAD commit "
-            "and silently land in the PR."
-        )
-        _audit(bindings, tool_name, args, error=msg)
-        _raise_command(msg)
-    if skip_checks:
-        _audit(
-            bindings,
-            tool_name,
-            args,
-            result={"skipped": "bun_run_fix", "reason": "skip_checks=true"},
-        )
-        return
-    try:
-        proc = _run_repo_command(bindings, _PRE_PR_FIX_COMMAND, timeout=_PRE_PR_FIX_TIMEOUT_SECONDS)
-    except FileNotFoundError:
-        msg = f"refusing to {stage}: `bun run fix` is required before {stage}, but `bun` is not on PATH."
-        _audit(bindings, tool_name, args, error=msg)
-        _raise_command(msg)
-    except subprocess.TimeoutExpired as exc:
-        output = _format_process_output(exc.stdout, exc.stderr)
-        msg = (
-            f"refusing to {stage}: `bun run fix` timed out before {stage}.\n"
-            f"{output}\n\n"
-            f"Investigate the hang, rerun the formatter, commit any resulting changes, "
-            f"and retry."
-        )
-        _audit(bindings, tool_name, args, error=msg)
-        _raise_command(msg)
-    if proc.returncode != 0:
-        output = _format_process_output(proc.stdout, proc.stderr)
-        msg = (
-            f"refusing to {stage}: `bun run fix` failed before {stage} (exit {proc.returncode}).\n"
-            f"{output}\n\n"
-            f"Resolve the formatter failure, rerun `bun run fix` successfully, commit any "
-            f"resulting changes, and retry."
-        )
-        _audit(bindings, tool_name, args, error=msg)
-        _raise_command(msg)
+    for gate in active_gates:
+        cmd_str = " ".join(gate.command)
+        if gate.mutates:
+            # Dirty-tree gate BEFORE the mutating command so any pre-existing
+            # uncommitted edit isn't silently swept into the amend by the
+            # `git add -A` below. The agent owns the worktree end-to-end; any
+            # diff not already in a commit is a workflow bug it must resolve
+            # before we mutate the tree further.
+            pre_status = _run_repo_command(bindings, ["git", "status", "--porcelain", "--untracked-files=normal"])
+            if pre_status.stdout.strip():
+                dirty = "\n  ".join(pre_status.stdout.strip().splitlines())
+                msg = (
+                    f"refusing to {stage_label}: dirty worktree before `{cmd_str}`.\n  "
+                    f"{dirty}\n"
+                    f"Commit (or `git stash`) every change before the `{gate.name}` gate runs — "
+                    "anything left uncommitted would be amended into your HEAD commit "
+                    "and silently land in the PR."
+                )
+                _audit(bindings, tool_name, args, error=msg)
+                _raise_command(msg)
+        if skip_checks:
+            _audit(
+                bindings,
+                tool_name,
+                args,
+                result={"skipped": gate.name, "command": cmd_str, "reason": "skip_checks=true"},
+            )
+            continue
+        try:
+            proc = _run_repo_command(bindings, gate.command, timeout=gate.timeout)
+        except FileNotFoundError:
+            msg = (
+                f"refusing to {stage_label}: the `{gate.name}` gate (`{cmd_str}`) is required before "
+                f"{stage_label}, but `{gate.command[0]}` is not on PATH."
+            )
+            _audit(bindings, tool_name, args, error=msg)
+            _raise_command(msg)
+        except subprocess.TimeoutExpired as exc:
+            output = _format_process_output(exc.stdout, exc.stderr)
+            msg = (
+                f"refusing to {stage_label}: the `{gate.name}` gate (`{cmd_str}`) timed out after "
+                f"{gate.timeout:.0f}s.\n"
+                f"{output}\n\n"
+                f"Investigate the hang, rerun `{cmd_str}`, commit any resulting changes, and retry."
+            )
+            _audit(bindings, tool_name, args, error=msg)
+            _raise_command(msg)
+        if proc.returncode != 0:
+            output = _format_process_output(proc.stdout, proc.stderr)
+            msg = (
+                f"refusing to {stage_label}: the `{gate.name}` gate (`{cmd_str}`) failed before "
+                f"{stage_label} (exit {proc.returncode}).\n"
+                f"{output}\n\n"
+                f"Fix the reported failures, rerun `{cmd_str}` successfully, commit any resulting "
+                f"changes, and retry."
+            )
+            _audit(bindings, tool_name, args, error=msg)
+            _raise_command(msg)
+        if gate.mutates:
+            _amend_gate_changes(bindings, args, tool_name=tool_name, stage_label=stage_label, cmd_str=cmd_str)
 
+
+def _amend_gate_changes(
+    bindings: ToolBindings,
+    args: Mapping[str, Any],
+    *,
+    tool_name: str,
+    stage_label: str,
+    cmd_str: str,
+) -> None:
+    """Fold a mutating gate's working-tree diff into the agent's HEAD commit.
+
+    Only when HEAD is a bot-authored commit not already on the base branch:
+    amending a commit `origin/<base>` contains would rewrite shared history;
+    amending a foreign-authored commit would bury our diff in someone else's
+    work.
+    """
     status = _run_repo_command(bindings, ["git", "status", "--porcelain", "--untracked-files=normal"])
     if not status.stdout.strip():
         return
-
-    # The formatter produced a diff. Fold it into the agent's HEAD commit —
-    # but only when HEAD is a bot-authored commit not already on the base
-    # branch. Amending a commit `origin/<base>` contains would rewrite
-    # shared history; amending a foreign-authored commit would bury our
-    # diff in someone else's work.
     base = _publish_base(bindings, args)
     ahead = _run_repo_command(bindings, ["git", "rev-list", "-n", "1", f"origin/{base}..HEAD"])
     if ahead.returncode != 0 or not ahead.stdout.strip():
         msg = (
-            f"refusing to {stage}: `bun run fix` changed files, but there is no commit of "
+            f"refusing to {stage_label}: `{cmd_str}` changed files, but there is no commit of "
             f"yours to fold them into — the checkout matches `origin/{base}`, so the "
-            f"formatter drift pre-exists on `{base}`. Inspect with `git status` / `git diff`; "
-            "either commit the formatter output yourself or discard it "
+            f"drift pre-exists on `{base}`. Inspect with `git status` / `git diff`; "
+            "either commit the output yourself or discard it "
             "(`git checkout -- . && git clean -fd`) and retry with `skip_checks=true`, "
             "documenting the bypass."
         )
@@ -510,8 +537,8 @@ def _run_pre_publish_bun_fix(
     ]:
         author = head_identity.stdout.strip("\n").replace("\x1f", " <") + ">"
         msg = (
-            f"refusing to {stage}: `bun run fix` changed files, but HEAD is authored by "
-            f"{author} — refusing to fold the formatter diff into a foreign commit. "
+            f"refusing to {stage_label}: `{cmd_str}` changed files, but HEAD is authored by "
+            f"{author} — refusing to fold its diff into a foreign commit. "
             "Fix the identity first (`git commit --amend --reset-author --no-edit`) and retry."
         )
         _audit(bindings, tool_name, args, error=msg)
@@ -520,116 +547,13 @@ def _run_pre_publish_bun_fix(
     add = _run_repo_command(bindings, ["git", "add", "-A"])
     if add.returncode != 0:
         err = (add.stderr or add.stdout).strip()
-        msg = f"refusing to {stage}: `git add -A` failed after `bun run fix`: {err}"
+        msg = f"refusing to {stage_label}: `git add -A` failed after `{cmd_str}`: {err}"
         _audit(bindings, tool_name, args, error=msg)
         _raise_command(msg)
     commit = _run_repo_command(bindings, ["git", "commit", "--amend", "--no-edit"])
     if commit.returncode != 0:
         err = (commit.stderr or commit.stdout).strip()
-        msg = f"refusing to {stage}: failed to amend `bun run fix` changes into HEAD: {err}"
-        _audit(bindings, tool_name, args, error=msg)
-        _raise_command(msg)
-
-
-def _run_pre_publish_bun_check(
-    bindings: ToolBindings,
-    args: Mapping[str, Any],
-    *,
-    tool_name: str,
-    stage: str,
-    skip_checks: bool = False,
-) -> None:
-    """Run `bun check` before publishing. When `skip_checks=True` the check
-    is not invoked — used to escape pre-existing breakage on `main` that
-    the agent's diff did not cause.
-    """
-    if skip_checks:
-        _audit(
-            bindings,
-            tool_name,
-            args,
-            result={"skipped": "bun_check", "reason": "skip_checks=true"},
-        )
-        return
-    if not _has_bun_script(bindings.workspace.repo_dir, "check"):
-        return
-    try:
-        proc = _run_repo_command(bindings, _PRE_PR_CHECK_COMMAND, timeout=_PRE_PR_CHECK_TIMEOUT_SECONDS)
-    except FileNotFoundError:
-        msg = f"refusing to {stage}: `bun check` is required before {stage}, but `bun` is not on PATH."
-        _audit(bindings, tool_name, args, error=msg)
-        _raise_command(msg)
-    except subprocess.TimeoutExpired as exc:
-        output = _format_process_output(exc.stdout, exc.stderr)
-        msg = (
-            f"refusing to {stage}: `bun check` timed out before {stage}.\n"
-            f"{output}\n\n"
-            f"Fix the check hang/failure, rerun `bun check`, commit any resulting changes, "
-            f"and retry."
-        )
-        _audit(bindings, tool_name, args, error=msg)
-        _raise_command(msg)
-    if proc.returncode != 0:
-        output = _format_process_output(proc.stdout, proc.stderr)
-        msg = (
-            f"refusing to {stage}: `bun check` failed before {stage} (exit {proc.returncode}).\n"
-            f"{output}\n\n"
-            f"Fix the reported failures, rerun `bun check` successfully, commit any resulting changes, "
-            f"and retry."
-        )
-        _audit(bindings, tool_name, args, error=msg)
-        _raise_command(msg)
-
-
-def _run_pre_publish_bun_test(
-    bindings: ToolBindings,
-    args: Mapping[str, Any],
-    *,
-    tool_name: str,
-    stage: str,
-    skip_checks: bool = False,
-) -> None:
-    """Run `bun run test` before opening a PR.
-
-    Same shape as the `bun check` gate: no-op when the repository defines no
-    `scripts.test`, bypassed by `skip_checks=True` for breakage the agent's
-    diff did not cause, and any failure comes back to the agent as a
-    `RpcCommandError` instead of becoming a red PR.
-    """
-    if skip_checks:
-        _audit(
-            bindings,
-            tool_name,
-            args,
-            result={"skipped": "bun_run_test", "reason": "skip_checks=true"},
-        )
-        return
-    if not _has_bun_script(bindings.workspace.repo_dir, "test"):
-        return
-    try:
-        proc = _run_repo_command(bindings, _PRE_PR_TEST_COMMAND, timeout=_PRE_PR_TEST_TIMEOUT_SECONDS)
-    except FileNotFoundError:
-        msg = f"refusing to {stage}: `bun run test` is required before {stage}, but `bun` is not on PATH."
-        _audit(bindings, tool_name, args, error=msg)
-        _raise_command(msg)
-    except subprocess.TimeoutExpired as exc:
-        output = _format_process_output(exc.stdout, exc.stderr)
-        msg = (
-            f"refusing to {stage}: `bun run test` timed out after "
-            f"{_PRE_PR_TEST_TIMEOUT_SECONDS:.0f}s.\n"
-            f"{output}\n\n"
-            f"Investigate the hang (a test that never exits blocks every future run), "
-            f"rerun `bun run test`, and retry."
-        )
-        _audit(bindings, tool_name, args, error=msg)
-        _raise_command(msg)
-    if proc.returncode != 0:
-        output = _format_process_output(proc.stdout, proc.stderr)
-        msg = (
-            f"refusing to {stage}: `bun run test` failed before {stage} (exit {proc.returncode}).\n"
-            f"{output}\n\n"
-            f"Fix the failing tests, commit, and retry — no PR is opened while the suite is red."
-        )
+        msg = f"refusing to {stage_label}: failed to amend `{cmd_str}` changes into HEAD: {err}"
         _audit(bindings, tool_name, args, error=msg)
         _raise_command(msg)
 
@@ -966,7 +890,7 @@ def _guarded_push_branch(bindings: ToolBindings, args: Mapping[str, Any], tool_n
         msg = f"gh-proxy rejected push: {exc.status} {exc.message}"
         _audit(bindings, tool_name, args, error=msg)
         _raise_command(msg)
-    _share_git_metadata_with_slots(repo_dir_path, bindings.slot_uid)
+    _share_git_metadata_with_slots(repo_dir_path, bindings.slot_uid, slot_group=_slot_group(bindings))
     _audit(bindings, tool_name, args, result={"head": result.head, "branch": result.branch})
     return result.head
 
@@ -1096,18 +1020,12 @@ def _build_release_retag(bindings: ToolBindings) -> HostTool[Any, Any]:
             )
 
         skip_checks = bool(args.get("skip_checks", False))
-        _run_pre_publish_bun_fix(
+        _run_pre_publish_gates(
             bindings,
             args,
             tool_name="release_retag",
             stage="retag",
-            skip_checks=skip_checks,
-        )
-        _run_pre_publish_bun_check(
-            bindings,
-            args,
-            tool_name="release_retag",
-            stage="retag",
+            stage_label="retag",
             skip_checks=skip_checks,
         )
 
@@ -1206,7 +1124,7 @@ def _build_release_retag(bindings: ToolBindings) -> HostTool[Any, Any]:
         except GitHubError as exc:
             refuse(args, f"gh-proxy rejected push: {exc.status} {exc.message}")
 
-        _share_git_metadata_with_slots(bindings.workspace.repo_dir, bindings.slot_uid)
+        _share_git_metadata_with_slots(bindings.workspace.repo_dir, bindings.slot_uid, slot_group=_slot_group(bindings))
         row = bindings.db.get_release(release.key)
         if row is None:
             refuse(args, f"release state missing for {release.key}")
@@ -1252,16 +1170,14 @@ def _build_push_branch(bindings: ToolBindings) -> HostTool[Any, Any]:
         _enforce_impl_authorization(bindings, "gh_push_branch", args, action="push branch")
         branch = str(args.get("branch") or bindings.workspace.branch)
         skip = bool(args.get("skip_checks", False))
-        # Same gate as gh_open_pr — formatter + check before bytes leave the
-        # workstation, so CI doesn't blow up on a follow-up commit. The fix
-        # pass auto-commits any formatter diff so the push includes it.
-        # `skip_checks=true` bypasses the formatter/check (e.g. when `main`
-        # itself is broken); dirty-tree gate still runs unconditionally.
-        # The suite itself is gated at `gh_open_pr`, not here: a push is not
-        # yet a PR, and running it on every intermediate push would cost an
-        # hour each time.
-        _run_pre_publish_bun_fix(bindings, args, tool_name="gh_push_branch", stage="push", skip_checks=skip)
-        _run_pre_publish_bun_check(bindings, args, tool_name="gh_push_branch", stage="push", skip_checks=skip)
+        # The repo's `push` gates run before bytes leave the workstation, so
+        # CI doesn't blow up on a follow-up commit. A mutating gate's diff is
+        # amended into HEAD so the push includes it. `skip_checks=true`
+        # bypasses the gate commands (e.g. when `main` itself is broken); the
+        # dirty-tree check in front of a mutating gate still runs.
+        _run_pre_publish_gates(
+            bindings, args, tool_name="gh_push_branch", stage="push", stage_label="push", skip_checks=skip
+        )
         head = _guarded_push_branch(bindings, args, "gh_push_branch", branch)
         suffix = " (pre-push checks skipped)" if skip else ""
         return f"pushed {branch} at {head[:12]} as {bindings.author_name} <{bindings.author_email}>{suffix}"
@@ -1322,11 +1238,11 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
                 "Verification section per the template."
             )
         skip = bool(args.get("skip_checks", False))
-        _run_pre_publish_bun_fix(bindings, args, tool_name="gh_open_pr", stage="open PR", skip_checks=skip)
-        _run_pre_publish_bun_check(bindings, args, tool_name="gh_open_pr", stage="open PR", skip_checks=skip)
-        # Last and slowest: the suite runs against the tree that is actually
-        # published, after the formatter amend, so a red PR cannot be created.
-        _run_pre_publish_bun_test(bindings, args, tool_name="gh_open_pr", stage="open PR", skip_checks=skip)
+        # Gates run against the tree that is actually published, after any
+        # mutating gate's amend, so a red PR cannot be created.
+        _run_pre_publish_gates(
+            bindings, args, tool_name="gh_open_pr", stage="open_pr", stage_label="open PR", skip_checks=skip
+        )
         # Make sure the branch is pushed (idempotent) using the same preflight as gh_push_branch.
         _guarded_push_branch(bindings, args, "gh_open_pr", bindings.workspace.branch)
         base = _publish_base(bindings, args)
@@ -2644,6 +2560,7 @@ def _build_classify_issue(bindings: ToolBindings) -> HostTool[Any, Any]:
                     branch_slug,
                     pr_number=existing.pr_number if existing is not None else None,
                     slot_uid=bindings.slot_uid,
+                    branch_prefix=bindings.repo_profile.pr_template.branch_prefix,
                 )
             except ValueError as exc:
                 _audit(bindings, "classify_issue", args, error=str(exc))

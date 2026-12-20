@@ -14,12 +14,14 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
 from robomp import github_events
+from robomp.artifact_cache import ArtifactCache
 from robomp.config import Settings, load_settings, reset_settings_cache
 from robomp.dashboard import tail_jsonl
 from robomp.db import Database, close_database, get_database, issue_key
 from robomp.github_client import GitHubClient
 from robomp.manual_triage import InvalidIssueRef, ManualTriageTimeout, await_terminal_state, parse_issue_ref
 from robomp.queue import WorkerPool
+from robomp.repo_config import ArtifactCacheSpec
 from robomp.sandbox import LocalGitTransport
 from robomp.server import _build_github_and_transport, create_app
 from tests.paused_pool import PausedPoolFactory
@@ -62,6 +64,49 @@ def test_create_app_runs_the_default_worker_pool(settings: Settings) -> None:
     assert pool._stop.is_set(), "the lifespan did not stop the pool"
     assert pool._workers == []
     assert dispatch[0].done()
+
+
+def test_create_app_skips_artifact_cache_without_specs(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Settings, "all_artifact_cache_specs", lambda self: ())
+    app = _create_app(settings)
+
+    with TestClient(app):
+        assert app.state.bag["artifact_cache"] is None
+        assert app.state.bag["sandbox"].artifact_cache is None
+
+    close_database()
+
+
+def test_create_app_builds_artifact_cache_and_survives_bad_seed(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir()
+    seeded = ArtifactCacheSpec(
+        name="natives", key_paths=("crates",), output_dir="out", seed_dir=seed_dir, required_files=("out.bin",)
+    )
+    missing = ArtifactCacheSpec(
+        name="other", key_paths=("src",), output_dir="dist", seed_dir=tmp_path / "absent", required_files=("out.bin",)
+    )
+    monkeypatch.setattr(Settings, "all_artifact_cache_specs", lambda self: (seeded, missing))
+    settings.artifact_cache_root = tmp_path / "artifact-cache"
+    seed_calls: list[tuple[str, Path]] = []
+
+    def broken_seed(self: ArtifactCache, spec: ArtifactCacheSpec, seed: Path, *, target: str | None = None) -> None:
+        del self, target
+        seed_calls.append((spec.name, seed))
+        raise OSError("malformed seed")
+
+    monkeypatch.setattr(ArtifactCache, "import_image_seed", broken_seed)
+    app = _create_app(settings)
+
+    with TestClient(app):
+        cache = app.state.bag["artifact_cache"]
+        assert isinstance(cache, ArtifactCache)
+        assert app.state.bag["sandbox"].artifact_cache is cache
+
+    close_database()
+    assert seed_calls == [("natives", seed_dir)]
 
 
 def test_build_github_and_transport_direct_mode(
@@ -1832,7 +1877,7 @@ def test_webhook_maintainer_bypasses_rate_limit(
 class _RecordingSandbox:
     """Stand-in for SandboxManager: records calls, hands back a fake Workspace."""
 
-    natives_cache = None
+    artifact_cache = None
 
     def __init__(self, tmp_root: Path) -> None:
         self.tmp_root = tmp_root

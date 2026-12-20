@@ -335,16 +335,20 @@ async def handle_release_ci(
     conclusion = str(run.get("conclusion") or "")
     head_commit = run.get("head_commit")
     message = str(head_commit.get("message") or "") if isinstance(head_commit, Mapping) else ""
-    if not repo_full or not default_branch or not head_sha or not message.startswith(settings.release_commit_prefix):
+    if not repo_full or not default_branch or not head_sha:
         log.info("skip: unparseable release workflow", extra={"repo": repo_full, "sha": head_sha})
         return
-    remainder = message.removeprefix(settings.release_commit_prefix).strip()
+    release_cfg = settings.for_repo(repo_full).release
+    if not message.startswith(release_cfg.commit_prefix):
+        log.info("skip: unparseable release workflow", extra={"repo": repo_full, "sha": head_sha})
+        return
+    remainder = message.removeprefix(release_cfg.commit_prefix).strip()
     version_token = remainder.split(maxsplit=1)[0] if remainder else ""
-    version = version_token.removeprefix("v")
+    version = version_token.removeprefix(release_cfg.tag_prefix)
     if not version:
         log.info("skip: release message missing version", extra={"repo": repo_full, "sha": head_sha})
         return
-    tag = f"v{version}"
+    tag = f"{release_cfg.tag_prefix}{version}"
 
     remote_tag_sha = await github.get_tag_sha(repo_full, tag)
     if remote_tag_sha is None:
@@ -395,11 +399,11 @@ async def handle_release_ci(
 
     if conclusion in {"failure", "timed_out", "startup_failure"}:
         if not (row.state == "fixing" and row.last_failed_sha == head_sha):
-            if row.rounds >= settings.release_max_rounds:
+            if row.rounds >= release_cfg.max_rounds:
                 db.set_release_state(
                     key,
                     "failed",
-                    error=f"round cap {settings.release_max_rounds} reached; last: {run_name} {run_url}",
+                    error=f"round cap {release_cfg.max_rounds} reached; last: {run_name} {run_url}",
                 )
                 return
             row = db.bump_release_round(key, failed_sha=head_sha)
@@ -438,7 +442,7 @@ async def handle_release_ci(
             tag=tag,
             version=version,
             round=row.rounds,
-            max_rounds=settings.release_max_rounds,
+            max_rounds=release_cfg.max_rounds,
             head_sha=head_sha,
             default_branch=default_branch,
             failures_text=failures_text,
@@ -456,7 +460,7 @@ async def handle_release_ci(
             delivery_id=delivery_id,
             attempts=attempts,
             slot_uid=slot_uid,
-            natives_cache=sandbox.natives_cache,
+            artifact_cache=sandbox.artifact_cache,
         )
         await run_task(task_kind="handle_release_ci", inputs=inputs)
         updated = db.get_release(key)
@@ -557,7 +561,7 @@ async def triage_issue(
         delivery_id=delivery_id,
         attempts=attempts,
         slot_uid=slot_uid,
-        natives_cache=sandbox.natives_cache,
+        artifact_cache=sandbox.artifact_cache,
     )
     await run_task(task_kind="triage_issue", inputs=inputs)
 
@@ -637,7 +641,7 @@ async def review_pr(
         delivery_id=delivery_id,
         attempts=attempts,
         slot_uid=slot_uid,
-        natives_cache=sandbox.natives_cache,
+        artifact_cache=sandbox.artifact_cache,
     )
     await run_task(task_kind="review_pr", inputs=inputs, pr_number=pr_number, pr=pr)
     return
@@ -701,7 +705,7 @@ async def handle_comment(
             delivery_id=delivery_id,
             attempts=attempts,
             slot_uid=slot_uid,
-            natives_cache=sandbox.natives_cache,
+            artifact_cache=sandbox.artifact_cache,
         )
         directive = await _attach_thread(github, directive, repo.full_name, issue.number, is_pr=False)
         await run_task(task_kind="triage_issue", inputs=inputs, directive=directive)
@@ -759,7 +763,7 @@ async def handle_comment(
             delivery_id=delivery_id,
             attempts=attempts,
             slot_uid=slot_uid,
-            natives_cache=sandbox.natives_cache,
+            artifact_cache=sandbox.artifact_cache,
         )
         directive = await _attach_thread(github, directive, repo.full_name, issue.number, is_pr=False)
         await run_task(task_kind="handle_comment", inputs=inputs, comment=comment, directive=directive)
@@ -788,7 +792,7 @@ async def handle_comment(
         delivery_id=delivery_id,
         attempts=attempts,
         slot_uid=slot_uid,
-        natives_cache=sandbox.natives_cache,
+        artifact_cache=sandbox.artifact_cache,
     )
     directive = await _attach_thread(github, directive, repo.full_name, issue.number, is_pr=False)
     await run_task(task_kind="handle_comment", inputs=inputs, comment=comment, directive=directive)
@@ -883,7 +887,7 @@ async def handle_review(
         delivery_id=delivery_id,
         attempts=attempts,
         slot_uid=slot_uid,
-        natives_cache=sandbox.natives_cache,
+        artifact_cache=sandbox.artifact_cache,
     )
     await run_task(
         task_kind="handle_review",
@@ -1030,7 +1034,7 @@ async def handle_pr_conversation(
         delivery_id=delivery_id,
         attempts=attempts,
         slot_uid=slot_uid,
-        natives_cache=sandbox.natives_cache,
+        artifact_cache=sandbox.artifact_cache,
     )
     thread: tuple[ThreadMessage, ...] = ()
     if directive is None:
