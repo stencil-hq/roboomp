@@ -1086,6 +1086,27 @@ profile = "release-bot"
     assert status_payload["runtime"]["release_sentinel_enabled"] is True
 
 
+def test_status_reports_models_the_manifests_run(env: dict[str, str], tmp_path: Path) -> None:
+    for name, repo, model, thinking in (
+        ("omp", "octo/widget", "openai/gpt-a", "high"),
+        ("tern", "octo/tern", "anthropic/claude-b", "low"),
+    ):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "robomp.toml").write_text(
+            f'[agent]\nmodel = "{model}"\nthinking = "{thinking}"\n\n[repos."{repo}"]\n',
+            encoding="utf-8",
+        )
+    cfg = load_settings(tmp_path / "omp" / "robomp.toml", tmp_path / "tern" / "robomp.toml")
+    cfg.ensure_paths()
+
+    with TestClient(_create_app(cfg)) as client:
+        runtime = client.get("/api/status").json()["runtime"]
+
+    # The global default (`cfg.model`) serves no repo here; the dashboard must not show it.
+    assert runtime["model"] == "anthropic/claude-b,openai/gpt-a"
+    assert runtime["thinking_level"] == "low,high"
+
+
 def _post_pr_issue_comment(
     client: TestClient,
     *,

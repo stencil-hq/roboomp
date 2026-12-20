@@ -30,6 +30,9 @@ export { isFetching, lastTickAt, lastTickError };
 let pollHandle: number | null = null;
 
 async function tick(): Promise<void> {
+  // A refetch supersedes the pending one, so polling over a slow response
+  // would discard every result and the dashboard would never fill.
+  if (isFetching()) return;
   setIsFetching(true);
   try {
     await Promise.all([refetchStatus(), refetchLogs()]);

@@ -60,6 +60,11 @@ CREATE INDEX IF NOT EXISTS events_state_received
 CREATE INDEX IF NOT EXISTS events_issue_state
   ON events(issue_key, state);
 
+-- Newest-first event listings (dashboard `recent_events`): without it SQLite
+-- scans and sorts every row, payloads included.
+CREATE INDEX IF NOT EXISTS events_received
+  ON events(received_at);
+
 CREATE TABLE IF NOT EXISTS issues (
   key            TEXT PRIMARY KEY,
   repo           TEXT NOT NULL,
