@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 from collections.abc import Callable
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ import uvicorn
 from robomp import config as config_module
 from robomp import host_tools, persona
 from robomp.artifact_cache import ArtifactCache
+from robomp.backlog import BacklogItem, sweep_backlog
 from robomp.config import Settings, load_settings
 from robomp.db import INACTIVE_EVENT_STATES, Database, get_database
 from robomp.doctor import run_doctor
@@ -198,6 +200,41 @@ def triage(issue_ref: str, wait_timeout: float | None) -> None:
         )
 
     asyncio.run(_go())
+
+
+@main.command()
+@click.argument("repo")
+@click.option("--dry-run", is_flag=True, help="Report what would be queued without queueing anything.")
+@click.option("--json", "as_json", is_flag=True, help="Emit the result as JSON.")
+def backlog(repo: str, dry_run: bool, as_json: bool) -> None:
+    """Queue REPO's open issues and PRs that roboomp has not handled yet.
+
+    For items opened before the webhook existed. Each is routed like a webhook
+    delivery (drafts, bot authors and handled items are skipped) and gets a 👀;
+    the running `serve` process works through them, oldest first.
+    """
+    cfg = _settings_or_die()
+    configure_logging(cfg.log_dir)
+    cfg.ensure_paths()
+    repo = repo.strip()
+    if not cfg.allows(repo):
+        click.echo(f"refusing: {repo} is not served by any manifest", err=True)
+        sys.exit(2)
+
+    async def run() -> list[BacklogItem]:
+        return await sweep_backlog(
+            settings=cfg, db=get_database(cfg.sqlite_path), github=_build_github(cfg), repo=repo, dry_run=dry_run
+        )
+
+    items = asyncio.run(run())
+    if as_json:
+        click.echo(json.dumps({"dry_run": dry_run, "items": [asdict(item) for item in items]}, indent=2))
+        return
+    for item in items:
+        status = ("would queue" if dry_run else "queued") if item.queued else "skip"
+        click.echo(f"{status:<12} #{item.number:<6} {item.kind:<5} {item.reason:<22} {item.title}")
+    queued = sum(item.queued for item in items)
+    click.echo(f"{repo}: {queued} {'would be ' if dry_run else ''}queued, {len(items) - queued} skipped")
 
 
 @main.command()

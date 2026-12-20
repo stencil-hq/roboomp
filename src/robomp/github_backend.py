@@ -69,6 +69,7 @@ class GitHubBackend(Protocol):
         self,
         repo: str,
         *,
+        state: str = "all",
         since: str | None = None,
         page: int = 1,
         per_page: int = 100,
