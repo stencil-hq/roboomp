@@ -78,6 +78,8 @@ class GitHubBackend(Protocol):
     # ---- writes ----
     async def post_comment(self, repo: str, number: int, body: str) -> CommentInfo: ...
 
+    async def upload_image(self, repo: str, *, name: str, content: bytes, branch: str) -> str: ...
+
     async def open_pull_request(
         self,
         *,

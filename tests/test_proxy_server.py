@@ -1654,3 +1654,111 @@ async def test_ensure_repo_label_round_trip(proxy_settings: Settings) -> None:
     assert writes == [
         ("POST", "/repos/octo/widget/labels", {"name": "robomp", "color": "00ff00", "description": "bot"})
     ]
+
+
+# ============================================================================
+# /gh/v1/upload_image
+# ============================================================================
+
+
+class _UploadStub:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    async def upload_image(self, repo: str, *, name: str, content: bytes, branch: str) -> str:
+        self.calls.append({"repo": repo, "name": name, "content": content, "branch": branch})
+        return f"https://github.com/{repo}/blob/abc/x.png?raw=true"
+
+
+def _upload_app(cfg: Settings) -> tuple[object, _UploadStub]:
+    app = _build_app(cfg)
+    stub = _UploadStub()
+    app.state.github = stub
+    return app, stub
+
+
+def _upload_body(**overrides: object) -> bytes:
+    import base64
+    import json
+
+    payload: dict[str, object] = {
+        "repo": "octo/widget",
+        "name": "after.png",
+        "branch": "robomp-assets",
+        "content_b64": base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"z" * 2048).decode(),
+    }
+    payload.update(overrides)
+    return json.dumps(payload).encode()
+
+
+async def test_upload_image_round_trip_uses_its_own_body_cap(proxy_settings: Settings) -> None:
+    # The global cap is far below this upload; the endpoint-specific cap must apply.
+    proxy_settings.gh_proxy_max_body_bytes = 256  # type: ignore[misc]
+    app, stub = _upload_app(proxy_settings)
+
+    resp = await _post_signed(app, "/gh/v1/upload_image", _upload_body())
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"url": "https://github.com/octo/widget/blob/abc/x.png?raw=true"}
+    assert stub.calls == [
+        {
+            "repo": "octo/widget",
+            "name": "after.png",
+            "content": b"\x89PNG\r\n\x1a\n" + b"z" * 2048,
+            "branch": "robomp-assets",
+        }
+    ]
+    other = await _post_signed(
+        app, "/gh/v1/post_comment", b'{"repo":"octo/widget","number":1,"body":"' + b"y" * 512 + b'"}'
+    )
+    assert other.status_code == 413
+
+
+async def test_upload_image_rejects_body_over_32_mib(proxy_settings: Settings) -> None:
+    app, stub = _upload_app(proxy_settings)
+    body = _upload_body()
+    headers = {
+        **_signed("POST", "/gh/v1/upload_image", body),
+        "Content-Type": "application/json",
+        "Content-Length": str(32 * 1024 * 1024 + 1),
+    }
+    async with await _async_client(app) as client:
+        resp = await client.post("/gh/v1/upload_image", content=body, headers=headers)
+    assert resp.status_code == 413
+    assert stub.calls == []
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"name": "../after.png"},
+        {"name": "shots/after.png"},
+        {"name": "after.svg"},
+        {"name": ""},
+        {"branch": "a..b"},
+        {"branch": "-x"},
+        {"branch": "assets/"},
+        {"content_b64": "not base64!"},
+        {"content_b64": "iVBORw0KGgo=\n"},
+    ],
+)
+async def test_upload_image_rejects_invalid_fields(proxy_settings: Settings, override: dict[str, object]) -> None:
+    app, stub = _upload_app(proxy_settings)
+    resp = await _post_signed(app, "/gh/v1/upload_image", _upload_body(**override))
+    assert resp.status_code == 400, resp.text
+    assert stub.calls == []
+
+
+async def test_upload_image_enforces_repo_allowlist(proxy_settings: Settings) -> None:
+    app, stub = _upload_app(proxy_settings)
+    resp = await _post_signed(app, "/gh/v1/upload_image", _upload_body(repo="evil/other"))
+    assert resp.status_code == 403
+    assert stub.calls == []
+
+
+async def test_upload_image_maps_github_error(proxy_settings: Settings) -> None:
+    app = _build_app(proxy_settings, lambda _req: httpx.Response(500, json={}))
+    app.state.github = GitHubClient(_TOKEN, platform="forgejo")
+    resp = await _post_signed(app, "/gh/v1/upload_image", _upload_body())
+    assert resp.status_code == 501
+    assert resp.json()["error"]["kind"] == "github"

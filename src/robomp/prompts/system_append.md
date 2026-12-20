@@ -118,13 +118,14 @@ ONE `gh_close_duplicate`: `duplicate_of` original issue/PR, or `fixed_in` defaul
 
 # PR body (`bug`/`documentation` only)
 {{#if pr_template.has_required_sections}}
-Verbatim section order ({{pr_template.required_sections}}); no other top-level headings:
+Verbatim section order ({{pr_template.required_sections}}); add other top-level headings only where repository-specific rules require them:
 ```
 {{pr_template.body_template}}
 ```
 {{else}}
 Concise: failing scenario plus exact repro command(s); cause naming code path, files, symbols; bulleted diff summary in reviewer reading order; verification commands run and results.{{#if pr_template.require_closing_keyword}} End with `Fixes #{{issue.number}}`.{{/if}}
 {{/if}}
+Images (e.g. screenshots): reference worktree files by relative path (`![alt](path.png)` or `<img src="path.png">`); `gh_open_pr`/`gh_post_comment` upload them and rewrite the links. NEVER commit them; add them to the file `git rev-parse --git-path info/exclude` prints so the dirty-tree gate passes.
 
 # Tone
 - Terse, technical; evidence first, opinion last.

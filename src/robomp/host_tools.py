@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import stat
 import subprocess
 import time
 from collections.abc import Callable, Mapping
@@ -18,6 +19,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NoReturn
+from urllib.parse import unquote
 
 from omp_rpc import HostTool, HostToolContext, RpcCommandError, host_tool
 
@@ -28,7 +30,7 @@ from robomp.config import Settings
 from robomp.db import Database, IssueState, issue_key
 from robomp.git_ops import GitCommandError, HeadDriftError
 from robomp.github_backend import GitHubBackend
-from robomp.github_client import GitHubError, IssueInfo, PullRequestFileInfo, RepoInfo
+from robomp.github_client import IMAGE_EXTENSIONS, GitHubError, IssueInfo, PullRequestFileInfo, RepoInfo
 from robomp.issue_index import entry_state, parse_search_query
 from robomp.repo_config import ArtifactCacheSpec, CustomLabelDimension, GateSpec, GateStage, RepoProfile
 from robomp.sandbox import (
@@ -715,12 +717,108 @@ def _schedule_autoclose(bindings: ToolBindings, *, comment_id: int, hours: float
     return close_at
 
 
+# Image references in a markdown body: `![alt](target)` / `![alt](target "title")`
+# and `<img ... src="target">`. Group `target` spans exactly the link target.
+_MD_IMAGE_RE = re.compile(r"!\[[^\]\n]*\]\(\s*(?P<target>[^\s)]+)(?:\s+\"[^\"\n]*\")?\s*\)")
+_HTML_IMG_RE = re.compile(r"<img\b[^>]*?\bsrc\s*=\s*(?P<quote>[\"'])(?P<target>[^\"'>]*)(?P=quote)", re.IGNORECASE)
+_URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+
+
+def _image_magic_ok(ext: str, data: bytes) -> bool:
+    if ext == ".png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if ext in (".jpg", ".jpeg"):
+        return data.startswith(b"\xff\xd8\xff")
+    if ext == ".gif":
+        return data.startswith((b"GIF87a", b"GIF89a"))
+    if ext == ".webp":
+        return data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    return False
+
+
+def _is_local_image_target(target: str) -> bool:
+    return bool(target) and not target.startswith(("#", "//")) and not _URL_SCHEME_RE.match(target)
+
+
+def _publish_body_images(bindings: ToolBindings, tool_name: str, args: Mapping[str, Any], body: str) -> str:
+    """Upload worktree images `body` references and return it with links rewritten.
+
+    Every local reference is validated (inside the repo dir after resolving
+    symlinks, regular file, allowed extension with matching magic bytes, size
+    cap) before the first upload, so a bad reference fails the tool with
+    nothing published. Each distinct file uploads once.
+    """
+    matches = [m for regex in (_MD_IMAGE_RE, _HTML_IMG_RE) for m in regex.finditer(body)]
+    targets = list(dict.fromkeys(m["target"] for m in matches if _is_local_image_target(m["target"])))
+    if not targets:
+        return body
+
+    def reject(target: str, reason: str) -> NoReturn:
+        msg = f"{tool_name}: image {target!r} {reason}; nothing was posted."
+        _audit(bindings, tool_name, args, error=msg)
+        _raise_command(msg)
+
+    repo_root = os.path.realpath(bindings.workspace.repo_dir)
+    max_bytes = bindings.repo_profile.media.max_image_bytes
+    resolved: dict[str, str] = {}
+    contents: dict[str, bytes] = {}
+    for target in targets:
+        real = os.path.realpath(os.path.join(repo_root, unquote(target)))
+        if os.path.commonpath((repo_root, real)) != repo_root:
+            reject(target, "resolves outside the workspace repository")
+        try:
+            st = os.stat(real)
+        except OSError as exc:
+            reject(target, f"cannot be read from the workspace repository ({exc.strerror or exc})")
+        if not stat.S_ISREG(st.st_mode):
+            reject(target, "is not a regular file")
+        ext = os.path.splitext(real)[1].lower()
+        if ext not in IMAGE_EXTENSIONS:
+            reject(target, f"is not an image (allowed extensions: {', '.join(sorted(IMAGE_EXTENSIONS))})")
+        if st.st_size > max_bytes:
+            reject(target, f"is {st.st_size} bytes, over the {max_bytes}-byte image limit")
+        resolved[target] = real
+        if real not in contents:
+            data = Path(real).read_bytes()
+            if not _image_magic_ok(ext, data):
+                reject(target, f"content does not match its {ext} extension")
+            contents[real] = data
+
+    urls: dict[str, str] = {}
+    for real, data in contents.items():
+        try:
+            urls[real] = _run_coro(
+                bindings.loop,
+                bindings.github.upload_image(
+                    bindings.repo.full_name,
+                    name=os.path.basename(real),
+                    content=data,
+                    branch=bindings.repo_profile.media.branch,
+                ),
+            )
+        except GitHubError as exc:
+            target = next(t for t, r in resolved.items() if r == real)
+            msg = f"{tool_name}: uploading image {target!r} failed: {exc.status} {exc.message}; nothing was posted."
+            _audit(bindings, tool_name, args, error=msg)
+            _raise_command(msg)
+
+    def rewrite(match: re.Match[str]) -> str:
+        real = resolved.get(match["target"])
+        if real is None:
+            return match[0]
+        start, end = match.span("target")
+        return f"{match.string[match.start() : start]}{urls[real]}{match.string[end : match.end()]}"
+
+    return _HTML_IMG_RE.sub(rewrite, _MD_IMAGE_RE.sub(rewrite, body))
+
+
 # ---------- gh_post_comment ----------
 def _build_post_comment(bindings: ToolBindings) -> HostTool[Any, Any]:
     def execute(args: dict[str, Any], _ctx: HostToolContext[Any]) -> str:
         body = args.get("body")
         if not isinstance(body, str) or not body.strip():
             _raise_command("gh_post_comment requires a non-empty 'body'.")
+        body = _publish_body_images(bindings, "gh_post_comment", args, body)
         target_number = bindings.default_comment_number
         if isinstance(args.get("number"), int):
             target_number = int(args["number"])
@@ -1343,6 +1441,7 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
                     "GitHub auto-closes the issue when the PR merges. Put it at the end of the "
                     "PR body per the template."
                 )
+        body = _publish_body_images(bindings, "gh_open_pr", args, body)
         skip = bool(args.get("skip_checks", False))
         # Gates run against the tree that is actually published, after any
         # mutating gate's amend, so a red PR cannot be created.
