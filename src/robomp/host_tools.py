@@ -793,7 +793,6 @@ def _publish_body_images(bindings: ToolBindings, tool_name: str, args: Mapping[s
                     bindings.repo.full_name,
                     name=os.path.basename(real),
                     content=data,
-                    branch=bindings.repo_profile.media.branch,
                 ),
             )
         except GitHubError as exc:

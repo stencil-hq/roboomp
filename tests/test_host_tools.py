@@ -6019,15 +6019,15 @@ class _ImageBackend:
     """Stub backend recording image uploads and posted bodies."""
 
     def __init__(self, *, upload_error: GitHubError | None = None) -> None:
-        self.uploads: list[tuple[str, str, bytes, str]] = []
+        self.uploads: list[tuple[str, str, bytes]] = []
         self.comments: list[str] = []
         self.prs: list[str] = []
         self._upload_error = upload_error
 
-    async def upload_image(self, repo: str, *, name: str, content: bytes, branch: str) -> str:
+    async def upload_image(self, repo: str, *, name: str, content: bytes) -> str:
         if self._upload_error is not None:
             raise self._upload_error
-        self.uploads.append((repo, name, content, branch))
+        self.uploads.append((repo, name, content))
         return f"https://img.test/{len(self.uploads)}/{name}"
 
     async def post_comment(self, repo: str, number: int, body: str) -> CommentInfo:
@@ -6050,7 +6050,7 @@ def _image_bindings(
         httpx.MockTransport(lambda _r: httpx.Response(500)),
         repo_profile=RepoProfile(
             pr_template=PrTemplateConfig(required_sections=("## Fix",), require_closing_keyword=True),
-            media=media or MediaConfig(branch="media/shots"),
+            media=media or MediaConfig(),
         ),
     )
     return replace(bindings, github=backend), loop, thread
@@ -6082,11 +6082,11 @@ def test_gh_post_comment_uploads_local_images_once_and_rewrites_links(db: Databa
 
     assert sorted(backend.uploads) == sorted(
         [
-            ("octo/widget", "before.png", _PNG_BYTES, "media/shots"),
-            ("octo/widget", "after.jpg", _JPEG_BYTES, "media/shots"),
+            ("octo/widget", "before.png", _PNG_BYTES),
+            ("octo/widget", "after.jpg", _JPEG_BYTES),
         ]
     )
-    urls = {name: f"https://img.test/{i}/{name}" for i, (_r, name, _c, _b) in enumerate(backend.uploads, 1)}
+    urls = {name: f"https://img.test/{i}/{name}" for i, (_r, name, _c) in enumerate(backend.uploads, 1)}
     assert backend.comments == [
         "| Before | After |\n|---|---|\n"
         f'| ![before]({urls["before.png"]} "main") | <img width="300" src="{urls["after.jpg"]}"> |\n'

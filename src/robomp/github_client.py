@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import hashlib
 import logging
 import time
 from collections.abc import Mapping
@@ -20,7 +19,6 @@ log = logging.getLogger(__name__)
 GITHUB_API = "https://api.github.com"
 ACCEPT = "application/vnd.github+json"
 API_VERSION = "2022-11-28"
-GITHUB_WEB = "https://github.com"
 
 REPO_CONFIG_DIRECTORY = ".omp/robo"
 """Repository path reserved for default-branch Robomp policy."""
@@ -28,19 +26,14 @@ REPO_CONFIG_DIRECTORY = ".omp/robo"
 REPO_BUILD_FILENAME = "build.toml"
 """Repository-owned recipe and artifact definitions under `REPO_CONFIG_DIRECTORY`."""
 
-IMAGE_EXTENSIONS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
-"""Image file extensions `upload_image` publishes (matched case-insensitively)."""
-
-_MEDIA_BRANCH_README = """\
-# Bot media
-
-This orphan branch holds images (screenshots, before/after comparisons) embedded
-in pull requests and comments authored by the triage bot. Files are stored
-content-addressed as `<sha256[:2]>/<sha256>.<ext>` and linked by commit, so
-links stay valid regardless of what happens to the branch tip.
-
-Never merge this branch into any other branch.
-"""
+IMAGE_EXTENSIONS: Mapping[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
+"""Image file extension (lowercase) → content type `upload_image` publishes it as."""
 
 
 class GitHubError(RuntimeError):
@@ -428,13 +421,23 @@ class GitHubClient:
         raise last_exc  # type: ignore[misc]
 
     async def request(
-        self, method: str, path: str, *, json: Mapping[str, Any] | None = None, params: Mapping[str, Any] | None = None
+        self,
+        method: str,
+        path: str,
+        *,
+        json: Mapping[str, Any] | None = None,
+        params: Mapping[str, Any] | None = None,
+        content: bytes | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> Any:
+        """Send one API request; `path` is relative to the API base unless it is an absolute URL."""
         last_exc: Exception | None = None
         for attempt, delay in enumerate((*self._TRANSIENT_RETRY_DELAYS, None)):
             try:
                 async with self._async_client() as client:
-                    resp = await client.request(method, path, json=json, params=params)
+                    resp = await client.request(
+                        method, path, json=json, params=params, content=content, headers=headers
+                    )
                     return self._check(resp)
             except (httpx.ConnectError, httpx.TimeoutException) as exc:
                 last_exc = exc
@@ -801,92 +804,48 @@ class GitHubClient:
         )
         return _comment_from_payload(data)
 
-    _UPLOAD_CONFLICT_ATTEMPTS = 4
-    """Tries for the contents PUT when a concurrent write moves the media branch (409/422)."""
+    async def upload_image(self, repo: str, *, name: str, content: bytes) -> str:
+        """Upload `content` as a GitHub user attachment scoped to `repo`; return its URL.
 
-    async def upload_image(self, repo: str, *, name: str, content: bytes, branch: str) -> str:
-        """Publish `content` on the orphan media `branch`; return a markdown-embeddable URL.
+        Same storage as drag-and-drop in the web UI and `gh … --attach`: the asset is
+        served from `github.com/user-attachments/assets/<id>` with the viewer's access
+        to `repo`, so it renders in private repositories too. The endpoint is not in
+        the REST reference; it takes user tokens (classic or fine-grained PAT, OAuth)
+        with write access to `repo`.
 
-        The file lands content-addressed at `<sha256[:2]>/<sha256><ext>` (ext from
-        `name`), so identical images are stored once. The URL pins the commit that
-        carries the file and goes through github.com, which serves it with the
-        viewer's session — images render in private repositories too.
+        # Errors
+        - 501: Forgejo, or GitHub Enterprise Server (no upload endpoint).
+        - 400: `name` has no `IMAGE_EXTENSIONS` extension.
+        - 404: the token cannot write `repo` or is a GitHub App token.
+        - 502: the upload response carried no asset URL.
         """
-        if self._platform == "forgejo":
-            raise GitHubError(501, "image upload is only supported on GitHub")
-        ext = PurePosixPath(name).suffix.lower()
-        if ext not in IMAGE_EXTENSIONS:
+        api = httpx.URL(self._base_url)
+        if self._platform == "forgejo" or not api.host.startswith("api."):
+            raise GitHubError(501, "image upload is only supported on github.com and ghe.com")
+        content_type = IMAGE_EXTENSIONS.get(PurePosixPath(name).suffix.lower())
+        if content_type is None:
             raise GitHubError(400, f"unsupported image extension in {name!r}")
-        digest = hashlib.sha256(content).hexdigest()
-        directory, filename = digest[:2], f"{digest}{ext}"
-        path = f"{directory}/{filename}"
-        encoded = base64.b64encode(content).decode("ascii")
-        attempt = 0
-        while True:
-            attempt += 1
-            head = await self._media_branch_head(repo, branch)
-            if await self._contents_dir_has(repo, directory, filename, ref=head):
-                return _image_url(repo, head, path)
-            try:
-                data = await self.request(
-                    "PUT",
-                    f"/repos/{repo}/contents/{path}",
-                    json={"message": f"Add {filename}", "content": encoded, "branch": branch},
-                )
-            except GitHubError as exc:
-                # 409: the branch tip moved under us; 422: a racing writer created the
-                # same file (`sha` now required). Re-read the tip and retry.
-                if exc.status not in (409, 422) or attempt == self._UPLOAD_CONFLICT_ATTEMPTS:
-                    raise
-                log.warning(
-                    "media upload conflict, retrying",
-                    extra={"repo": repo, "path": path, "attempt": attempt, "status": exc.status},
-                )
-                continue
-            commit_sha = str(((data or {}).get("commit") or {}).get("sha") or "")
-            if not commit_sha:
-                raise GitHubError(502, "contents API response carried no commit sha")
-            return _image_url(repo, commit_sha, path)
-
-    async def _contents_dir_has(self, repo: str, directory: str, filename: str, *, ref: str) -> bool:
-        # Listing the directory avoids downloading the (base64) file body.
+        repo_id = int((await self.request("GET", f"/repos/{repo}"))["id"])
+        upload_url = api.copy_with(host=f"uploads.{api.host.removeprefix('api.')}", path="/user-attachments/assets")
         try:
-            data = await self.request("GET", f"/repos/{repo}/contents/{directory}", params={"ref": ref})
-        except GitHubError as exc:
-            if exc.status == 404:
-                return False
-            raise
-        return isinstance(data, list) and any(
-            isinstance(item, Mapping) and item.get("name") == filename for item in data
-        )
-
-    async def _media_branch_head(self, repo: str, branch: str) -> str:
-        """Return the tip of `branch`, creating it as an orphan README commit when absent."""
-        ref_path = f"/repos/{repo}/git/ref/heads/{quote(branch, safe='/')}"
-        try:
-            return _ref_sha(await self.request("GET", ref_path))
+            data = await self.request(
+                "POST",
+                str(upload_url),
+                params={"name": name, "content_type": content_type, "repository_id": repo_id},
+                content=content,
+                headers={"Content-Type": "application/octet-stream"},
+            )
         except GitHubError as exc:
             if exc.status != 404:
                 raise
-        tree = await self.request(
-            "POST",
-            f"/repos/{repo}/git/trees",
-            json={"tree": [{"path": "README.md", "mode": "100644", "type": "blob", "content": _MEDIA_BRANCH_README}]},
-        )
-        commit = await self.request(
-            "POST",
-            f"/repos/{repo}/git/commits",
-            json={"message": "Initialize bot media branch", "tree": tree["sha"], "parents": []},
-        )
-        try:
-            await self.request(
-                "POST", f"/repos/{repo}/git/refs", json={"ref": f"refs/heads/{branch}", "sha": commit["sha"]}
-            )
-        except GitHubError as exc:
-            if exc.status != 422:  # "Reference already exists": a concurrent upload created it.
-                raise
-            return _ref_sha(await self.request("GET", ref_path))
-        return str(commit["sha"])
+            # The endpoint answers 404 rather than 403 when the token may not upload.
+            raise GitHubError(
+                404, f"attachment upload refused: the token needs write access to {repo} and must not be an App token"
+            ) from exc
+        url = str((data or {}).get("url") or "")
+        if not url:
+            raise GitHubError(502, "attachment upload response carried no url")
+        return url
 
     async def open_pull_request(
         self,
@@ -1375,17 +1334,6 @@ def _reaction_from_payload(data: Mapping[str, Any]) -> ReactionInfo:
         user_login=str(user.get("login") or "") if isinstance(user, Mapping) else "",
         user_type=str(user.get("type") or "") if isinstance(user, Mapping) else "",
     )
-
-
-def _ref_sha(data: Any) -> str:
-    sha = str(((data or {}).get("object") or {}).get("sha") or "")
-    if not sha:
-        raise GitHubError(502, "git ref response carried no object sha")
-    return sha
-
-
-def _image_url(repo: str, commit_sha: str, path: str) -> str:
-    return f"{GITHUB_WEB}/{repo}/blob/{commit_sha}/{path}?raw=true"
 
 
 def parse_issue_payload(payload: Mapping[str, Any]) -> tuple[RepoInfo, IssueInfo]:

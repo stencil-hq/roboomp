@@ -153,12 +153,11 @@ Per-repo policy (global, profile or repo level): `workspace`, `gates`, `artifact
 
 ### Images in PR and comment bodies (`[media]`)
 
-`gh_open_pr` and `gh_post_comment` publish worktree images the body references — `![alt](path)` or `<img src="path">` with a relative path — and rewrite the links before posting. Files are uploaded content-addressed to the `robomp-assets` orphan branch (created on first use with a README; never merge it) and linked as `https://github.com/<repo>/blob/<sha>/<path>?raw=true`, which renders in private repos too. Paths must stay inside the worktree, be regular `.png`/`.jpg`/`.jpeg`/`.gif`/`.webp` files whose bytes match the extension, and fit `max_image_bytes`; otherwise the tool fails and nothing is posted. GitHub only (Forgejo returns an error).
+`gh_open_pr` and `gh_post_comment` publish worktree images the body references — `![alt](path)` or `<img src="path">` with a relative path — and rewrite the links before posting. Files upload as GitHub user attachments (the storage drag-and-drop and `gh --attach` use) and link as `https://github.com/user-attachments/assets/<id>`, which renders in private repos for anyone with access. Paths must stay inside the worktree, be regular `.png`/`.jpg`/`.jpeg`/`.gif`/`.webp` files whose bytes match the extension, and fit `max_image_bytes`; otherwise the tool fails and nothing is posted. Uploads need a user token (classic or fine-grained PAT) with write access — GitHub App tokens are refused — and github.com or a ghe.com tenant; Forgejo and GitHub Enterprise Server return an error.
 
 ```toml
 [media]
-branch = "robomp-assets"        # default
-max_image_bytes = 8388608       # default: 8 MiB
+max_image_bytes = 8388608       # default: 8 MiB; GitHub caps images at 10 MiB
 ```
 
 **Security invariant:** `robomp.toml` and the prompt directories are operator-owned. robomp never reads policy, gates or prompts from the target repository, so a PR cannot change what commands run or what the agent is told.

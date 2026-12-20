@@ -526,21 +526,13 @@ class PrTemplateConfig(_Frozen):
 
 
 class MediaConfig(_Frozen):
-    """`[media]`: where images that bot-authored PR and comment bodies embed are published.
+    """`[media]`: limits for images that bot-authored PR and comment bodies embed.
 
-    Worktree images referenced from a body are committed, content-addressed, to
-    `branch` (an orphan branch the bot creates on first use) and linked by commit.
+    Worktree images referenced from a body upload as GitHub user attachments (the
+    drag-and-drop storage) and the links are rewritten; GitHub caps images at 10 MiB.
     """
 
-    branch: str = Field("robomp-assets", pattern=r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
-    max_image_bytes: int = Field(8 * 1024**2, gt=0)
-
-    @field_validator("branch")
-    @classmethod
-    def _plain_branch(cls, value: str) -> str:
-        if ".." in value or value.endswith(("/", ".lock")) or "//" in value:
-            raise ValueError(f"media.branch is not a valid branch name: {value!r}")
-        return value
+    max_image_bytes: int = Field(8 * 1024**2, gt=0, le=10 * 1024**2)
 
 
 class ReleaseConfig(_Frozen):
