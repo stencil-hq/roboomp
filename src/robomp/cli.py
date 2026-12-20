@@ -18,6 +18,7 @@ from robomp import persona
 from robomp.config import Settings, load_settings
 from robomp.db import INACTIVE_EVENT_STATES, get_database
 from robomp.github_backend import GitHubBackend
+from robomp.init_cmd import STACK_PRESETS, scaffold_project
 from robomp.logging_config import configure_logging
 from robomp.manual_triage import (
     InvalidIssueRef,
@@ -251,6 +252,87 @@ def cleanup(issue_key: str) -> None:
     sandbox.remove_workspace(repo=row.repo, number=row.number)
     db.set_issue_state(issue_key, "abandoned")
     click.echo(f"cleaned up {issue_key}")
+
+
+@main.command("init")
+@click.option(
+    "--dir",
+    "target_dir",
+    type=click.Path(path_type=Path, file_okay=False),
+    default=Path("."),
+    show_default=True,
+    help="Directory to scaffold into (created if missing).",
+)
+@click.option("--repo", default="owner/repo", show_default=True, help="Repository the bot serves (owner/repo).")
+@click.option("--bot-login", default="my-bot", show_default=True, help="GitHub login the bot acts as.")
+@click.option("--email", default="bot@example.com", show_default=True, help="Git author email for bot commits.")
+@click.option("--author-name", default=None, help="Git author name for bot commits (default: the bot login).")
+@click.option(
+    "--stack",
+    type=click.Choice(STACK_PRESETS),
+    default="generic",
+    show_default=True,
+    help="Toolchain preset for the repo profile (bootstrap, caches, gates).",
+)
+@click.option(
+    "--mode",
+    type=click.Choice(["direct", "proxy"]),
+    default="direct",
+    show_default=True,
+    help="direct: robomp holds GITHUB_TOKEN; proxy: the token lives in gh-proxy only.",
+)
+@click.option("--with-docker", is_flag=True, help="Also write a derived Dockerfile and docker-compose.yml.")
+@click.option("--with-prompts", is_flag=True, help="Also write starter prompt fragments under prompts/fragments/.")
+@click.option("--force", is_flag=True, help="Overwrite existing files.")
+def init(
+    target_dir: Path,
+    repo: str,
+    bot_login: str,
+    email: str,
+    author_name: str | None,
+    stack: str,
+    mode: str,
+    with_docker: bool,
+    with_prompts: bool,
+    force: bool,
+) -> None:
+    """Scaffold robomp.toml, .env.example and optional prompts / Docker files."""
+    try:
+        written = scaffold_project(
+            target_dir=target_dir,
+            repo=repo,
+            bot_login=bot_login,
+            author_email=email,
+            author_name=author_name,
+            stack=stack,
+            mode="proxy" if mode == "proxy" else "direct",
+            with_docker=with_docker,
+            with_prompts=with_prompts,
+            force=force,
+        )
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
+    except FileExistsError as exc:
+        raise click.ClickException(str(exc)) from exc
+    for path in written:
+        click.echo(f"created {path}")
+    prefix = "" if target_dir.resolve() == Path.cwd().resolve() else f"cd {target_dir}\n  "
+    if with_docker:
+        steps = (
+            f"{prefix}cp .env.example .env   # fill in the secrets\n"
+            "  docker build -t robomp:latest <robomp checkout>   # base image, once\n"
+            "  docker compose run --rm robomp robomp config check\n"
+            "  docker compose up -d"
+        )
+    else:
+        steps = f"{prefix}cp .env.example .env   # fill in the secrets\n  robomp config check\n"
+        if mode == "proxy":
+            steps += (
+                "  # gh-proxy runs as its own process and is the only one holding the token:\n"
+                "  GITHUB_TOKEN=... ROBOMP_GH_PROXY_HMAC_KEY=... python -m robomp.proxy serve &\n"
+            )
+        steps += "  robomp serve"
+    click.echo(f"\nNext steps:\n  {steps}")
 
 
 @main.group("config")

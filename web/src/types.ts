@@ -24,6 +24,9 @@ export interface RuntimeInfo {
   model: string;
   thinking_level: string;
   uptime_seconds: number;
+  forge_web_url?: string;
+  brand_name?: string;
+  release_sentinel_enabled?: boolean;
 }
 
 export interface LatestEvent {

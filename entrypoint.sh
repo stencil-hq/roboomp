@@ -1,15 +1,25 @@
 #!/usr/bin/env bash
-# roboomp container entrypoint. No per-boot pip installs — everything is baked
-# into the image; we only sanity-check the runtime mount and create state dirs.
+# robomp container entrypoint. No per-boot pip installs — everything is baked
+# into the image; we only provision slot users and state dirs.
 #
 # Used by both the orchestrator (CMD: `python -m robomp serve`) and the
 # sibling gh-proxy (compose command: `python -m robomp.proxy serve`). The
-# proxy role does NOT need a $PI_ROOT pi checkout — it never runs omp.
+# proxy role never runs omp, so it skips agent-home and cache provisioning.
 set -euo pipefail
 
-# Shared git metadata under /data/workspaces/_pool is intentionally group
-# writable by the `omp` group so interrupted work can resume on a different
-# slot user. Keep new files and directories compatible with that model.
+SLOT_GROUP="${ROBOMP_SLOT_GROUP:-omp}"
+SLOT_UID_BASE="${ROBOMP_SLOT_UID_BASE:-2001}"
+MAX_SLOTS="${ROBOMP_MAX_CONCURRENCY:-8}"
+ARTIFACT_CACHE_ROOT="${ROBOMP_ARTIFACT_CACHE_ROOT:-/data/artifact-cache}"
+WORKSPACE_ROOT="${ROBOMP_WORKSPACE_ROOT:-/data/workspaces}"
+LOG_DIR="${ROBOMP_LOG_DIR:-/data/logs}"
+SQLITE_PATH="${ROBOMP_SQLITE_PATH:-/data/robomp.sqlite}"
+AGENT_HOME="${ROBOMP_AGENT_HOME_DIR:-/srv/agent-home}"
+AGENT_HOME_STAGE=/srv/agent-home-stage
+
+# Shared git metadata under $WORKSPACE_ROOT/_pool is intentionally group
+# writable by $SLOT_GROUP so interrupted work can resume on a different slot
+# user. Keep new files and directories compatible with that model.
 umask 0002
 
 # Detect the proxy role by inspecting the command. Compose passes `command:`
@@ -22,70 +32,101 @@ elif [[ "${1:-}" == *"robomp.proxy"* ]]; then
     is_proxy_role=1
 fi
 
-/usr/sbin/groupadd -f -g 2000 omp
-max_slots="${ROBOMP_MAX_CONCURRENCY:-8}"
-for i in $(seq 1 "$max_slots"); do
-    user="omp-$i"
-    slot_group="omp-$i"
-    slot_id=$((2000 + i))
-    /usr/sbin/groupadd -f -g "$slot_id" "$slot_group"
-    id -u "$user" >/dev/null 2>&1 || /usr/sbin/useradd -u "$slot_id" -g "$slot_group" -G omp -M -N -s /usr/sbin/nologin "$user"
-    /usr/sbin/usermod -g "$slot_group" -a -G omp "$user"
+# Shared slot group (GID = SLOT_UID_BASE - 1, i.e. 2000 by default) plus one
+# user + private group per slot: ${SLOT_GROUP}-1..N with UIDs/GIDs
+# SLOT_UID_BASE..SLOT_UID_BASE+N-1.
+/usr/sbin/groupadd -f -g "$((SLOT_UID_BASE - 1))" "$SLOT_GROUP"
+for i in $(seq 1 "$MAX_SLOTS"); do
+    slot_user="${SLOT_GROUP}-$i"
+    slot_id=$((SLOT_UID_BASE + i - 1))
+    /usr/sbin/groupadd -f -g "$slot_id" "$slot_user"
+    id -u "$slot_user" >/dev/null 2>&1 \
+        || /usr/sbin/useradd -u "$slot_id" -g "$slot_user" -G "$SLOT_GROUP" -M -N -s /usr/sbin/nologin "$slot_user"
+    /usr/sbin/usermod -g "$slot_user" -a -G "$SLOT_GROUP" "$slot_user"
 done
 
 if [ "$is_proxy_role" -eq 1 ]; then
     exec "$@"
 fi
 
-: "${PI_ROOT:=/work/pi}"
-if [ ! -d "$PI_ROOT/packages/coding-agent" ]; then
-    echo "roboomp: PI_ROOT=$PI_ROOT does not look like a pi checkout (no packages/coding-agent/)" >&2
-    exit 1
-fi
+# Re-own a tree as root:$SLOT_GROUP with setgid group-writable dirs so every
+# slot user can share it regardless of which slot created an entry.
+share_with_slots() {
+    chown -R "root:$SLOT_GROUP" "$@"
+    find "$@" -type d -exec chmod 2770 {} +
+    find "$@" -type f -perm /111 -exec chmod 0770 {} +
+    find "$@" -type f ! -perm /111 -exec chmod 0660 {} +
+}
 
-mkdir -p /data/workspaces /data/workspaces/_pool /data/logs
-# Persistent build caches under the /data volume. CARGO_HOME,
-# CARGO_TARGET_DIR, and RUSTUP_HOME are pinned to these paths in the image ENV
-# so every per-issue worktree shares one cargo target/toolchain. Bun install
-# cache is workspace-private; a shared cache is unsafe across slot users
-# because bun may chmod/chown its cache root to the first writer.
-mkdir -p /data/cache/cargo /data/cache/cargo-target /data/cache/rustup /data/natives-cache
-chown root:root /data/natives-cache
-chmod 0700 /data/natives-cache
-chown -R root:omp /data/cache /data/workspaces/_pool
-find /data/cache /data/workspaces/_pool -type d -exec chmod 2770 {} +
-find /data/cache /data/workspaces/_pool -type f -perm /111 -exec chmod 0770 {} +
-find /data/cache /data/workspaces/_pool -type f ! -perm /111 -exec chmod 0660 {} +
-chmod 0700 /data/logs
+mkdir -p "$WORKSPACE_ROOT/_pool" "$LOG_DIR"
+share_with_slots "$WORKSPACE_ROOT/_pool"
+chmod 0700 "$LOG_DIR"
 
+# Artifact cache: orchestrator-only store of verified build outputs; slots
+# never touch it directly.
+mkdir -p "$ARTIFACT_CACHE_ROOT"
+chown root:root "$ARTIFACT_CACHE_ROOT"
+chmod 0700 "$ARTIFACT_CACHE_ROOT"
 
-rm -rf /srv/agent-home/.agent /srv/agent-home/.omp/agent
-mkdir -p /srv/agent-home/.agent /srv/agent-home/.omp/agent
-if [ -e /srv/agent-home-stage/.agent ]; then
-    cp -a /srv/agent-home-stage/.agent/. /srv/agent-home/.agent/
+# Shared tool caches (cargo registry, uv cache, ...): colon-separated
+# ROBOMP_SHARED_CACHE_DIRS plus every `workspace.shared_caches[].path` declared
+# anywhere in robomp.toml (top level, profiles, repos).
+shared_cache_dirs=()
+if [ -n "${ROBOMP_SHARED_CACHE_DIRS:-}" ]; then
+    IFS=':' read -r -a shared_cache_dirs <<<"$ROBOMP_SHARED_CACHE_DIRS"
 fi
-if [ -e /srv/agent-home-stage/.omp/agent ]; then
-    cp -a /srv/agent-home-stage/.omp/agent/. /srv/agent-home/.omp/agent/
+if [ -n "${ROBOMP_CONFIG:-}" ] && [ -f "$ROBOMP_CONFIG" ]; then
+    config_cache_dirs="$(python -c '
+import os
+from pathlib import Path
+
+from robomp.repo_config import load_file_config
+
+cfg = load_file_config(Path(os.environ["ROBOMP_CONFIG"]))
+layers = [cfg, *cfg.profiles.values(), *cfg.repos.values()]
+paths = dict.fromkeys(cache.path for layer in layers for cache in layer.workspace.shared_caches)
+print("\n".join(paths))
+')"
+    if [ -n "$config_cache_dirs" ]; then
+        mapfile -t -O "${#shared_cache_dirs[@]}" shared_cache_dirs <<<"$config_cache_dirs"
+    fi
 fi
-chown -R root:root /srv/agent-home || true
-find /srv/agent-home -type d -exec chmod 0755 {} +
-find /srv/agent-home -type f -exec chmod 0644 {} +
+for cache_dir in "${shared_cache_dirs[@]}"; do
+    [ -n "$cache_dir" ] || continue
+    if [[ "$cache_dir" != /* ]]; then
+        echo "robomp: ignoring non-absolute shared cache path: $cache_dir" >&2
+        continue
+    fi
+    mkdir -p "$cache_dir"
+    share_with_slots "$cache_dir"
+done
+
+# Agent HOME: rebuilt from the read-only stage on every boot so removed host
+# files disappear too. Root-owned and world-readable; agent subprocesses run
+# with HOME=$AGENT_HOME without being able to modify it.
+rm -rf "$AGENT_HOME/.agent" "$AGENT_HOME/.omp/agent"
+mkdir -p "$AGENT_HOME/.agent" "$AGENT_HOME/.omp/agent"
+if [ -d "$AGENT_HOME_STAGE" ]; then
+    cp -a "$AGENT_HOME_STAGE/." "$AGENT_HOME/"
+fi
+chown -R root:root "$AGENT_HOME" || true
+find "$AGENT_HOME" -type d -exec chmod 0755 {} +
+find "$AGENT_HOME" -type f -exec chmod 0644 {} +
 
 # omp registers daemon project presence under ~/.omp/run at startup, nesting
 # per-project dirs (daemons/<hash>/clients) that any slot user must be able to
 # create and enter regardless of which slot first made them: setgid + group
-# omp keeps the whole tree group-writable (entrypoint umask 0002 carries into
+# $SLOT_GROUP keeps the whole tree group-writable (umask 0002 carries into
 # slot processes, so new entries stay group-writable too).
-mkdir -p /srv/agent-home/.omp/run
-chgrp -R omp /srv/agent-home/.omp/run
-chmod -R g+rwX /srv/agent-home/.omp/run
-find /srv/agent-home/.omp/run -type d -exec chmod g+s {} +
-chmod 2770 /srv/agent-home/.omp/run
+mkdir -p "$AGENT_HOME/.omp/run"
+chgrp -R "$SLOT_GROUP" "$AGENT_HOME/.omp/run"
+chmod -R g+rwX "$AGENT_HOME/.omp/run"
+find "$AGENT_HOME/.omp/run" -type d -exec chmod g+s {} +
+chmod 2770 "$AGENT_HOME/.omp/run"
 
-touch /data/robomp.sqlite
-chown root:root /data/robomp.sqlite
-chmod 0600 /data/robomp.sqlite
-for db_file in /data/robomp.sqlite-wal /data/robomp.sqlite-shm; do
+mkdir -p "$(dirname "$SQLITE_PATH")"
+touch "$SQLITE_PATH"
+for db_file in "$SQLITE_PATH" "$SQLITE_PATH-wal" "$SQLITE_PATH-shm"; do
     if [ -e "$db_file" ]; then
         chown root:root "$db_file"
         chmod 0600 "$db_file"

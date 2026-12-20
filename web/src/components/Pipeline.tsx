@@ -1,5 +1,6 @@
 import { For, type JSX, Show } from "solid-js";
 
+import { CONFIG } from "../config";
 import { statusResource } from "../state";
 import { buildWorkItems, type WorkItem } from "../work-items";
 import { IssueCard } from "./IssueCard";
@@ -47,7 +48,7 @@ function PipelineEmpty(): JSX.Element {
   return (
     <div class="rmp-pipeline-empty">
       <div class="rmp-pipeline-empty-title">
-        No active work — robomp is idle, waiting for GitHub webhook events
+        No active work — {CONFIG.brandName} is idle, waiting for webhook events
       </div>
       <Show when={allowlist().length > 0}>
         <div class="rmp-pipeline-empty-sub">watching {allowlist().join(", ")}</div>
