@@ -84,9 +84,11 @@ name = "cargo"
 path = "/data/cache/cargo"
 env = "CARGO_HOME"
 
+# Tern's own target dir: one per cargo workspace, so builds of other repos on
+# the same volume never queue behind its build-directory lock.
 [[profiles.tern.workspace.shared_caches]]
-name = "cargo-target"
-path = "/data/cache/cargo-target"
+name = "tern-target"
+path = "/data/cache/tern-target"
 env = "CARGO_TARGET_DIR"
 
 [[profiles.tern.workspace.shared_caches]]

@@ -35,7 +35,7 @@ services:
       target: ${ROBOMP_IMAGE_TARGET:-dev}
       # args:
       #   OMP_VERSION: latest        # pin a release (e.g. 19.7.1) or `skip`
-      #   MISE_VERSION: 2025.4.12    # pin, `latest`, or `skip`
+      #   MISE_VERSION: 2026.12.13   # pin, `latest`, or `skip`
     image: robomp:${ROBOMP_IMAGE_TARGET:-dev}
     container_name: robomp
     # Stable hostname: os.hostname() inside the container feeds usage

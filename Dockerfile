@@ -43,7 +43,7 @@ ARG OMP_INSTALL_URL=https://omp.sh/install.sh
 #   MISE_VERSION=<x.y.z>  pinned release
 #   MISE_VERSION=latest   whatever https://mise.run currently ships
 #   MISE_VERSION=skip     install nothing (`[toolchains]` then needs your own mise)
-ARG MISE_VERSION=2025.4.12
+ARG MISE_VERSION=2026.12.13
 ARG MISE_INSTALL_URL=https://mise.run
 # pip requirement spec for the omp RPC client library.
 ARG OMP_RPC_SPEC=omp-rpc>=0.1.0
