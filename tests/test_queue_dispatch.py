@@ -188,3 +188,68 @@ async def test_dispatch_routes_completed_workflow_to_release_handler(
     await _make_pool(settings, db)._dispatch(row)  # noqa: SLF001
 
     assert seen == [("completed", 2)]
+
+
+def _lanes_setup(settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch) -> WorkerPool:
+    from robomp.repo_config import Lane
+
+    tern = Lane(name="tern", capacity=1, repos=frozenset({"stencil-hq/tern"}))
+    omp = Lane(name="omp", capacity=None, repos=frozenset({"can1357/oh-my-pi"}))
+    by_repo = {r: lane for lane in (tern, omp) for r in lane.repos}
+    monkeypatch.setattr(Settings, "lanes", lambda self: (tern, omp))
+    monkeypatch.setattr(Settings, "lane_for_repo", lambda self, repo: by_repo.get((repo or "").lower()))
+    for delivery, repo in (
+        ("tern-1", "stencil-hq/tern"),
+        ("tern-2", "Stencil-HQ/Tern"),
+        ("omp-1", "can1357/oh-my-pi"),
+        ("omp-2", "can1357/oh-my-pi"),
+        ("free", "octo/widget"),
+        ("ping", None),
+    ):
+        db.record_event(delivery_id=delivery, event_type="issues", repo=repo, issue_key=None, payload={})
+    return _make_default_pool(settings, db)
+
+
+async def _drain_claims(pool: WorkerPool) -> list[EventRow]:
+    rows: list[EventRow] = []
+    while (row := await pool._claim_next_unique()) is not None:
+        rows.append(row)
+    return rows
+
+
+@pytest.mark.asyncio
+async def test_full_lane_stays_queued_while_other_lanes_dispatch(
+    settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pool = _lanes_setup(settings, db, monkeypatch)
+
+    claimed = await _drain_claims(pool)
+
+    assert {r.delivery_id for r in claimed} == {"tern-1", "omp-1", "omp-2", "free", "ping"}
+    assert db.get_event("tern-2").state == "queued"
+
+    await pool._release(next(r for r in claimed if r.delivery_id == "tern-1"))
+    assert pool._wakeup.is_set()
+    waiting = await pool._claim_next_unique()
+    assert waiting is not None and waiting.delivery_id == "tern-2"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_failed_or_cancelled_event_frees_lane_capacity(
+    settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch, cancelled: bool
+) -> None:
+    pool = _lanes_setup(settings, db, monkeypatch)
+    claimed = await _drain_claims(pool)
+    tern_row = next(r for r in claimed if r.delivery_id == "tern-1")
+
+    async def _boom(row: EventRow, *, slot_uid: int | None = None) -> None:
+        raise RuntimeError("handler exploded")
+
+    monkeypatch.setattr(pool, "_dispatch_and_mark", _boom)
+    if cancelled:
+        pool._cancelled.add(tern_row.delivery_id)
+    await pool._run_event(tern_row)
+
+    nxt = await pool._claim_next_unique()
+    assert nxt is not None and nxt.delivery_id == "tern-2"

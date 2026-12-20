@@ -774,3 +774,19 @@ def test_release_lifecycle_and_active_selection(db: Database) -> None:
     db.set_release_state(first.key, "green")
     assert db.get_active_release("octo/widget") is None
     assert {row.state for row in db.list_releases()} == {"green", "superseded"}
+
+
+def test_claim_next_event_excludes_repos_case_insensitively(db: Database) -> None:
+    for delivery, repo in (("full-1", "Tern/App"), ("open-1", "octo/widget"), ("full-2", "tern/app")):
+        db.record_event(delivery_id=delivery, event_type="issues", repo=repo, issue_key=None, payload={})
+    db.record_event(delivery_id="no-repo", event_type="ping", repo=None, issue_key=None, payload={})
+
+    first = db.claim_next_event(exclude_repos=["TERN/app"])
+    second = db.claim_next_event(exclude_repos=["TERN/app"])
+    assert first is not None and first.delivery_id == "open-1"
+    assert second is not None and second.delivery_id == "no-repo"
+    assert db.claim_next_event(exclude_repos=["TERN/app"]) is None
+    assert db.get_event("full-1").state == "queued"
+
+    oldest = db.claim_next_event()
+    assert oldest is not None and oldest.delivery_id == "full-1"

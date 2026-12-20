@@ -311,3 +311,33 @@ def test_provision_all_skip_toolchains(
     assert report.shims == ()
     assert not (tmp_path / "toolchains").exists()
     assert (tmp_path / "home" / ".bunfig.toml").is_file()
+
+
+def test_provision_all_merges_every_manifest(
+    provision_env: Settings, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    manifests = []
+    for lane, model in (("omp", "anthropic/claude-x"), ("tern", "openai-codex/gpt-y")):
+        config_dir = tmp_path / "manifests" / lane
+        (config_dir / "agent" / ".omp" / "agent").mkdir(parents=True)
+        (config_dir / "agent" / ".omp" / "agent" / f"{lane}.yml").write_text(f"{lane}\n", encoding="utf-8")
+        path = config_dir / "robomp.toml"
+        path.write_text(
+            '[gateway]\ntype = "omp-gateway"\nurl = "https://gw.example"\ntoken_env = "GW_TOKEN"\n'
+            f'[agent]\nmodel = "{model}"\n'
+            f'[workspace]\nhome_files = {{ ".{lane}rc" = "{lane}" }}\n'
+            f'[[workspace.shared_caches]]\nname = "{lane}"\npath = "{tmp_path / "caches" / lane}"\nenv = "X_{lane.upper()}"\n',
+            encoding="utf-8",
+        )
+        manifests.append(path)
+
+    report = provision_all(load_settings(*manifests), skip_toolchains=True)
+
+    home = tmp_path / "home"
+    assert (home / ".omp" / "agent" / "omp.yml").read_text(encoding="utf-8") == "omp\n"
+    assert (home / ".omp" / "agent" / "tern.yml").read_text(encoding="utf-8") == "tern\n"
+    assert (home / ".omprc").read_text(encoding="utf-8") == "omp"
+    assert (home / ".ternrc").read_text(encoding="utf-8") == "tern"
+    assert {str(tmp_path / "caches" / "omp"), str(tmp_path / "caches" / "tern")} <= set(report.shared_caches)
+    providers = yaml.safe_load((home / ".omp" / "agent" / "models.yml").read_text(encoding="utf-8"))["providers"]
+    assert {"anthropic", "openai-codex"} <= set(providers)

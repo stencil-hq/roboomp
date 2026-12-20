@@ -17,6 +17,11 @@ one wholesale. `prompts_dirs` stack instead of replacing: repo dir first, then
 profile dirs, then the top-level dir.
 
 Every table rejects unknown keys so typos fail at load time.
+
+One deployment may serve several manifests (`ManifestSet`): each owns its
+repos and dispatch lane, and its `[agent]` model / provider / thinking and
+`[bot]` maintainers / reviewer_bots become a layer directly above its
+top-level defaults instead of feeding `Settings`.
 """
 
 from __future__ import annotations
@@ -25,7 +30,8 @@ import json
 import os
 import re
 import tomllib
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, TypeVar
 
@@ -119,6 +125,17 @@ _GLOBAL_SECTION_FIELDS: dict[str, dict[str, str]] = {
     },
 }
 
+# Global-table keys that each manifest of a multi-manifest deployment scopes to
+# its own repos (agent selection, directive logins) or lane (concurrency cap)
+# instead of feeding the deployment-wide `Settings`.
+_SCOPED_GLOBAL_KEYS: dict[str, frozenset[str]] = {
+    "agent": frozenset({"model", "provider", "thinking"}),
+    "bot": frozenset({"maintainers", "reviewer_bots"}),
+    "runtime": frozenset({"max_concurrency"}),
+}
+# Global-table keys whose values are unioned across manifests rather than shared.
+_UNIONED_GLOBAL_KEYS: dict[str, frozenset[str]] = {"github": frozenset({"repo_allowlist"})}
+
 
 def _base_dir(info: ValidationInfo) -> Path | None:
     context = info.context
@@ -141,6 +158,19 @@ def _blank_to_none(value: object) -> object:
     if isinstance(value, str) and not value.strip():
         return None
     return value
+
+
+def _coerce_csv(value: object) -> str:
+    """TOML list / scalar -> comma-separated string."""
+    if isinstance(value, (list, tuple)):
+        return ",".join(str(item) for item in value)
+    return str(value)
+
+
+def _csv_tuple(value: object) -> tuple[str, ...]:
+    """TOML list / comma-separated string -> tuple of non-blank stripped items."""
+    pieces = value if isinstance(value, (list, tuple)) else str(value).split(",")
+    return tuple(item for item in (str(piece).strip() for piece in pieces) if item)
 
 
 def _split_models(value: str | None) -> list[str]:
@@ -527,7 +557,8 @@ class RepoProfile(_Frozen):
     """Fully-resolved policy for one repository.
 
     `agent`, `maintainers` and `reviewer_bots` hold only profile / repo
-    overrides; `Settings` falls back to the global `[agent]` / `[bot]` values.
+    overrides (plus the owning manifest's `[agent]` / `[bot]` values when
+    several manifests are served); `Settings` falls back to the global ones.
     """
 
     enabled: bool = True
@@ -679,8 +710,11 @@ class FileConfig(PolicyOverrides):
     Top-level `[agent]` is the global settings table feeding `Settings`
     (model / provider / thinking ...); `[profiles.*.agent]` and
     `[repos.*.agent]` are `AgentOverrides` layered on top of it.
+
+    `name` names the manifest's dispatch lane (see `ManifestSet`).
     """
 
+    name: str | None = Field(None, pattern=_SLUG_PATTERN)
     bot: dict[str, Any] = Field(default_factory=dict)
     github: dict[str, Any] = Field(default_factory=dict)
     agent: dict[str, Any] = Field(default_factory=dict)  # type: ignore[assignment]
@@ -697,11 +731,36 @@ class FileConfig(PolicyOverrides):
     repos: dict[str, RepoOverrides] = Field(default_factory=dict)
 
     _config_dir: Path | None = PrivateAttr(default=None)
+    _source_path: Path | None = PrivateAttr(default=None)
 
     @property
     def config_dir(self) -> Path | None:
         """Directory holding the parsed `robomp.toml` (None unless loaded via `load_file_config`)."""
         return self._config_dir
+
+    @property
+    def source_path(self) -> Path | None:
+        """The parsed `robomp.toml` itself (None unless loaded via `load_file_config`)."""
+        return self._source_path
+
+    @property
+    def lane_name(self) -> str:
+        """`name`, else the manifest's directory name, else `"default"`."""
+        if self.name is not None:
+            return self.name
+        if self._config_dir is not None and self._config_dir.name:
+            return self._config_dir.name
+        return "default"
+
+    @property
+    def label(self) -> str:
+        """Human-readable manifest identity for error messages."""
+        return f"{self.lane_name!r} ({self._source_path})" if self._source_path is not None else repr(self.lane_name)
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _blank_name(cls, value: object) -> object:
+        return _blank_to_none(value)
 
     @field_validator(*_GLOBAL_SECTION_FIELDS)
     @classmethod
@@ -813,6 +872,35 @@ class FileConfig(PolicyOverrides):
         """Every `[repos]` key, including disabled ones."""
         return frozenset(self.repos)
 
+    def _allowlist_entries(self) -> tuple[str, ...]:
+        """`[github].repo_allowlist` entries, lowercased."""
+        raw = self.github.get("repo_allowlist", "")
+        pieces = raw if isinstance(raw, (list, tuple)) else str(raw).split(",")
+        return tuple(name for name in (str(piece).strip().lower() for piece in pieces) if name)
+
+    def allowlisted_repos(self) -> tuple[str, ...]:
+        """`[github].repo_allowlist` plus enabled `[repos]` keys, minus `enabled = false` repos."""
+        enabled = self.configured_repos()
+        disabled = self.all_declared_repos() - enabled
+        names = [*self._allowlist_entries(), *sorted(enabled)]
+        return tuple(dict.fromkeys(name for name in names if name not in disabled))
+
+    def claimed_repos(self) -> frozenset[str]:
+        """Every repo this manifest names: `[repos]` keys (disabled included) and allowlist entries."""
+        return self.all_declared_repos() | frozenset(self._allowlist_entries())
+
+    def scoped_overrides(self) -> PolicyOverrides:
+        """`[agent]` model / provider / thinking and `[bot]` maintainers / reviewer_bots as a policy layer.
+
+        Multi-manifest deployments layer this directly above the manifest's
+        top-level defaults so each manifest's agent and logins stay with its repos.
+        """
+        agent = {key: _coerce_csv(self.agent[key]) for key in ("model", "provider") if key in self.agent}
+        if "thinking" in self.agent:
+            agent["thinking"] = self.agent["thinking"]
+        logins = {key: _csv_tuple(self.bot[key]) for key in ("maintainers", "reviewer_bots") if key in self.bot}
+        return PolicyOverrides(agent=AgentOverrides(**agent) if agent else None, **logins)
+
     def _policy_stacks(self, *, include_profiles: bool) -> list[list[PolicyOverrides]]:
         """Layer stacks for the top-level defaults, optionally every `[profiles]` entry, then each enabled repo."""
         stacks: list[list[PolicyOverrides]] = [[self]]
@@ -861,12 +949,17 @@ class FileConfig(PolicyOverrides):
                     models.setdefault(model)
         return tuple(models)
 
-    def resolve_repo(self, repo: str, *, env_overrides: PolicyOverrides | None = None) -> RepoProfile:
+    def resolve_repo(
+        self, repo: str, *, env_overrides: PolicyOverrides | None = None, scope_globals: bool = False
+    ) -> RepoProfile:
         """Merge defaults <- `env_overrides` <- profile chain <- repo into a `RepoProfile`.
 
         Unknown repos resolve to the top-level defaults (plus `env_overrides`).
+        `scope_globals` adds `scoped_overrides()` right above the defaults.
         """
         layers, repo_layer = self._layers(repo, env_overrides)
+        if scope_globals:
+            layers.insert(1, self.scoped_overrides())
         # The top-level `[agent]` table is a global settings section, not `AgentOverrides`.
         agent_layers = layers[1:]
         inherit_logins: tuple[str, ...] | None = None
@@ -910,14 +1003,169 @@ class FileConfig(PolicyOverrides):
             for key, value in getattr(self, section).items():
                 out[mapping[key]] = value
         if self.repos:
-            existing = out.get("repo_allowlist_raw", "")
-            pieces = existing if isinstance(existing, (list, tuple)) else str(existing).split(",")
-            names = [str(piece).strip().lower() for piece in pieces]
-            enabled = self.configured_repos()
-            names.extend(sorted(enabled))
-            disabled = self.all_declared_repos() - enabled
-            out["repo_allowlist_raw"] = ",".join(dict.fromkeys(name for name in names if name and name not in disabled))
+            out["repo_allowlist_raw"] = ",".join(self.allowlisted_repos())
         return out
+
+
+@dataclass(frozen=True, slots=True)
+class Lane:
+    """A manifest's share of the worker pool: its repos and optional concurrency cap."""
+
+    name: str
+    capacity: int | None
+    repos: frozenset[str]
+
+
+def _shared_global_items(manifest: FileConfig) -> dict[tuple[str, str], Any]:
+    """`(section, key) -> value` of every deployment-wide global key the manifest sets."""
+    items: dict[tuple[str, str], Any] = {}
+    for section in _GLOBAL_SECTION_FIELDS:
+        skip = _SCOPED_GLOBAL_KEYS.get(section, frozenset()) | _UNIONED_GLOBAL_KEYS.get(section, frozenset())
+        for key, value in getattr(manifest, section).items():
+            if key not in skip:
+                items[(section, key)] = value
+    return items
+
+
+class ManifestSet:
+    """One or more `robomp.toml` manifests served by a single deployment.
+
+    Each manifest owns its repos and forms one dispatch `Lane`. With several
+    manifests, `[agent]` model / provider / thinking and `[bot]` maintainers /
+    reviewer_bots become the lowest policy layer of the owning manifest's repos
+    and `[runtime].max_concurrency` caps its lane; every other global key is
+    deployment-wide and must agree across manifests. A single manifest behaves
+    exactly like the plain `FileConfig` (globals feed `Settings`, uncapped lane).
+    """
+
+    __slots__ = ("_owners", "manifests")
+
+    def __init__(self, manifests: Sequence[FileConfig]) -> None:
+        if not manifests:
+            raise ValueError("at least one robomp.toml manifest is required")
+        self.manifests: tuple[FileConfig, ...] = tuple(manifests)
+        self._owners: dict[str, FileConfig] = {}
+        self._validate()
+
+    def _validate(self) -> None:
+        lane_owner: dict[str, FileConfig] = {}
+        for manifest in self.manifests:
+            other = lane_owner.setdefault(manifest.lane_name, manifest)
+            if other is not manifest:
+                raise ValueError(
+                    f"manifests {other.label} and {manifest.label} share lane name {manifest.lane_name!r}; "
+                    "set a distinct top-level `name` in one of them"
+                )
+            for repo in sorted(manifest.claimed_repos()):
+                owner = self._owners.setdefault(repo, manifest)
+                if owner is not manifest:
+                    raise ValueError(f"repo {repo!r} is declared in both manifests {owner.label} and {manifest.label}")
+        if len(self.manifests) == 1:
+            return
+        for manifest in self.manifests:
+            try:
+                manifest.scoped_overrides()
+            except ValueError as exc:
+                raise ValueError(f"manifest {manifest.label}: invalid [agent] / [bot] value: {exc}") from exc
+        self.lanes()
+        shared: dict[tuple[str, str], tuple[FileConfig, Any]] = {}
+        for manifest in self.manifests:
+            for (section, key), value in _shared_global_items(manifest).items():
+                first = shared.setdefault((section, key), (manifest, value))
+                if first[1] != value:
+                    raise ValueError(
+                        f"manifests {first[0].label} and {manifest.label} set different values for "
+                        f"[{section}].{key}: {first[1]!r} vs {value!r}"
+                    )
+        gateways = [(m, m.gateway) for m in self.manifests if m.gateway is not None]
+        for manifest, gateway in gateways[1:]:
+            if gateway != gateways[0][1]:
+                raise ValueError(f"manifests {gateways[0][0].label} and {manifest.label} configure different [gateway]")
+        home_files: dict[str, tuple[FileConfig, str]] = {}
+        for manifest in self.manifests:
+            for relpath, content in manifest.all_home_files().items():
+                first_home = home_files.setdefault(relpath, (manifest, content))
+                if first_home[1] != content:
+                    raise ValueError(
+                        f"manifests {first_home[0].label} and {manifest.label} set different content "
+                        f"for workspace.home_files {relpath!r}"
+                    )
+
+    @property
+    def scoped(self) -> bool:
+        """True when manifests scope their agent / login / concurrency keys (several manifests)."""
+        return len(self.manifests) > 1
+
+    @property
+    def config_dirs(self) -> tuple[Path, ...]:
+        return tuple(m.config_dir for m in self.manifests if m.config_dir is not None)
+
+    @property
+    def gateway(self) -> GatewayConfig | None:
+        return next((m.gateway for m in self.manifests if m.gateway is not None), None)
+
+    def owner(self, repo: str) -> FileConfig | None:
+        """The manifest declaring `repo` (in `[repos]` or its allowlist), if any."""
+        return self._owners.get(repo.strip().lower())
+
+    def configured_repos(self) -> frozenset[str]:
+        return frozenset().union(*(m.configured_repos() for m in self.manifests))
+
+    def all_declared_repos(self) -> frozenset[str]:
+        return frozenset().union(*(m.all_declared_repos() for m in self.manifests))
+
+    def resolve_repo(self, repo: str, *, env_overrides: PolicyOverrides | None = None) -> RepoProfile:
+        """Resolve `repo` in its owning manifest; unknown repos get the first manifest's defaults."""
+        manifest = self.owner(repo) or self.manifests[0]
+        return manifest.resolve_repo(repo, env_overrides=env_overrides, scope_globals=self.scoped)
+
+    def flat_env_defaults(self) -> dict[str, Any]:
+        """Deployment-wide `Settings` defaults: the single manifest's globals, or the
+        shared (conflict-checked) globals of every manifest with the allowlists unioned."""
+        if not self.scoped:
+            return self.manifests[0].flat_env_defaults()
+        scoped_fields = {
+            _GLOBAL_SECTION_FIELDS[section][key] for section, keys in _SCOPED_GLOBAL_KEYS.items() for key in keys
+        }
+        out: dict[str, Any] = {}
+        for manifest in self.manifests:
+            for name, value in manifest.flat_env_defaults().items():
+                if name not in scoped_fields:
+                    out[name] = value
+        out["repo_allowlist_raw"] = ",".join(
+            dict.fromkeys(repo for m in self.manifests for repo in m.allowlisted_repos())
+        )
+        return out
+
+    def lanes(self) -> tuple[Lane, ...]:
+        """One lane per manifest; capacities come from `[runtime].max_concurrency` only when scoped."""
+        lanes: list[Lane] = []
+        for manifest in self.manifests:
+            raw = manifest.runtime.get("max_concurrency") if self.scoped else None
+            capacity = None if raw is None else int(raw)
+            if capacity is not None and capacity < 1:
+                raise ValueError(f"manifest {manifest.label}: [runtime].max_concurrency must be >= 1, got {capacity}")
+            lanes.append(Lane(manifest.lane_name, capacity, frozenset(manifest.allowlisted_repos())))
+        return tuple(lanes)
+
+    def all_toolchain_configs(self) -> tuple[ToolchainConfig, ...]:
+        unique: dict[str, ToolchainConfig] = {}
+        for manifest in self.manifests:
+            for toolchains in manifest.all_toolchain_configs():
+                unique.setdefault(json.dumps(toolchains.model_dump(), sort_keys=True), toolchains)
+        return tuple(unique.values())
+
+    def all_shared_cache_paths(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(path for m in self.manifests for path in m.all_shared_cache_paths()))
+
+    def all_home_files(self) -> dict[str, str]:
+        merged: dict[str, str] = {}
+        for manifest in self.manifests:
+            merged.update(manifest.all_home_files())
+        return merged
+
+    def all_configured_models(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(model for m in self.manifests for model in m.all_configured_models()))
 
 
 def load_file_config(path: Path) -> FileConfig:
@@ -931,4 +1179,10 @@ def load_file_config(path: Path) -> FileConfig:
     config_dir = path.absolute().parent
     config = FileConfig.model_validate(data, context={"base_dir": config_dir})
     config._config_dir = config_dir
+    config._source_path = path.absolute()
     return config
+
+
+def load_manifests(paths: Sequence[Path]) -> ManifestSet:
+    """Parse every manifest and validate them as one deployment (see `ManifestSet`)."""
+    return ManifestSet(tuple(load_file_config(path) for path in paths))

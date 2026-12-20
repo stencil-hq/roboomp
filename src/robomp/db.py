@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -416,8 +416,17 @@ class Database:
             )
             return cur.rowcount > 0
 
-    def claim_next_event(self) -> EventRow | None:
-        """Atomically dequeue one unblocked queued event into running state."""
+    def claim_next_event(self, *, exclude_repos: Collection[str] = ()) -> EventRow | None:
+        """Atomically dequeue one unblocked queued event into running state.
+
+        Events whose repo matches ``exclude_repos`` (case-insensitive) are
+        skipped; events without a repo are never excluded.
+        """
+        excluded = sorted({r.lower() for r in exclude_repos})
+        repo_filter = ""
+        if excluded:
+            placeholders = ",".join("?" * len(excluded))
+            repo_filter = f"AND (queued.repo IS NULL OR lower(queued.repo) NOT IN ({placeholders}))"
         with self._txn() as conn:
             now = _utcnow()
             row = conn.execute(
@@ -428,6 +437,7 @@ class Database:
                 FROM events AS queued
                 WHERE queued.state = 'queued'
                   AND (queued.available_at IS NULL OR queued.available_at <= ?)
+                  {repo_filter}
                   AND (
                     queued.issue_key IS NULL
                     OR NOT EXISTS (
@@ -439,8 +449,8 @@ class Database:
                   )
                 ORDER BY queued.received_at
                 LIMIT 1
-                """,
-                (now,),
+                """.replace("{repo_filter}", repo_filter),
+                (now, *excluded),
             ).fetchone()
             if row is None:
                 return None
