@@ -21,7 +21,7 @@ from robomp import github_events
 from robomp.config import Settings
 from robomp.db import INACTIVE_EVENT_STATES, Database, issue_key
 from robomp.github_backend import GitHubBackend
-from robomp.github_client import IssueIndexEntry, PullRequestInfo, RepoInfo
+from robomp.github_client import IssueIndexEntry, PullRequestInfo, RepoInfo, collect_pages
 from robomp.manual_triage import issues_opened_payload, repository_payload
 from robomp.tasks import pickup_reaction_target, react_eyes
 
@@ -50,14 +50,17 @@ async def sweep_backlog(
     Raises:
         GitHubError: listing or fetching the repository's issues and PRs failed.
     """
-    entries: list[IssueIndexEntry] = []
-    page = 1
-    while True:
-        batch = await github.list_issue_index_entries(repo, state="open", page=page, per_page=_PAGE)
-        entries.extend(batch)
-        if len(batch) < _PAGE:
-            break
-        page += 1
+    # Synthesizing deliveries needs the repo once and, for PRs, draft/author/head:
+    # listings instead of a fetch per item (big repos have thousands open).
+    entries, info, prs = await asyncio.gather(
+        collect_pages(
+            lambda page: github.list_issue_index_entries(repo, state="open", page=page, per_page=_PAGE),
+            per_page=_PAGE,
+        ),
+        github.get_repo(repo),
+        github.list_open_pull_requests(repo),
+    )
+    open_prs = {pr.number: pr for pr in prs}
 
     def resolve(repo_full: str, pr_number: int) -> str | None:
         row = db.find_issue_by_pr(repo_full, pr_number)
@@ -65,11 +68,6 @@ async def sweep_backlog(
 
     triaged_label = settings.for_repo(repo).triage.triaged_label
     handled = await asyncio.to_thread(_handled_reasons, db, repo, entries, triaged_label=triaged_label)
-    # Synthesizing deliveries needs the repo once and, for PRs, draft/author/head:
-    # one paged listing instead of a fetch per item (big repos have thousands open).
-    info = await github.get_repo(repo)
-    untouched_prs = any(entry.is_pull_request and entry.number not in handled for entry in entries)
-    open_prs = {pr.number: pr for pr in await github.list_open_pull_requests(repo)} if untouched_prs else {}
     items: list[BacklogItem] = []
     for entry in sorted(entries, key=lambda e: e.number):
         kind: Literal["issue", "pr"] = "pr" if entry.is_pull_request else "issue"
