@@ -1,0 +1,3 @@
+# Nothing from this directory is copied into the image; keep `.env` and local
+# files out of the Docker build context completely.
+*

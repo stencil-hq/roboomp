@@ -1,0 +1,103 @@
+# Tern (stencil-hq/tern) deployment. The orchestrator builds ./Dockerfile (a
+# thin Mesa/Wayland/mold layer over `ghcr.io/stencil-hq/roboomp:dev`); gh-proxy
+# runs the prebuilt base image. This directory's config (robomp.toml,
+# prompts/) is mounted read-only under /config, where robomp auto-discovers
+# /config/robomp.toml. Only the config files are mounted, never the directory
+# itself: `.env` sits next to them and must not become readable inside the
+# containers (agents run arbitrary repo code).
+#
+#     cp ../../.env.example .env   # GITHUB_TOKEN, ROBOMP_GH_PROXY_HMAC_KEY,
+#                                  # GITHUB_WEBHOOK_SECRET, ROBOMP_GATEWAY_TOKEN
+#     docker compose build
+#     docker compose run --rm robomp robomp config check
+#     docker compose up -d
+#
+# At boot the entrypoint runs `robomp provision`: rustup, Bun, just, uv, Go,
+# cargo-nextest and jq from the profile's [toolchains], omp's models.yml from
+# [gateway], agent home files (.bunfig.toml) and the shared /data/cache dirs.
+# The pinned Rust nightly is fetched into the shared RUSTUP_HOME on first use.
+#
+# `env_file:` is intentionally absent: compose reads .env only for `${VAR}`
+# interpolation, and each service receives an explicit allowlist. GITHUB_TOKEN
+# reaches gh-proxy ONLY; the gateway token reaches robomp ONLY.
+services:
+  robomp:
+    # ghcr.io/stencil-hq/roboomp:dev + Mesa software GPU drivers for wgpu tests.
+    build: .
+    image: robomp-tern:local
+    container_name: robomp-tern
+    hostname: robomp
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      # gh-proxy channel: the orchestrator never holds GITHUB_TOKEN.
+      ROBOMP_GITHUB_MODE: proxy
+      ROBOMP_GH_PROXY_URL: http://gh-proxy:8081
+      ROBOMP_GH_PROXY_HMAC_KEY: ${ROBOMP_GH_PROXY_HMAC_KEY:?ROBOMP_GH_PROXY_HMAC_KEY must be set in .env}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:?GITHUB_WEBHOOK_SECRET must be set in .env}
+      ROBOMP_REPLAY_TOKEN: ${ROBOMP_REPLAY_TOKEN:-}
+      # [gateway].token_env: forwarded by name to agent processes.
+      ROBOMP_GATEWAY_TOKEN: ${ROBOMP_GATEWAY_TOKEN:?ROBOMP_GATEWAY_TOKEN must be set in .env}
+      ROBOMP_MAX_CONCURRENCY: ${ROBOMP_MAX_CONCURRENCY:-8}
+    depends_on:
+      gh-proxy:
+        condition: service_healthy
+    # The model gateway runs on the Docker host ([gateway].url).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - default
+      - robomp_internal
+    volumes:
+      - robomp_data:/data
+      - ./robomp.toml:/config/robomp.toml:ro
+      - ./prompts:/config/prompts:ro
+    ports:
+      - "127.0.0.1:${ROBOMP_HOST_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      # First boot provisions toolchains before the server binds.
+      start_period: 10m
+
+  # The only container holding GITHUB_TOKEN; reachable from robomp over the
+  # internal network only (no host port). Needs no toolchain: base image.
+  gh-proxy:
+    image: ghcr.io/stencil-hq/roboomp:latest
+    container_name: gh-proxy-tern
+    restart: unless-stopped
+    command: ["python", "-m", "robomp.proxy", "serve"]
+    environment:
+      GITHUB_TOKEN: ${GITHUB_TOKEN:?GITHUB_TOKEN must be set in .env}
+      ROBOMP_GH_PROXY_HMAC_KEY: ${ROBOMP_GH_PROXY_HMAC_KEY:?ROBOMP_GH_PROXY_HMAC_KEY must be set in .env}
+      ROBOMP_GH_PROXY_BIND_HOST: 0.0.0.0
+      ROBOMP_GH_PROXY_BIND_PORT: 8081
+      # Slot users must match the orchestrator's (same entrypoint).
+      ROBOMP_MAX_CONCURRENCY: ${ROBOMP_MAX_CONCURRENCY:-8}
+    networks:
+      # `default` gives outbound NAT to the forge API; `robomp_internal` is how
+      # the orchestrator reaches it.
+      - default
+      - robomp_internal
+    volumes:
+      # Shared workspace pool so the proxy drives git against the same worktrees.
+      - robomp_data:/data
+      # Forge URLs and the repo allowlist come from the same robomp.toml.
+      - ./robomp.toml:/config/robomp.toml:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8081/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+networks:
+  default: {}
+  # robomp <-> gh-proxy only: no egress, no ingress from outside the project.
+  robomp_internal:
+    internal: true
+
+volumes:
+  robomp_data: {}
