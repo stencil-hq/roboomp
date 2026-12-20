@@ -28,17 +28,18 @@ dev = [
   "pytest-asyncio>=0.23",
   "respx>=0.21",
   "ruff>=0.13",
+  "build>=1.2",
 ]
 
 [project.scripts]
 robomp = "robomp.cli:main"
 
 [tool.setuptools]
-package-dir = { "robomp" = "src" }
+package-dir = { "" = "src" }
 packages = ["robomp", "robomp.proxy"]
 
 [tool.setuptools.package-data]
-robomp = ["prompts/*", "py.typed", "static/*", "static/assets/*"]
+robomp = ["prompts/*", "prompts/fragments/*", "py.typed", "static/*", "static/assets/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -51,7 +52,7 @@ filterwarnings = [
 line-length = 120
 target-version = "py311"
 src = ["src", "tests"]
-extend-exclude = [".pi-context", "data"]
+extend-exclude = [".pi-context", "data", ".venv"]
 
 [tool.ruff.lint]
 select = [
