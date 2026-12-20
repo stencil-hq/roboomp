@@ -13,7 +13,7 @@ from click.testing import CliRunner
 
 from robomp import persona
 from robomp.cli import main
-from robomp.init_cmd import STACK_PRESETS, scaffold_project
+from robomp.init_cmd import STACK_PRESETS, GatewaySpec, ProjectSpec, scaffold_project
 from robomp.repo_config import load_file_config
 
 REPO = "acme/widget"
@@ -47,14 +47,16 @@ class _Workspace:
     repo_dir: str = "/tmp/repo"
 
 
-def _scaffold(target: Path, **kwargs: object) -> list[Path]:
-    return scaffold_project(
-        target_dir=target,
-        repo=REPO,
-        bot_login="acme-bot",
-        author_email="bot@acme.dev",
-        **kwargs,  # type: ignore[arg-type]
-    )
+def _scaffold(
+    target: Path,
+    *,
+    stack: str = "generic",
+    env: dict[str, str] | None = None,
+    force: bool = False,
+    **kwargs: object,
+) -> list[Path]:
+    spec = ProjectSpec(repos={REPO: stack}, bot_login="acme-bot", author_email="bot@acme.dev", **kwargs)  # type: ignore[arg-type]
+    return scaffold_project(spec, target_dir=target, env=env, force=force)
 
 
 def _init_args(target: Path, *extra: str) -> list[str]:
@@ -250,11 +252,130 @@ def test_cli_refuses_to_clobber_without_force(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("repo", "not-a-repo"), ("bot_login", "bad login"), ("author_email", "nope"), ("stack", "cobol")],
+    [
+        ("repos", {"not-a-repo": "generic"}),
+        ("repos", {REPO: "cobol"}),
+        ("repos", {}),
+        ("bot_login", "bad login"),
+        ("author_email", "nope"),
+        ("maintainers", ("bad login",)),
+        ("model", "has space"),
+        ("provider", ""),
+        ("gateway", GatewaySpec(type="nope", url="http://gw:4000")),
+        ("gateway", GatewaySpec(type="omp-gateway", url="ftp://gw")),
+        ("gateway", GatewaySpec(type="omp-gateway", url="http://gw:4000", token_env="lower")),
+    ],
 )
-def test_rejects_invalid_inputs_before_writing(tmp_path: Path, field: str, value: str) -> None:
-    kwargs: dict[str, object] = {"repo": REPO, "bot_login": "acme-bot", "author_email": "bot@acme.dev", field: value}
+def test_rejects_invalid_inputs_before_writing(tmp_path: Path, field: str, value: object) -> None:
+    kwargs: dict[str, object] = {"repos": {REPO: "generic"}, "bot_login": "acme-bot", "author_email": "bot@acme.dev"}
+    kwargs[field] = value
 
     with pytest.raises(ValueError):
-        scaffold_project(target_dir=tmp_path, **kwargs)  # type: ignore[arg-type]
+        scaffold_project(ProjectSpec(**kwargs), target_dir=tmp_path)  # type: ignore[arg-type]
     assert list(tmp_path.iterdir()) == []
+
+
+def test_multiple_repos_get_their_own_stack_profiles(tmp_path: Path) -> None:
+    spec = ProjectSpec(
+        repos={"acme/engine": "rust-cargo", "acme/tools": "python-uv", "acme/cli": "rust-cargo"},
+        bot_login="acme-bot",
+        author_email="bot@acme.dev",
+        with_docker=True,
+    )
+    scaffold_project(spec, target_dir=tmp_path)
+
+    cfg = load_file_config(tmp_path / "robomp.toml")
+    assert cfg.configured_repos() == {"acme/engine", "acme/tools", "acme/cli"}
+    assert set(cfg.profiles) == {"rust-cargo", "python-uv"}
+
+    def gate_commands(repo: str) -> str:
+        profile = cfg.resolve_repo(repo)
+        return " ".join(" ".join(gate.command) for gate in profile.gates_for_stage("push"))
+
+    assert "clippy" in gate_commands("acme/engine")
+    assert "clippy" in gate_commands("acme/cli")
+    assert "ruff" in gate_commands("acme/tools")
+    assert "clippy" not in gate_commands("acme/tools")
+    compose = yaml.safe_load((tmp_path / "docker-compose.yml").read_text(encoding="utf-8"))
+    assert compose["services"]["robomp"]["image"] == "ghcr.io/stencil-hq/roboomp:dev"
+
+
+def test_gateway_maintainers_model_provider_land_in_config(tmp_path: Path) -> None:
+    _scaffold(
+        tmp_path,
+        maintainers=("@alice", "bob"),
+        model="openai/gpt-5",
+        provider="openai",
+        gateway=GatewaySpec(type="openai-compat", url="http://gw.internal:4000/v1", token_env="GW_TOKEN"),
+        with_docker=True,
+    )
+
+    cfg = load_file_config(tmp_path / "robomp.toml")
+    assert cfg.gateway is not None
+    assert (cfg.gateway.type, cfg.gateway.url, cfg.gateway.token_env) == (
+        "openai-compat",
+        "http://gw.internal:4000/v1",
+        "GW_TOKEN",
+    )
+    defaults = cfg.flat_env_defaults()
+    assert defaults["model"] == "openai/gpt-5"
+    assert defaults["provider"] == "openai"
+    assert "alice" in str(defaults["maintainer_logins_raw"])
+    assert "bob" in str(defaults["maintainer_logins_raw"])
+    assert "@" not in str(defaults["maintainer_logins_raw"])
+    env_lines = (tmp_path / ".env.example").read_text(encoding="utf-8").splitlines()
+    assert "GW_TOKEN=" in env_lines
+    assert "# ROBOMP_GATEWAY_TOKEN=" not in env_lines
+    compose = yaml.safe_load((tmp_path / "docker-compose.yml").read_text(encoding="utf-8"))
+    assert compose["services"]["robomp"]["environment"]["GW_TOKEN"] == "${GW_TOKEN:-}"
+
+
+def test_env_writes_private_filled_dotenv(tmp_path: Path) -> None:
+    written = _scaffold(
+        tmp_path,
+        env={"GITHUB_TOKEN": "ghp_abc", "ANTHROPIC_API_KEY": "sk-1", "EXTRA_THING": "two words"},
+    )
+
+    dotenv = tmp_path / ".env"
+    assert dotenv in written
+    assert dotenv.stat().st_mode & 0o777 == 0o600
+    lines = dotenv.read_text(encoding="utf-8").splitlines()
+    assert "GITHUB_TOKEN=ghp_abc" in lines
+    assert "GITHUB_TOKEN=" not in lines
+    assert "ANTHROPIC_API_KEY=sk-1" in lines
+    assert "# ANTHROPIC_API_KEY=" not in lines
+    assert "GITHUB_WEBHOOK_SECRET=" in lines
+    assert lines[lines.index("# --- Additional ---") + 1] == "EXTRA_THING='two words'"
+
+
+def test_env_rejects_newline_before_writing(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        _scaffold(tmp_path, env={"GITHUB_TOKEN": "a\nb"})
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_cli_init_configures_every_repo(tmp_path: Path) -> None:
+    result = CliRunner().invoke(
+        main,
+        [
+            "init",
+            "--dir",
+            str(tmp_path),
+            "--repo",
+            "a/b",
+            "--repo",
+            "c/d",
+            "--maintainer",
+            "alice",
+            "--model",
+            "openai/gpt-5",
+            "--stack",
+            "go",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    cfg = load_file_config(tmp_path / "robomp.toml")
+    assert cfg.configured_repos() == {"a/b", "c/d"}
+    assert {cfg.repos["a/b"].profile, cfg.repos["c/d"].profile} == {"go"}
+    assert cfg.flat_env_defaults()["model"] == "openai/gpt-5"

@@ -1,18 +1,21 @@
 """`robomp init`: scaffold a ready-to-check robomp project directory.
 
 Writes `robomp.toml` (bot identity, forge access mode, agent defaults, a
-commented `[gateway]` template, one stack profile layered on a
-`builtin:<stack>` preset, and one repo entry), a secrets-only `.env.example`,
-and optionally starter prompt fragments plus a `docker-compose.yml` that runs
-the prebuilt robomp image with the config mounted at `/config` (no
-Dockerfile). Nothing is written when any target file already exists unless
-`force=True`.
+`[gateway]` (real or a commented template), one stack profile per distinct
+stack layered on a `builtin:<stack>` preset, and one entry per repo), a
+secrets-only `.env.example`, optionally a filled-in `.env` (mode 0600),
+starter prompt fragments, and a `docker-compose.yml` that runs the prebuilt
+robomp image with the config mounted at `/config` (no Dockerfile). Nothing
+is written when any target file already exists unless `force=True`.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
@@ -23,8 +26,14 @@ _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _LOGIN_RE = re.compile(r"^@?[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$")
 _EMAIL_RE = re.compile(r"^[^@\s\"\\]+@[^@\s\"\\]+\.[^@\s\"\\]+$")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_ENV_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+_TOKEN_RE = re.compile(r"^[^\s\x00-\x1f\x7f]+$")
+_BARE_ENV_VALUE_RE = re.compile(r"^[A-Za-z0-9_./+=:@,-]*$")
+_URL_RE = re.compile(r"^https?://[^/\s]+\S*$")
 
-_DEFAULT_MODEL = "anthropic/claude-sonnet-4-6"
+DEFAULT_MODEL = "anthropic/claude-opus-5-5"
+GATEWAY_TYPES: tuple[str, ...] = ("omp-gateway", "openai-compat", "anthropic-compat")
+_DEFAULT_GATEWAY_TOKEN_ENV = "ROBOMP_GATEWAY_TOKEN"
 _PROXY_PORT = 8081
 _IMAGE = "ghcr.io/stencil-hq/roboomp"
 # Stacks whose builds commonly compile native code get the `dev` image (C
@@ -32,13 +41,44 @@ _IMAGE = "ghcr.io/stencil-hq/roboomp"
 _DEV_IMAGE_STACKS = frozenset({"rust-cargo"})
 
 
+@dataclass(slots=True, frozen=True)
+class GatewaySpec:
+    """`[gateway]` the scaffold renders uncommented."""
+
+    type: str
+    url: str
+    token_env: str | None = _DEFAULT_GATEWAY_TOKEN_ENV
+
+
+@dataclass(slots=True, frozen=True)
+class ProjectSpec:
+    """Everything `scaffold_project` renders."""
+
+    repos: Mapping[str, str]  # "owner/repo" -> stack preset, declaration order kept
+    bot_login: str
+    author_email: str
+    author_name: str | None = None
+    maintainers: tuple[str, ...] = ()
+    mode: Literal["direct", "proxy"] = "direct"
+    model: str = DEFAULT_MODEL
+    provider: str | None = None
+    gateway: GatewaySpec | None = None
+    with_docker: bool = False
+    with_prompts: bool = False
+
+    @property
+    def stacks(self) -> list[str]:
+        """Distinct stacks in first-seen order."""
+        return list(dict.fromkeys(self.repos.values()))
+
+
 def _q(value: str) -> str:
     """TOML basic string (JSON string escapes are a subset TOML accepts)."""
     return json.dumps(value, ensure_ascii=False)
 
 
-def _image_for(stack: str) -> str:
-    return f"{_IMAGE}:{'dev' if stack in _DEV_IMAGE_STACKS else 'latest'}"
+def _image_for(stacks: list[str]) -> str:
+    return f"{_IMAGE}:{'dev' if any(stack in _DEV_IMAGE_STACKS for stack in stacks) else 'latest'}"
 
 
 # ---------------------------------------------------------------------------
@@ -120,6 +160,27 @@ _GATEWAY_TEMPLATE = """\
 # token_env = "ROBOMP_GATEWAY_TOKEN"   # forwarded to agents by name; set it in .env
 """
 
+
+def _render_gateway(gateway: GatewaySpec | None) -> str:
+    if gateway is None:
+        return _GATEWAY_TEMPLATE
+    token_line = (
+        f"token_env = {_q(gateway.token_env)}   # forwarded to agents by name; set it in .env\n"
+        if gateway.token_env
+        else ""
+    )
+    return f"""\
+# ---------------------------------------------------------------------------
+# Model gateway: rendered into omp's models.yml at boot (`robomp provision`).
+# Agents reach models through it instead of calling providers directly.
+# ---------------------------------------------------------------------------
+
+[gateway]
+type = {_q(gateway.type)}
+url = {_q(gateway.url)}
+{token_line}"""
+
+
 # ---------------------------------------------------------------------------
 # Prompt fragment starters (`prompts/fragments/<name>.md`)
 # ---------------------------------------------------------------------------
@@ -164,24 +225,15 @@ delete this file to disable it. Replace the examples below.
 # ---------------------------------------------------------------------------
 
 
-def _render_config(
-    *,
-    repo: str,
-    bot_login: str,
-    author_email: str,
-    author_name: str | None,
-    stack: str,
-    mode: str,
-    with_docker: bool,
-    with_prompts: bool,
-) -> str:
+def _render_config(spec: ProjectSpec) -> str:
+    bot_login = spec.bot_login
     author_line = (
-        f"git_author_name = {_q(author_name)}"
-        if author_name
+        f"git_author_name = {_q(spec.author_name)}"
+        if spec.author_name
         else f'# git_author_name = "{bot_login.removesuffix("[bot]")}"'
     )
-    if mode == "proxy":
-        proxy_host = "gh-proxy" if with_docker else "127.0.0.1"
+    if spec.mode == "proxy":
+        proxy_host = "gh-proxy" if spec.with_docker else "127.0.0.1"
         github_mode = f"""\
 # "proxy": every GitHub call goes through gh-proxy (`python -m robomp.proxy serve`),
 # the only process that holds GITHUB_TOKEN. roboomp authenticates to it with
@@ -194,13 +246,24 @@ proxy_url = {_q(f"http://{proxy_host}:{_PROXY_PORT}")}"""
             '# Switch to "proxy" to keep the token in a separate gh-proxy process.\n'
             'mode = "direct"'
         )
+    maintainers_line = (
+        f"maintainers = [{', '.join(_q(login) for login in spec.maintainers)}]"
+        if spec.maintainers
+        else '# maintainers = ["alice", "bob"]'
+    )
+    provider_line = f"provider = {_q(spec.provider)}" if spec.provider else '# provider = "anthropic"'
     prompts_line = (
         '# Prompt overrides and fragments (prompts/fragments/<name>.md).\nprompts_dir = "./prompts"\n'
-        if with_prompts
+        if spec.with_prompts
         else '# prompts_dir = "./prompts"   # template overrides + prompts/fragments/<name>.md\n'
     )
+    stacks = spec.stacks
+    profiles = "\n".join(_render_profile(stack) for stack in stacks)
+    repos = "\n".join(
+        f"[repos.{_q(repo)}]\nprofile = {_q(stack)}\n{prompts_line}" for repo, stack in spec.repos.items()
+    )
     return f"""\
-# robomp configuration (generated by `robomp init`).
+# roboomp configuration (generated by roboomp).
 #
 # Policy layering, lowest -> highest precedence:
 #   top-level defaults <- env / .env <- [profiles.<name>] (and what it extends)
@@ -215,9 +278,9 @@ proxy_url = {_q(f"http://{proxy_host}:{_PROXY_PORT}")}"""
 login = {_q(bot_login)}
 # Commit identity for the bot's commits.
 {author_line}
-git_author_email = {_q(author_email)}
+git_author_email = {_q(spec.author_email)}
 # Logins allowed to steer the bot from issue comments.
-# maintainers = ["alice", "bob"]
+{maintainers_line}
 
 [github]
 {github_mode}
@@ -226,34 +289,32 @@ api_url = "https://api.github.com"
 web_url = "https://github.com"
 
 [agent]
-model = {_q(_DEFAULT_MODEL)}
+model = {_q(spec.model)}
 thinking = "high"   # off | low | medium | high | xhigh | max
-# provider = "anthropic"
+{provider_line}
 
 # [runtime]
 # max_concurrency = 8
 # task_timeout_seconds = 2400
 
-{_GATEWAY_TEMPLATE}
+{_render_gateway(spec.gateway)}
 # ---------------------------------------------------------------------------
-# Profile: reusable per-stack policy (toolchains, bootstrap, caches, gates, labels).
+# Profiles: reusable per-stack policy (toolchains, bootstrap, caches, gates, labels).
 # ---------------------------------------------------------------------------
 
-{_render_profile(stack)}
+{profiles}
 # Label taxonomy for triage (create the labels with `robomp labels sync`), e.g.:
-# [profiles.{stack}.triage]
+# [profiles.{stacks[0]}.triage]
 # area_labels = ["api", "cli", "docs"]
 
 # ---------------------------------------------------------------------------
 # Repositories the bot serves (also the repo allowlist).
 # ---------------------------------------------------------------------------
 
-[repos.{_q(repo)}]
-profile = {_q(stack)}
-{prompts_line}"""
+{repos}"""
 
 
-def _render_env(*, mode: str, with_docker: bool) -> str:
+def _render_env(*, mode: str, with_docker: bool, gateway_token_env: str | None) -> str:
     if mode == "proxy":
         if with_docker:
             token = """\
@@ -281,6 +342,20 @@ ROBOMP_GH_PROXY_HMAC_KEY=
 # issues and pull requests read/write.
 GITHUB_TOKEN=
 """
+    if gateway_token_env:
+        gateway = f"""\
+# --- Model gateway ---
+# Token for the model gateway ([gateway].token_env in robomp.toml).
+{gateway_token_env}=
+
+"""
+        optional_gateway = ""
+    else:
+        gateway = ""
+        optional_gateway = """\
+# Token for the model gateway, when robomp.toml sets [gateway].token_env.
+# ROBOMP_GATEWAY_TOKEN=
+"""
     return f"""\
 # roboomp secrets. Copy to .env and fill in: `cp .env.example .env`.
 # Everything that is not a secret belongs in robomp.toml.
@@ -291,10 +366,8 @@ GITHUB_TOKEN=
 # (e.g. `openssl rand -hex 32`).
 GITHUB_WEBHOOK_SECRET=
 
-# --- Optional ---
-# Token for the model gateway, when robomp.toml sets [gateway].token_env.
-# ROBOMP_GATEWAY_TOKEN=
-# Model provider keys, when the agent talks to providers directly.
+{gateway}# --- Optional ---
+{optional_gateway}# Model provider keys, when the agent talks to providers directly.
 # ANTHROPIC_API_KEY=
 # OPENAI_API_KEY=
 # Token for the dashboard's replay button (unset = replay disabled).
@@ -302,8 +375,8 @@ GITHUB_WEBHOOK_SECRET=
 """
 
 
-def _render_compose(*, stack: str, mode: str, with_prompts: bool) -> str:
-    image = _image_for(stack)
+def _render_compose(*, stacks: list[str], mode: str, with_prompts: bool, gateway_token_env: str | None) -> str:
+    image = _image_for(stacks)
     # Config files only, never `.`: .env sits next to them and must not become
     # readable inside the containers.
     config_mounts = "      - ./robomp.toml:/config/robomp.toml:ro\n"
@@ -316,6 +389,8 @@ def _render_compose(*, stack: str, mode: str, with_prompts: bool) -> str:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ROBOMP_REPLAY_TOKEN: ${ROBOMP_REPLAY_TOKEN:-}
 """
+    if gateway_token_env and gateway_token_env != _DEFAULT_GATEWAY_TOKEN_ENV:
+        common_env += f"      {gateway_token_env}: ${{{gateway_token_env}:-}}\n"
     robomp_tail = """\
     # Lets a [gateway] on the Docker host be reached as http://host.docker.internal:<port>.
     extra_hosts:
@@ -331,7 +406,7 @@ def _render_compose(*, stack: str, mode: str, with_prompts: bool) -> str:
       start_period: 10m
 """
     header = f"""\
-# robomp deployment (generated by `robomp init`). No Dockerfile: the prebuilt
+# roboomp deployment (generated by roboomp). No Dockerfile: the prebuilt
 # image ({image}) provisions the toolchains declared in robomp.toml at boot,
 # which is auto-discovered at /config/robomp.toml.
 #
@@ -424,63 +499,119 @@ volumes:
 # ---------------------------------------------------------------------------
 
 
-def _validate(*, repo: str, bot_login: str, author_email: str, author_name: str | None, stack: str, mode: str) -> None:
+def _validate_repo(repo: str, stack: str) -> None:
     if not _REPO_RE.match(repo) or any(part in {".", ".."} for part in repo.split("/")):
         raise ValueError(f"repo must look like 'owner/repo', got {repo!r}")
-    if not _LOGIN_RE.match(bot_login):
-        raise ValueError(f"bot login must be a GitHub login (letters, digits, '-'), got {bot_login!r}")
-    if not _EMAIL_RE.match(author_email) or _CONTROL_RE.search(author_email):
-        raise ValueError(f"author email must look like 'name@example.com', got {author_email!r}")
-    if author_name is not None and (not author_name.strip() or _CONTROL_RE.search(author_name)):
-        raise ValueError(f"author name must be a non-empty single line, got {author_name!r}")
     if stack not in STACK_PRESETS:
         raise ValueError(f"unknown stack {stack!r} (choose from: {', '.join(STACK_PRESETS)})")
-    if mode not in MODES:
-        raise ValueError(f"unknown mode {mode!r} (choose from: {', '.join(MODES)})")
+
+
+def _validate_login(what: str, login: str) -> None:
+    if not _LOGIN_RE.match(login):
+        raise ValueError(f"{what} must be a GitHub login (letters, digits, '-'), got {login!r}")
+
+
+def _validate_token(what: str, value: str) -> None:
+    if not _TOKEN_RE.match(value):
+        raise ValueError(f"{what} must be non-empty without whitespace or control characters, got {value!r}")
+
+
+def _validate(spec: ProjectSpec) -> None:
+    if not spec.repos:
+        raise ValueError("at least one repo is required")
+    for repo, stack in spec.repos.items():
+        _validate_repo(repo, stack)
+    _validate_login("bot login", spec.bot_login)
+    for login in spec.maintainers:
+        _validate_login("maintainer", login)
+    if not _EMAIL_RE.match(spec.author_email) or _CONTROL_RE.search(spec.author_email):
+        raise ValueError(f"author email must look like 'name@example.com', got {spec.author_email!r}")
+    if spec.author_name is not None and (not spec.author_name.strip() or _CONTROL_RE.search(spec.author_name)):
+        raise ValueError(f"author name must be a non-empty single line, got {spec.author_name!r}")
+    if spec.mode not in MODES:
+        raise ValueError(f"unknown mode {spec.mode!r} (choose from: {', '.join(MODES)})")
+    _validate_token("model", spec.model)
+    if spec.provider is not None:
+        _validate_token("provider", spec.provider)
+    gateway = spec.gateway
+    if gateway is not None:
+        if gateway.type not in GATEWAY_TYPES:
+            raise ValueError(f"unknown gateway type {gateway.type!r} (choose from: {', '.join(GATEWAY_TYPES)})")
+        if not _URL_RE.match(gateway.url):
+            raise ValueError(f"gateway url must be http(s)://host..., got {gateway.url!r}")
+        if gateway.token_env is not None and not _ENV_NAME_RE.match(gateway.token_env):
+            raise ValueError(f"gateway token_env must match {_ENV_NAME_RE.pattern}, got {gateway.token_env!r}")
+
+
+def _env_value(key: str, value: str) -> str:
+    if _BARE_ENV_VALUE_RE.match(value):
+        return value
+    if "'" in value or _CONTROL_RE.search(value):
+        raise ValueError(f"value for {key} must not contain quotes, newlines or control characters")
+    return f"'{value}'"
+
+
+def _render_dotenv(template: str, env: Mapping[str, str]) -> str:
+    """`.env.example` with the `KEY=` / `# KEY=` lines for keys in `env` filled in."""
+    rendered = {}
+    for key, value in env.items():
+        if not _ENV_NAME_RE.match(key):
+            raise ValueError(f"env name must match {_ENV_NAME_RE.pattern}, got {key!r}")
+        rendered[key] = _env_value(key, value)
+    seen: set[str] = set()
+    lines = []
+    for line in template.splitlines():
+        key = line.removeprefix("# ").removesuffix("=")
+        if line.endswith("=") and key in rendered and _ENV_NAME_RE.match(key):
+            line = f"{key}={rendered[key]}"
+            seen.add(key)
+        lines.append(line)
+    extra = [f"{key}={value}" for key, value in rendered.items() if key not in seen]
+    if extra:
+        lines += ["", "# --- Additional ---", *extra]
+    return "\n".join(lines) + "\n"
 
 
 def scaffold_project(
+    spec: ProjectSpec,
     *,
     target_dir: Path,
-    repo: str,
-    bot_login: str,
-    author_email: str,
-    author_name: str | None = None,
-    stack: str = "generic",
-    mode: Literal["direct", "proxy"] = "direct",
-    with_docker: bool = False,
-    with_prompts: bool = False,
+    env: Mapping[str, str] | None = None,
     force: bool = False,
 ) -> list[Path]:
     """Write the scaffold into `target_dir` and return the written paths.
 
-    Raises `ValueError` on invalid inputs and `FileExistsError` (before
-    writing anything) when a target file exists and `force` is false.
+    `env` additionally writes `.env` (mode 0600): `.env.example` with those
+    keys filled in, unknown keys appended. Raises `ValueError` on invalid
+    inputs and `FileExistsError` (before writing anything) when a target file
+    exists and `force` is false.
     """
-    _validate(
-        repo=repo, bot_login=bot_login, author_email=author_email, author_name=author_name, stack=stack, mode=mode
+    spec = replace(
+        spec,
+        repos=dict(spec.repos),
+        bot_login=spec.bot_login.removeprefix("@"),
+        author_name=spec.author_name.strip() if spec.author_name is not None else None,
+        maintainers=tuple(login.removeprefix("@") for login in spec.maintainers),
     )
-    bot_login = bot_login.removeprefix("@")
+    _validate(spec)
+    token_env = spec.gateway.token_env if spec.gateway else None
+    env_example = _render_env(mode=spec.mode, with_docker=spec.with_docker, gateway_token_env=token_env)
     files: dict[Path, str] = {
-        target_dir / "robomp.toml": _render_config(
-            repo=repo,
-            bot_login=bot_login,
-            author_email=author_email,
-            author_name=author_name.strip() if author_name else None,
-            stack=stack,
-            mode=mode,
-            with_docker=with_docker,
-            with_prompts=with_prompts,
-        ),
-        target_dir / ".env.example": _render_env(mode=mode, with_docker=with_docker),
+        target_dir / "robomp.toml": _render_config(spec),
+        target_dir / ".env.example": env_example,
     }
-    if with_prompts:
+    secret = target_dir / ".env"
+    if env is not None:
+        files[secret] = _render_dotenv(env_example, env)
+    if spec.with_prompts:
         fragments = target_dir / "prompts" / "fragments"
         files[fragments / "philosophy.md"] = _PHILOSOPHY
         files[fragments / "triage_rules.md"] = _TRIAGE_RULES
         files[fragments / "pr_review_rubric.md"] = _PR_REVIEW_RUBRIC
-    if with_docker:
-        files[target_dir / "docker-compose.yml"] = _render_compose(stack=stack, mode=mode, with_prompts=with_prompts)
+    if spec.with_docker:
+        files[target_dir / "docker-compose.yml"] = _render_compose(
+            stacks=spec.stacks, mode=spec.mode, with_prompts=spec.with_prompts, gateway_token_env=token_env
+        )
 
     for path in files:
         if path.is_dir() or (path.exists() and not force):
@@ -488,8 +619,22 @@ def scaffold_project(
 
     for path, content in files.items():
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
+        if path == secret:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(content)
+        else:
+            path.write_text(content, encoding="utf-8")
     return list(files)
 
 
-__all__ = ["MODES", "STACK_PRESETS", "scaffold_project"]
+__all__ = [
+    "DEFAULT_MODEL",
+    "GATEWAY_TYPES",
+    "MODES",
+    "STACK_PRESETS",
+    "GatewaySpec",
+    "ProjectSpec",
+    "scaffold_project",
+]

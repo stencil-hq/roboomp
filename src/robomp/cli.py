@@ -22,7 +22,7 @@ from robomp.db import INACTIVE_EVENT_STATES, Database, get_database
 from robomp.doctor import run_doctor
 from robomp.github_backend import GitHubBackend
 from robomp.host_tools import ReleaseToolContext, ToolBindings
-from robomp.init_cmd import STACK_PRESETS, scaffold_project
+from robomp.init_cmd import DEFAULT_MODEL, STACK_PRESETS, ProjectSpec, scaffold_project
 from robomp.labels_sync import sync_repo_labels
 from robomp.logging_config import configure_logging
 from robomp.manual_triage import (
@@ -37,6 +37,7 @@ from robomp.provision import provision_all
 from robomp.repo_config import FileConfig, GatewayConfig, ManifestSet, RepoProfile, load_file_config
 from robomp.sandbox import GitTransport, SandboxManager
 from robomp.server import _build_github_and_transport, create_app
+from robomp.setup_wizard import run_setup
 
 _DEFAULT_CONFIG_NAME = "robomp.toml"
 
@@ -63,11 +64,31 @@ def _config_paths() -> tuple[Path, ...]:
     return obj.get("config_paths", ()) if isinstance(obj, dict) else ()
 
 
+_SETUP_HINT = (
+    "Run `robomp setup` for a guided install, or `robomp init` to scaffold a robomp.toml.\n"
+    'With Docker: docker run --rm -it -v "$PWD:/work" -w /work --user "$(id -u):$(id -g)" '
+    "ghcr.io/stencil-hq/roboomp robomp setup"
+)
+
+
+def _missing_manifest_hint(paths: tuple[Path, ...]) -> str:
+    """Why no repo is served, and how to get a manifest: `robomp setup` for operators who have none."""
+    where = (
+        f"no repositories are configured in {', '.join(map(str, paths))}"
+        if paths
+        else "no robomp.toml found ($ROBOMP_CONFIG, ./robomp.toml, /config/robomp.toml, /config/*/robomp.toml)"
+    )
+    return f"{where}.\n{_SETUP_HINT}"
+
+
 def _settings_or_die() -> Settings:
+    paths = _config_paths()
     try:
-        return load_settings(*_config_paths())
+        return load_settings(*paths)
     except Exception as exc:
         click.echo(f"configuration error: {exc}", err=True)
+        if not paths:
+            click.echo(f"\n{_missing_manifest_hint(paths)}", err=True)
         sys.exit(2)
 
 
@@ -103,6 +124,8 @@ def main(ctx: click.Context, config_paths: tuple[Path, ...]) -> None:
 def serve() -> None:
     """Run the webhook receiver + worker pool."""
     cfg = _settings_or_die()
+    if not cfg.repo_allowlist:
+        raise click.ClickException(_missing_manifest_hint(_config_paths()))
     configure_logging(cfg.log_dir)
     cfg.ensure_paths()
     app = create_app(cfg)
@@ -506,7 +529,13 @@ def cleanup(issue_key: str) -> None:
     show_default=True,
     help="Directory to scaffold into (created if missing).",
 )
-@click.option("--repo", default="owner/repo", show_default=True, help="Repository the bot serves (owner/repo).")
+@click.option(
+    "--repo",
+    "repos",
+    multiple=True,
+    required=True,
+    help="Repository the bot serves (owner/repo); repeat for several.",
+)
 @click.option("--bot-login", default="my-bot", show_default=True, help="GitHub login the bot acts as.")
 @click.option("--email", default="bot@example.com", show_default=True, help="Git author email for bot commits.")
 @click.option("--author-name", default=None, help="Git author name for bot commits (default: the bot login).")
@@ -515,8 +544,10 @@ def cleanup(issue_key: str) -> None:
     type=click.Choice(STACK_PRESETS),
     default="generic",
     show_default=True,
-    help="Toolchain preset for the repo profile (bootstrap, caches, gates).",
+    help="Toolchain preset for every repo's profile (bootstrap, caches, gates).",
 )
+@click.option("--model", default=DEFAULT_MODEL, show_default=True, help="Default agent model.")
+@click.option("--maintainer", "maintainers", multiple=True, help="Login allowed to steer the bot; repeatable.")
 @click.option(
     "--mode",
     type=click.Choice(["direct", "proxy"]),
@@ -529,11 +560,13 @@ def cleanup(issue_key: str) -> None:
 @click.option("--force", is_flag=True, help="Overwrite existing files.")
 def init(
     target_dir: Path,
-    repo: str,
+    repos: tuple[str, ...],
     bot_login: str,
     email: str,
     author_name: str | None,
     stack: str,
+    model: str,
+    maintainers: tuple[str, ...],
     mode: str,
     with_docker: bool,
     with_prompts: bool,
@@ -541,18 +574,18 @@ def init(
 ) -> None:
     """Scaffold robomp.toml, .env.example and optional prompts / Docker files."""
     try:
-        written = scaffold_project(
-            target_dir=target_dir,
-            repo=repo,
+        spec = ProjectSpec(
+            repos=dict.fromkeys(repos, stack),
             bot_login=bot_login,
             author_email=email,
             author_name=author_name,
-            stack=stack,
+            maintainers=maintainers,
             mode="proxy" if mode == "proxy" else "direct",
+            model=model,
             with_docker=with_docker,
             with_prompts=with_prompts,
-            force=force,
         )
+        written = scaffold_project(spec, target_dir=target_dir, force=force)
     except ValueError as exc:
         raise click.UsageError(str(exc)) from exc
     except FileExistsError as exc:
@@ -576,6 +609,24 @@ def init(
             )
         steps += "  robomp serve"
     click.echo(f"\nNext steps:\n  {steps}")
+
+
+@main.command("setup")
+@click.option(
+    "--dir",
+    "target_dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=None,
+    help="Project directory (asked when omitted).",
+)
+def setup(target_dir: Path | None) -> None:
+    """Guided install: answer a few questions, get a configured (and started) roboomp.
+
+    Checks the bot token and repo access, detects each repo's stack, verifies
+    the model key or gateway, generates every secret into a 0600 .env, writes
+    robomp.toml (+ docker-compose.yml), then creates labels and webhooks.
+    """
+    run_setup(target_dir=target_dir, docker_bin=shutil.which("docker"))
 
 
 @main.group("config")

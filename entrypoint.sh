@@ -9,6 +9,15 @@
 # proxy role never runs omp, so it skips state-dir and agent provisioning.
 set -euo pipefail
 
+# `robomp setup` / `robomp init` only write a project into a bind mount: skip
+# slot users and provisioning so they also run as the invoking host user
+# (`docker run --user "$(id -u):$(id -g)" ...`) and leave host-owned files.
+case "${1:-} ${2:-} ${3:-} ${4:-}" in
+    "robomp setup "* | "robomp init "* | "python -m robomp setup"* | "python -m robomp init"*)
+        exec "$@"
+        ;;
+esac
+
 SLOT_GROUP="${ROBOMP_SLOT_GROUP:-omp}"
 SLOT_UID_BASE="${ROBOMP_SLOT_UID_BASE:-2001}"
 MAX_SLOTS="${ROBOMP_MAX_CONCURRENCY:-8}"

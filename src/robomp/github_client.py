@@ -86,6 +86,47 @@ class RepoInfo:
 
 
 @dataclass(slots=True, frozen=True)
+class UserInfo:
+    """The account a token authenticates as (`GET /user`)."""
+
+    login: str
+    id: int
+    name: str
+
+    @property
+    def noreply_email(self) -> str:
+        """GitHub's private commit address, attributed to this account."""
+        return f"{self.id}+{self.login}@users.noreply.github.com"
+
+
+@dataclass(slots=True, frozen=True)
+class RepoAccess:
+    """What the authenticated account may do on a repo (`robomp setup` gates on it)."""
+
+    full_name: str
+    default_branch: str
+    private: bool
+    can_push: bool
+    can_admin: bool
+
+
+@dataclass(slots=True, frozen=True)
+class HookInfo:
+    id: int
+    url: str
+    events: tuple[str, ...]
+    active: bool
+
+
+@dataclass(slots=True, frozen=True)
+class RepoInvitation:
+    """A pending collaborator invitation addressed to the authenticated account."""
+
+    id: int
+    repo: str
+
+
+@dataclass(slots=True, frozen=True)
 class PullRequestInfo:
     repo: str
     number: int
@@ -977,8 +1018,73 @@ class GitHubClient:
         )
 
     async def get_authenticated_login(self) -> str:
+        return (await self.get_authenticated_user()).login
+
+    async def get_authenticated_user(self) -> UserInfo:
         data = await self.request("GET", "/user")
-        return str(data["login"])
+        return UserInfo(login=str(data["login"]), id=int(data.get("id") or 0), name=str(data.get("name") or ""))
+
+    async def get_repo_access(self, repo: str) -> RepoAccess:
+        """Repo metadata plus the token's `push` / `admin` permissions on it."""
+        data = await self.request("GET", f"/repos/{repo}")
+        permissions = data.get("permissions") or {}
+        return RepoAccess(
+            full_name=str(data["full_name"]),
+            default_branch=str(data.get("default_branch") or ""),
+            private=bool(data.get("private", False)),
+            can_push=bool(permissions.get("push")),
+            can_admin=bool(permissions.get("admin")),
+        )
+
+    async def list_root_files(self, repo: str) -> frozenset[str]:
+        """Entry names (files and directories) at the default branch's root; empty for an empty repo."""
+        try:
+            data = await self.request("GET", f"/repos/{repo}/contents/")
+        except GitHubError as exc:
+            if exc.status == 404:
+                return frozenset()
+            raise
+        return frozenset(str(item["name"]) for item in data or [] if isinstance(item, Mapping) and item.get("name"))
+
+    async def list_repo_invitations(self) -> list[RepoInvitation]:
+        data = await self.request("GET", "/user/repository_invitations", params={"per_page": 100})
+        return [
+            RepoInvitation(id=int(item["id"]), repo=str((item.get("repository") or {}).get("full_name") or ""))
+            for item in data or []
+        ]
+
+    async def accept_repo_invitation(self, invitation_id: int) -> None:
+        await self.request("PATCH", f"/user/repository_invitations/{invitation_id}")
+
+    async def list_hooks(self, repo: str) -> list[HookInfo]:
+        """Repository webhooks (needs admin on the repo)."""
+        data = await self.request("GET", f"/repos/{repo}/hooks", params={"per_page": 100})
+        return [_hook_from_payload(item) for item in data or []]
+
+    async def upsert_hook(
+        self, repo: str, *, url: str, secret: str, events: tuple[str, ...], hook_id: int | None = None
+    ) -> HookInfo:
+        """Create a JSON webhook delivering `events` to `url`, or reconfigure `hook_id` to do so."""
+        body = {
+            "active": True,
+            "events": list(events),
+            "config": {"url": url, "content_type": "json", "secret": secret, "insecure_ssl": "0"},
+        }
+        if hook_id is None:
+            data = await self.request("POST", f"/repos/{repo}/hooks", json={"name": "web", **body})
+        else:
+            data = await self.request("PATCH", f"/repos/{repo}/hooks/{hook_id}", json=body)
+        return _hook_from_payload(data)
+
+
+def _hook_from_payload(data: Mapping[str, Any]) -> HookInfo:
+    config = data.get("config") or {}
+    return HookInfo(
+        id=int(data.get("id") or 0),
+        url=str(config.get("url") or ""),
+        events=tuple(str(event) for event in data.get("events") or ()),
+        active=bool(data.get("active", False)),
+    )
 
 
 def _workflow_run_from_payload(data: Mapping[str, Any]) -> WorkflowRunInfo:
@@ -1212,6 +1318,7 @@ __all__ = [
     "CommentInfo",
     "GitHubClient",
     "GitHubError",
+    "HookInfo",
     "IssueIndexEntry",
     "IssueInfo",
     "IssueSummary",
@@ -1220,8 +1327,11 @@ __all__ = [
     "PullRequestInfo",
     "PullRequestReviewInfo",
     "ReactionInfo",
+    "RepoAccess",
     "RepoInfo",
+    "RepoInvitation",
     "ReviewCommentInfo",
+    "UserInfo",
     "WorkflowJobInfo",
     "WorkflowRunInfo",
     "index_entry_from_issue_object",

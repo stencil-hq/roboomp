@@ -8,6 +8,26 @@ Self-hosted GitHub / Forgejo bot that triages issues, fixes bugs, reviews pull r
 - **Release sentinel** (opt-in, `[release] enabled = true`) — watches CI for release commits/tags, repairs failures and retags.
 
 Flow: webhook (HMAC-verified) → durable SQLite queue → async dispatcher → per-issue git worktree → `omp` RPC subprocess + audited host tools (the only surface allowed to mutate the forge).
+## Guided install (no manifest yet)
+
+```sh
+robomp setup
+# or, without installing anything but Docker:
+docker run --rm -it -v "$PWD:/work" -w /work --user "$(id -u):$(id -g)" ghcr.io/stencil-hq/roboomp robomp setup
+```
+
+The wizard asks for the bot account's token, the repositories, Docker or local, and a model key or gateway. It then:
+
+- derives the commit identity from the token and accepts the bot's pending repo invitations;
+- checks write access and detects each repo's stack (`bun.lock`, `Cargo.toml`, `go.mod`, `uv.lock` / `pyproject.toml`);
+- verifies the API key or gateway;
+- generates the webhook, replay and gh-proxy secrets into a `0600` `.env`;
+- writes `robomp.toml` and `docker-compose.yml`;
+- creates the triage labels and the repository webhooks;
+- with Docker on `PATH`, offers to run `docker compose up -d`.
+
+`robomp serve` started without any manifest exits with this hint.
+
 
 ## Quickstart: manifest-attached Docker distribution
 
@@ -265,6 +285,7 @@ Copy the example into `./config/` (or its `[profiles.*]` block into your `robomp
 
 | Command | Purpose |
 |---|---|
+| `robomp setup` | Guided install: checks access, writes config + `.env`, creates labels and webhooks |
 | `robomp init` | Scaffold config, `.env.example`, fragments, compose file |
 | `robomp config check [--json]` | Validate config and resolved per-repo profiles |
 | `robomp provision` | Install toolchains, render gateway `models.yml`, stage home files (run by `entrypoint.sh`) |
