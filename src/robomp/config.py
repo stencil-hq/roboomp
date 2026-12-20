@@ -283,6 +283,10 @@ class Settings(BaseSettings):
     # Server
     bind_host: str = Field("0.0.0.0", alias="ROBOMP_BIND_HOST")
     bind_port: int = Field(8080, alias="ROBOMP_BIND_PORT")
+    # Base URL the forge reaches robomp at (e.g. https://robomp.example.com).
+    # The console derives the webhook delivery URL (`<public_url>/webhook/github`)
+    # from it to check and repair repository webhooks. Unset: those checks skip.
+    public_url: str | None = Field(None, alias="ROBOMP_PUBLIC_URL")
 
     # Dev-only replay header value; if empty, /replay is disabled
     replay_token: SecretStr | None = Field(None, alias="ROBOMP_REPLAY_TOKEN")
@@ -416,6 +420,13 @@ class Settings(BaseSettings):
             inner = value.get_secret_value()  # type: ignore[attr-defined]
             if isinstance(inner, str) and not inner.strip():
                 return None
+        return value
+
+    @field_validator("public_url", mode="before")
+    @classmethod
+    def _blank_public_url(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
         return value
 
     @field_validator("gh_proxy_url", mode="before")
@@ -788,6 +799,10 @@ class _ProxyEnvLoader(BaseSettings):
     forge_api_url: str = Field("https://api.github.com", alias="ROBOMP_FORGE_API_URL")
     forge_web_url: str = Field("https://github.com", alias="ROBOMP_FORGE_WEB_URL")
     repo_allowlist_raw: str = Field("", alias="ROBOMP_REPO_ALLOWLIST")
+    # Optional: with both set, the proxy may create/repair repository webhooks,
+    # but only ones delivering to `<public_url>/webhook/github`.
+    public_url: str | None = Field(None, alias="ROBOMP_PUBLIC_URL")
+    github_webhook_secret: SecretStr | None = Field(None, alias="GITHUB_WEBHOOK_SECRET")
 
     @classmethod
     def settings_customise_sources(
@@ -847,7 +862,8 @@ def load_proxy_settings(*config_paths: Path) -> Settings:
         config_files=paths,
         repo_allowlist_raw=loader.repo_allowlist_raw,
         github_token=loader.github_token,
-        github_webhook_secret=SecretStr(""),
+        github_webhook_secret=loader.github_webhook_secret or SecretStr(""),
+        public_url=(loader.public_url or "").strip() or None,
         bot_login="gh-proxy",
         git_author_email="gh-proxy@invalid",
         gh_proxy_url=None,

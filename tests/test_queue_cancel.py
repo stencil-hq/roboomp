@@ -76,6 +76,7 @@ async def test_cancel_fires_hook_armed_by_worker(settings: Settings, db: Databas
     """A worker that armed a hook gets it invoked when cancel_event runs."""
     pool = _make_pool(settings, db)
     row = _row()
+    pool._attempts.add(row.delivery_id)  # noqa: SLF001 — the dispatcher claimed it
 
     fired = asyncio.Event()
 
@@ -117,9 +118,10 @@ async def test_cancel_before_arm_fires_immediately(settings: Settings, db: Datab
     """Cancelling before the worker arms must still terminate it on register."""
     pool = _make_pool(settings, db)
     row = _row("d2")
+    pool._attempts.add(row.delivery_id)  # noqa: SLF001 — claimed, worker not started yet
 
     # Cancel is requested before any worker has armed a hook.
-    assert await pool.cancel_event(row.delivery_id) is False
+    assert await pool.cancel_event(row.delivery_id) is True
     assert row.delivery_id in pool._cancelled  # noqa: SLF001
 
     # When the worker eventually registers, the hook must fire synchronously.
@@ -233,12 +235,39 @@ async def test_run_event_marks_failed_when_not_shutting_down(
 
 @pytest.mark.asyncio
 async def test_cancel_unknown_delivery_returns_false(settings: Settings, db: Database) -> None:
-    """Cancelling an unknown delivery is a no-op that returns False."""
+    """Cancelling a delivery with no attempt in progress records nothing."""
     pool = _make_pool(settings, db)
     assert await pool.cancel_event("never-existed") is False
-    # The set still records the request — a later register would fire — but
-    # since no worker is armed, the cancel is harmless.
-    assert "never-existed" in pool._cancelled  # noqa: SLF001
+    assert "never-existed" not in pool._cancelled  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_the_attempt_ended_does_not_cancel_the_retry(
+    settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancel losing the race with the attempt's end must not poison the next attempt."""
+    pool = _make_pool(settings, db)
+    db.record_event(
+        delivery_id="d-race",
+        event_type="issues",
+        repo="octo/widget",
+        issue_key="octo/widget#1",
+        payload={"action": "opened"},
+        state="running",
+    )
+    row = _row("d-race")
+
+    async def finishes(self: WorkerPool, r: EventRow, *, slot_uid: int | None = None) -> None:
+        return None
+
+    monkeypatch.setattr(WorkerPool, "_dispatch", finishes)
+    await pool._run_event(row)  # noqa: SLF001
+    assert await pool.cancel_event("d-race") is False
+
+    db.requeue_event("d-race")
+    await pool._run_event(row)  # noqa: SLF001 — the retry
+    stored = db.get_event("d-race")
+    assert stored is not None and stored.state == "done"
 
 
 @pytest.mark.asyncio

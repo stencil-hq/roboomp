@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import heapq
+import itertools
 import json
 import sqlite3
 import threading
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -56,9 +58,6 @@ CREATE TABLE IF NOT EXISTS events (
 
 CREATE INDEX IF NOT EXISTS events_state_received
   ON events(state, received_at);
-
-CREATE INDEX IF NOT EXISTS events_issue_state
-  ON events(issue_key, state);
 
 -- Newest-first event listings (dashboard `recent_events`): without it SQLite
 -- scans and sorts every row, payloads included.
@@ -219,6 +218,152 @@ class EventRow:
 
 
 @dataclass(slots=True, frozen=True)
+class RunRecord:
+    """One event as the console lists it: the row's own columns, a few payload
+    fields SQLite extracted, and the state of the issue it belongs to."""
+
+    rowid: int
+    delivery_id: str
+    event_type: str
+    repo: str | None
+    issue_key: str | None
+    received_at: str
+    state: EventState
+    attempts: int
+    started_at: str | None
+    finished_at: str | None
+    model: str | None
+    priority: int
+    error_head: str | None
+    """The first `_ERROR_HEAD_CHARS` characters of `last_error`."""
+    action: str | None
+    title: str | None
+    html_url: str | None
+    author: str | None
+    on_pull_request: bool
+    """An `issue_comment` posted on a pull request (`issue.pull_request` present, as dispatch decides)."""
+    release_message: str | None
+    """`workflow_run.head_commit.message`: names the release tag of a release-CI run."""
+    issue_state: str | None
+    classification: str | None
+    pr_number: int | None
+
+
+@dataclass(slots=True, frozen=True)
+class IndexItemRow:
+    """One `issue_index` row as the console's repo item list shows it (no body)."""
+
+    number: int
+    is_pr: bool
+    title: str
+    author: str
+    labels: tuple[str, ...]
+    state: str
+    state_reason: str
+    html_url: str
+    updated_at: str
+
+
+@dataclass(slots=True, frozen=True)
+class RepoStats:
+    """Per-repo console figures from the local issue index and the event log."""
+
+    open_issues: int
+    open_prs: int
+    handled: int
+    """Open items robomp has an issue row or a non-skipped run for."""
+    last_activity_at: str | None
+    index_synced_at: str | None
+
+
+@dataclass(slots=True, frozen=True)
+class ToolCallRow:
+    id: int
+    tool: str
+    args: Any
+    result: Any
+    error: str | None
+    ts: str
+
+
+_ERROR_HEAD_CHARS = 2000
+
+# Payload fields the console shows, pulled in ONE `json_extract` call (one JSON
+# parse) per output row. Order matters: `_run_record` unpacks by position.
+_RUN_META_PATHS = (
+    "$.action",
+    "$.issue.title",
+    "$.pull_request.title",
+    "$.workflow_run.display_title",
+    "$.issue.html_url",
+    "$.pull_request.html_url",
+    "$.workflow_run.html_url",
+    "$.comment.user.login",
+    "$.review.user.login",
+    "$.sender.login",
+    "$.issue.user.login",
+    "$.pull_request.user.login",
+    "$.workflow_run.head_commit.message",
+)
+_RUN_SELECT = f"""
+    SELECT e.rowid AS rid, e.delivery_id, e.event_type, e.repo, e.issue_key, e.received_at, e.state,
+           e.attempts, e.started_at, e.finished_at, e.model, e.priority,
+           substr(e.last_error, 1, {_ERROR_HEAD_CHARS}) AS error_head,
+           json_extract(e.payload_json, {", ".join(f"'{path}'" for path in _RUN_META_PATHS)}) AS meta,
+           json_type(e.payload_json, '$.issue.pull_request') IS NOT NULL AS on_pr,
+           i.state AS issue_state, i.classification, i.pr_number
+    FROM events AS e LEFT JOIN issues AS i ON i.key = e.issue_key COLLATE NOCASE
+"""
+
+
+def _first_str(*values: Any) -> str | None:
+    return next((value for value in values if isinstance(value, str) and value), None)
+
+
+def _run_record(row: sqlite3.Row) -> RunRecord:
+    meta = json.loads(row["meta"]) if row["meta"] else [None] * len(_RUN_META_PATHS)
+    (
+        action,
+        issue_title,
+        pr_title,
+        run_title,
+        issue_url,
+        pr_url,
+        run_url,
+        comment_login,
+        review_login,
+        sender_login,
+        issue_login,
+        pr_login,
+        release_message,
+    ) = meta
+    return RunRecord(
+        rowid=int(row["rid"]),
+        delivery_id=row["delivery_id"],
+        event_type=row["event_type"],
+        repo=row["repo"],
+        issue_key=row["issue_key"],
+        received_at=row["received_at"],
+        state=row["state"],
+        attempts=int(row["attempts"]),
+        started_at=row["started_at"],
+        finished_at=row["finished_at"],
+        model=row["model"],
+        priority=int(row["priority"]),
+        error_head=row["error_head"],
+        action=_first_str(action),
+        title=_first_str(issue_title, pr_title, run_title),
+        html_url=_first_str(issue_url, pr_url, run_url),
+        author=_first_str(comment_login, review_login, sender_login, issue_login, pr_login),
+        on_pull_request=bool(row["on_pr"]),
+        release_message=_first_str(release_message),
+        issue_state=row["issue_state"],
+        classification=row["classification"],
+        pr_number=int(row["pr_number"]) if row["pr_number"] is not None else None,
+    )
+
+
+@dataclass(slots=True, frozen=True)
 class IssueRow:
     key: str
     repo: str
@@ -367,6 +512,27 @@ class Database:
             # Older versions could leave either kind of interruption running.
             # Give those deliveries one immediate resume to preserve upgrades.
             self._conn.execute("UPDATE events SET resume_on_start=1 WHERE state='running'")
+        if "priority" not in event_cols:
+            self._conn.execute("ALTER TABLE events ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+        # Console indexes. Every console list/count must stay index-backed: the
+        # events table holds hundreds of thousands of rows whose payloads spill
+        # into overflow pages, so even reading a column stored after
+        # `payload_json` for each row of a full scan costs gigabytes of I/O.
+        # Issue keys and repos keep GitHub's `full_name` casing, so lookups by
+        # them compare NOCASE (`events_issue_nocase` supersedes the old
+        # case-sensitive (issue_key, state)).
+        for statement in (
+            "DROP INDEX IF EXISTS events_issue_state",
+            "DROP INDEX IF EXISTS events_issue_state_received",
+            "CREATE INDEX IF NOT EXISTS events_issue_nocase ON events(issue_key COLLATE NOCASE, state, received_at)",
+            "CREATE INDEX IF NOT EXISTS issues_key_nocase ON issues(key COLLATE NOCASE)",
+            "CREATE INDEX IF NOT EXISTS tool_calls_issue_nocase ON tool_calls(issue_key COLLATE NOCASE, tool)",
+            "CREATE INDEX IF NOT EXISTS events_claim ON events(state, priority DESC, received_at)",
+            "CREATE INDEX IF NOT EXISTS events_state_finished ON events(state, finished_at)",
+            "CREATE INDEX IF NOT EXISTS events_repo_state_received ON events(repo COLLATE NOCASE, state, received_at)",
+            "CREATE INDEX IF NOT EXISTS issue_index_repo_state ON issue_index(repo, state, is_pr, updated_at)",
+        ):
+            self._conn.execute(statement)
 
     def close(self) -> None:
         with self._lock:
@@ -449,10 +615,10 @@ class Database:
                       SELECT 1
                       FROM events AS running
                       WHERE running.state = 'running'
-                        AND running.issue_key = queued.issue_key
+                        AND running.issue_key = queued.issue_key COLLATE NOCASE
                     )
                   )
-                ORDER BY queued.received_at
+                ORDER BY queued.priority DESC, queued.received_at
                 LIMIT 1
                 """.replace("{repo_filter}", repo_filter),
                 (now, *excluded),
@@ -613,7 +779,7 @@ class Database:
                 SELECT delivery_id, event_type, repo, issue_key, payload_json, received_at,
                        state, attempts, last_error
                 FROM events
-                WHERE issue_key = ?
+                WHERE issue_key = ? COLLATE NOCASE
                   {state_filter}
                 ORDER BY received_at DESC, rowid DESC
                 LIMIT 1
@@ -623,118 +789,6 @@ class Database:
         if row is None:
             return None
         return _event_row_from_db_row(row)
-
-    def latest_events_for_issues(
-        self,
-        keys: Iterable[str],
-        *,
-        include_skipped: bool = False,
-    ) -> dict[str, EventRow]:
-        """Return newest event rows keyed by issue key for a bounded issue set."""
-        unique = tuple({k for k in keys if k})
-        if not unique:
-            return {}
-        state_filter = "" if include_skipped else "AND state <> 'skipped'"
-        out: dict[str, EventRow] = {}
-        with self._lock:
-            for start in range(0, len(unique), 500):
-                batch = unique[start : start + 500]
-                placeholders = ",".join("?" * len(batch))
-                rows = self._conn.execute(
-                    f"""
-                    SELECT delivery_id, event_type, repo, issue_key, payload_json, received_at,
-                           state, attempts, last_error
-                    FROM events
-                    WHERE issue_key IN ({placeholders})
-                      {state_filter}
-                    ORDER BY issue_key ASC, received_at DESC, rowid DESC
-                    """,
-                    batch,
-                ).fetchall()
-                for row in rows:
-                    issue = row["issue_key"]
-                    if issue not in out:
-                        out[issue] = _event_row_from_db_row(row)
-        return out
-
-    def event_state_counts(self) -> dict[str, int]:
-        """Return current row counts per event state, including states with zero rows."""
-        with self._lock:
-            rows = self._conn.execute("SELECT state, COUNT(*) AS n FROM events GROUP BY state").fetchall()
-        counts: dict[str, int] = dict.fromkeys(("queued", "running", "done", "failed", "skipped"), 0)
-        for row in rows:
-            counts[row["state"]] = int(row["n"])
-        return counts
-
-    def latest_issue_event_state_counts(self) -> dict[str, int]:
-        """Count each issue by its newest non-skipped event state.
-
-        This is the dashboard's "current issue event" view: a later successful
-        run clears an older failure for that issue, and ignored webhook noise
-        does not make a failed issue look skipped.
-        """
-        counts: dict[str, int] = dict.fromkeys(("queued", "running", "done", "failed", "skipped"), 0)
-        seen: set[str] = set()
-        with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT issue_key, state
-                FROM events
-                WHERE issue_key IS NOT NULL
-                  AND state <> 'skipped'
-                ORDER BY issue_key ASC, received_at DESC, rowid DESC
-                """
-            ).fetchall()
-        for row in rows:
-            key = row["issue_key"]
-            if key in seen:
-                continue
-            seen.add(key)
-            counts[row["state"]] += 1
-        return counts
-
-    def list_running_events(self) -> list[dict[str, Any]]:
-        """Snapshot of currently-running events.
-
-        Returns elapsed-time inputs (`started_at`) plus per-run telemetry:
-        - `model`: the omp model the worker picked for this run, set after
-          `pick_model()` so it reflects the actual pool selection.
-        - `last_tool` / `last_tool_ts`: the most recent host-tool call audited
-          on the same `issue_key` since `started_at`. Scoping by start time
-          prevents stale entries from a prior run on the same issue leaking
-          into the dashboard before this run has emitted any tool calls.
-        """
-        with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT e.delivery_id, e.event_type, e.repo, e.issue_key, e.received_at,
-                       e.started_at, e.attempts, e.model,
-                       (SELECT tool FROM tool_calls
-                          WHERE issue_key = e.issue_key AND ts >= e.started_at
-                          ORDER BY ts DESC LIMIT 1) AS last_tool,
-                       (SELECT ts FROM tool_calls
-                          WHERE issue_key = e.issue_key AND ts >= e.started_at
-                          ORDER BY ts DESC LIMIT 1) AS last_tool_ts
-                FROM events e
-                WHERE e.state = 'running'
-                ORDER BY COALESCE(e.started_at, e.received_at)
-                """
-            ).fetchall()
-        return [
-            {
-                "delivery_id": r["delivery_id"],
-                "event_type": r["event_type"],
-                "repo": r["repo"],
-                "issue_key": r["issue_key"],
-                "received_at": r["received_at"],
-                "started_at": r["started_at"],
-                "attempts": int(r["attempts"]),
-                "model": r["model"],
-                "last_tool": r["last_tool"],
-                "last_tool_ts": r["last_tool_ts"],
-            }
-            for r in rows
-        ]
 
     def get_event(self, delivery_id: str) -> EventRow | None:
         with self._lock:
@@ -767,7 +821,7 @@ class Database:
                 """
                 SELECT payload_json
                 FROM events
-                WHERE issue_key = ?
+                WHERE issue_key = ? COLLATE NOCASE
                   AND state <> 'skipped'
                 ORDER BY received_at DESC
                 """,
@@ -788,6 +842,9 @@ class Database:
     ) -> bool:
         """Move an event back to queued without clobbering last_error.
 
+        The previous attempt's `started_at` / `finished_at` are cleared: a
+        queued event has no attempt window until it is claimed again.
+
         Returns True only when a row was actually transitioned. `from_states`
         restricts which current states may be requeued; callers use this to
         keep public retries from mutating queued/running rows while preserving
@@ -796,7 +853,8 @@ class Database:
         with self._lock:
             if from_states is None:
                 cur = self._conn.execute(
-                    "UPDATE events SET state='queued', available_at=NULL WHERE delivery_id=?",
+                    "UPDATE events SET state='queued', available_at=NULL, started_at=NULL, finished_at=NULL "
+                    "WHERE delivery_id=?",
                     (delivery_id,),
                 )
             elif not from_states:
@@ -804,7 +862,8 @@ class Database:
             else:
                 placeholders = ",".join("?" for _ in from_states)
                 cur = self._conn.execute(
-                    f"UPDATE events SET state='queued', available_at=NULL WHERE delivery_id=? AND state IN ({placeholders})",
+                    "UPDATE events SET state='queued', available_at=NULL, started_at=NULL, finished_at=NULL "
+                    f"WHERE delivery_id=? AND state IN ({placeholders})",
                     (delivery_id, *from_states),
                 )
             return cur.rowcount > 0
@@ -826,6 +885,468 @@ class Database:
                 (error, _utc_after(delay_seconds), delivery_id),
             )
             return cur.rowcount > 0
+
+    # ---- console ----
+    # Every query below is index-backed: either an index-only walk, a
+    # LIMIT-bounded walk, or a lookup by rowid. Lists run in two phases: pick
+    # rowids from an index, then load (and `json_extract`) only those rows, so
+    # no sorter ever drags payloads along.
+
+    def _merged_positions(
+        self, sql: str, param_sets: Iterable[tuple[Any, ...]], *, limit: int
+    ) -> list[tuple[str, int]]:
+        """Run `sql` (yielding `(sort_key, rowid)` newest first, `LIMIT ?` last) per param set; merge newest first.
+
+        The lock is taken per statement, so webhook writes interleave.
+        """
+        streams = []
+        for params in param_sets:
+            with self._lock:
+                rows = self._conn.execute(sql, (*params, limit)).fetchall()
+            streams.append([(row[0], int(row[1])) for row in rows])
+        return list(itertools.islice(heapq.merge(*streams, reverse=True), limit))
+
+    def run_positions(
+        self,
+        *,
+        states: Sequence[EventState],
+        repo: str | None = None,
+        issue_key: str | None = None,
+        before: tuple[str, int] | None = None,
+        limit: int,
+    ) -> list[tuple[str, int]]:
+        """`(received_at, rowid)` of matching events, newest first.
+
+        One LIMIT-bounded index-only walk per state over `(state, received_at)`,
+        `(repo, state, received_at)` or `(issue_key, state, received_at)`,
+        merged here. `before` is an exclusive `(received_at, rowid)` bound.
+        Repo and issue key compare case-insensitively.
+        """
+        if limit <= 0 or not states:
+            return []
+        clauses = ["state = ?"]
+        params: list[Any] = []
+        if repo is not None:
+            clauses.append("repo = ? COLLATE NOCASE")
+            params.append(repo)
+        if issue_key is not None:
+            clauses.append("issue_key = ? COLLATE NOCASE")
+            params.append(issue_key)
+        if before is not None:
+            clauses.append("(received_at, rowid) < (?, ?)")
+            params.extend(before)
+        sql = (
+            f"SELECT received_at, rowid FROM events WHERE {' AND '.join(clauses)} "
+            "ORDER BY received_at DESC, rowid DESC LIMIT ?"
+        )
+        return self._merged_positions(sql, ((state, *params) for state in states), limit=limit)
+
+    def run_heads(self, rowids: Sequence[int]) -> dict[int, tuple[str, str]]:
+        """`rowid -> (delivery_id, event_type)`: columns stored before the payload, so cheap per row."""
+        out: dict[int, tuple[str, str]] = {}
+        for start in range(0, len(rowids), 500):
+            batch = tuple(rowids[start : start + 500])
+            with self._lock:
+                rows = self._conn.execute(
+                    f"SELECT rowid, delivery_id, event_type FROM events WHERE rowid IN ({','.join('?' * len(batch))})",
+                    batch,
+                ).fetchall()
+            out.update((int(row[0]), (row[1], row[2])) for row in rows)
+        return out
+
+    def delivery_prefix_rowids(self, prefix: str, *, limit: int) -> list[int]:
+        """Rowids of events whose delivery id starts with `prefix` (a primary-key range walk)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT rowid FROM events WHERE delivery_id >= ? AND delivery_id < ? ORDER BY delivery_id LIMIT ?",
+                (prefix, prefix + "\U0010ffff", limit),
+            ).fetchall()
+        return [int(row[0]) for row in rows]
+
+    def run_sort_keys(self, rowids: Sequence[int]) -> list[tuple[str, int, EventState, str | None]]:
+        """`(received_at, rowid, state, repo)` of the given (few) events."""
+        out: list[tuple[str, int, EventState, str | None]] = []
+        for start in range(0, len(rowids), 500):
+            batch = tuple(rowids[start : start + 500])
+            with self._lock:
+                rows = self._conn.execute(
+                    f"SELECT received_at, rowid, state, repo FROM events WHERE rowid IN ({','.join('?' * len(batch))})",
+                    batch,
+                ).fetchall()
+            out.extend((row[0], int(row[1]), row[2], row[3]) for row in rows)
+        return out
+
+    def run_records(self, rowids: Sequence[int]) -> list[RunRecord]:
+        """Load console rows by rowid, in the order given."""
+        if not rowids:
+            return []
+        by_id: dict[int, RunRecord] = {}
+        with self._lock:
+            for start in range(0, len(rowids), 500):
+                batch = rowids[start : start + 500]
+                rows = self._conn.execute(
+                    f"{_RUN_SELECT} WHERE e.rowid IN ({','.join('?' * len(batch))})", tuple(batch)
+                ).fetchall()
+                by_id.update((int(row["rid"]), _run_record(row)) for row in rows)
+        return [by_id[rowid] for rowid in rowids if rowid in by_id]
+
+    def run_record(self, delivery_id: str) -> RunRecord | None:
+        with self._lock:
+            row = self._conn.execute(f"{_RUN_SELECT} WHERE e.delivery_id = ?", (delivery_id,)).fetchone()
+        return _run_record(row) if row is not None else None
+
+    def run_state(self, delivery_id: str) -> tuple[EventState, str | None, str | None] | None:
+        """`(state, started_at, finished_at)` of one event."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT state, started_at, finished_at FROM events WHERE delivery_id = ?", (delivery_id,)
+            ).fetchone()
+        return None if row is None else (row["state"], row["started_at"], row["finished_at"])
+
+    def event_last_error(self, delivery_id: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute("SELECT last_error FROM events WHERE delivery_id = ?", (delivery_id,)).fetchone()
+        return None if row is None else row["last_error"]
+
+    def queued_claim_order(self) -> list[tuple[int, str | None]]:
+        """`(rowid, repo)` of every queued event in claim order (priority, then age)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT rowid, repo FROM events WHERE state = 'queued' ORDER BY priority DESC, received_at, rowid"
+            ).fetchall()
+        return [(int(row[0]), row[1]) for row in rows]
+
+    def console_counts(self, since: str) -> dict[str, int]:
+        """Queued / running now, plus done / failed (by `finished_at`) and skipped (by `received_at`) since `since`."""
+        with self._lock:
+            active = dict(
+                self._conn.execute(
+                    "SELECT state, COUNT(*) FROM events WHERE state IN ('queued', 'running') GROUP BY state"
+                ).fetchall()
+            )
+            finished = dict(
+                self._conn.execute(
+                    "SELECT state, COUNT(*) FROM events "
+                    "WHERE state IN ('done', 'failed') AND finished_at >= ? GROUP BY state",
+                    (since,),
+                ).fetchall()
+            )
+            skipped = self._conn.execute(
+                "SELECT COUNT(*) FROM events WHERE state = 'skipped' AND received_at >= ?", (since,)
+            ).fetchone()[0]
+        return {
+            "queued": int(active.get("queued", 0)),
+            "running": int(active.get("running", 0)),
+            "done_24h": int(finished.get("done", 0)),
+            "failed_24h": int(finished.get("failed", 0)),
+            "skipped_24h": int(skipped),
+        }
+
+    def finished_by_hour(self, since: str) -> list[tuple[str, str, int]]:
+        """`(hour prefix 'YYYY-MM-DDTHH', state, count)` of done / failed events finished since `since`."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT substr(finished_at, 1, 13) AS hour, state, COUNT(*) FROM events "
+                "WHERE state IN ('done', 'failed') AND finished_at >= ? GROUP BY hour, state",
+                (since,),
+            ).fetchall()
+        return [(row[0], row[1], int(row[2])) for row in rows]
+
+    def active_counts_by_repo(self) -> list[tuple[str | None, EventState, int]]:
+        """`(repo, state, count)` of queued and running events."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT repo, state, COUNT(*) FROM events WHERE state IN ('queued', 'running') GROUP BY repo, state"
+            ).fetchall()
+        return [(row[0], row[1], int(row[2])) for row in rows]
+
+    def finished_counts_by_repo(self, since: str) -> list[tuple[str | None, EventState, int]]:
+        """`(repo, state, count)` of done / failed events finished since `since`."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT repo, state, COUNT(*) FROM events "
+                "WHERE state IN ('done', 'failed') AND finished_at >= ? GROUP BY repo, state",
+                (since,),
+            ).fetchall()
+        return [(row[0], row[1], int(row[2])) for row in rows]
+
+    def repo_stats(self, repos: Sequence[str]) -> dict[str, RepoStats]:
+        """Index and activity figures for several (lower-case) repos in a fixed number of statements.
+
+        `last_activity_at` is one min/max index seek per repo and non-skipped
+        state; issue and event keys compare case-insensitively.
+        """
+        keys = sorted({repo.lower() for repo in repos})
+        if not keys:
+            return {}
+        marks = ",".join("?" * len(keys))
+        seeks = " UNION ALL ".join(
+            f"SELECT ? AS r, MAX(received_at) AS at FROM events WHERE repo = ? COLLATE NOCASE AND state = '{state}'"
+            for _ in keys
+            for state in ("queued", "running", "done", "failed")
+        )
+        seek_params = [value for repo in keys for _ in range(4) for value in (repo, repo)]
+        with self._lock:
+            open_rows = self._conn.execute(
+                f"SELECT repo, is_pr, COUNT(*) FROM issue_index WHERE repo IN ({marks}) AND state = 'open' "
+                "GROUP BY repo, is_pr",
+                keys,
+            ).fetchall()
+        with self._lock:
+            handled_rows = self._conn.execute(
+                f"""
+                SELECT x.repo, COUNT(*) FROM issue_index AS x
+                WHERE x.repo IN ({marks}) AND x.state = 'open'
+                  AND (
+                    EXISTS (SELECT 1 FROM issues WHERE key = x.repo || '#' || x.number COLLATE NOCASE)
+                    OR EXISTS (
+                      SELECT 1 FROM events
+                      WHERE issue_key = x.repo || '#' || x.number COLLATE NOCASE
+                        AND state IN ('queued', 'running', 'done', 'failed')
+                    )
+                  )
+                GROUP BY x.repo
+                """,
+                keys,
+            ).fetchall()
+        with self._lock:
+            activity_rows = self._conn.execute(f"SELECT r, MAX(at) FROM ({seeks}) GROUP BY r", seek_params).fetchall()
+        with self._lock:
+            synced_rows = self._conn.execute(
+                f"SELECT repo, last_synced FROM issue_index_sync WHERE repo IN ({marks})", keys
+            ).fetchall()
+        open_counts: dict[tuple[str, int], int] = {(row[0], int(row[1])): int(row[2]) for row in open_rows}
+        handled = {row[0]: int(row[1]) for row in handled_rows}
+        activity = {row[0]: row[1] for row in activity_rows}
+        synced = {row[0]: row[1] for row in synced_rows}
+        return {
+            repo: RepoStats(
+                open_issues=open_counts.get((repo, 0), 0),
+                open_prs=open_counts.get((repo, 1), 0),
+                handled=handled.get(repo, 0),
+                last_activity_at=activity.get(repo),
+                index_synced_at=synced.get(repo),
+            )
+            for repo in keys
+        }
+
+    def recent_failure_rowids(self, since: str, *, limit: int) -> list[int]:
+        """Newest failed events finished since `since` whose issue is not merged / closed / abandoned."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT e.rowid FROM events AS e LEFT JOIN issues AS i ON i.key = e.issue_key COLLATE NOCASE
+                WHERE e.state = 'failed' AND e.finished_at >= ?
+                  AND (i.state IS NULL OR i.state NOT IN ('merged', 'closed', 'abandoned'))
+                ORDER BY e.finished_at DESC
+                LIMIT ?
+                """,
+                (since, limit),
+            ).fetchall()
+        return [int(row[0]) for row in rows]
+
+    def _latest_by_key(self, keys: Iterable[str], column: str) -> dict[str, Any]:
+        """`lower(issue_key) -> column` of each key's newest non-skipped event (covering index seeks)."""
+        unique = tuple(dict.fromkeys(key.lower() for key in keys if key))
+        out: dict[str, Any] = {}
+        for start in range(0, len(unique), 200):
+            batch = unique[start : start + 200]
+            with self._lock:
+                rows = self._conn.execute(
+                    f"""
+                    SELECT lower(issue_key) AS k, {column}, MAX(received_at)
+                    FROM events
+                    WHERE issue_key COLLATE NOCASE IN ({",".join("?" * len(batch))})
+                      AND state IN ('queued', 'running', 'done', 'failed')
+                    GROUP BY k
+                    """,
+                    batch,
+                ).fetchall()
+            out.update((row[0], row[1]) for row in rows)
+        return out
+
+    def latest_run_rowids(self, keys: Iterable[str]) -> dict[str, int]:
+        """`lower(issue_key) -> rowid` of each issue's newest non-skipped event."""
+        return {key: int(rowid) for key, rowid in self._latest_by_key(keys, "rowid").items()}
+
+    def latest_run_states(self, keys: Iterable[str]) -> dict[str, EventState]:
+        """`lower(issue_key) -> state` of each issue's newest non-skipped event; never reads payloads."""
+        return self._latest_by_key(keys, "state")
+
+    def successful_tool_call_keys(self, keys: Iterable[str], tool: str) -> set[str]:
+        """The (lower-case) issue keys with an error-free audited `tool` call."""
+        unique = tuple(dict.fromkeys(key.lower() for key in keys if key))
+        out: set[str] = set()
+        for start in range(0, len(unique), 500):
+            batch = unique[start : start + 500]
+            with self._lock:
+                rows = self._conn.execute(
+                    f"SELECT DISTINCT lower(issue_key) FROM tool_calls "
+                    f"WHERE issue_key COLLATE NOCASE IN ({','.join('?' * len(batch))}) "
+                    "AND tool = ? AND error IS NULL",
+                    (*batch, tool),
+                ).fetchall()
+            out.update(row[0] for row in rows)
+        return out
+
+    def promote_queued_event(
+        self, delivery_id: str, *, lane_repos: Collection[str] | None, other_lane_repos: Collection[str]
+    ) -> int | None:
+        """Raise a queued event's priority above every other queued event of its lane.
+
+        The lane is `lane_repos` (lower-case); None means the shared pool:
+        repo-less events and repos outside `other_lane_repos`. Returns the new
+        priority, or None when the event is not queued.
+        """
+        if lane_repos is not None:
+            members = sorted({repo.lower() for repo in lane_repos})
+            lane_filter = f"lower(repo) IN ({','.join('?' * len(members))})" if members else "0"
+            params: tuple[Any, ...] = tuple(members)
+        else:
+            others = sorted({repo.lower() for repo in other_lane_repos})
+            excluded = f"lower(repo) NOT IN ({','.join('?' * len(others))})" if others else "1"
+            lane_filter = f"(repo IS NULL OR {excluded})"
+            params = tuple(others)
+        with self._txn() as conn:
+            row = conn.execute(
+                "SELECT priority FROM events WHERE delivery_id = ? AND state = 'queued'", (delivery_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            top = conn.execute(
+                f"SELECT MAX(priority) FROM events WHERE state = 'queued' AND delivery_id <> ? AND {lane_filter}",
+                (delivery_id, *params),
+            ).fetchone()[0]
+            priority = int(row["priority"]) if top is None else max(int(row["priority"]), int(top) + 1)
+            conn.execute("UPDATE events SET priority = ? WHERE delivery_id = ?", (priority, delivery_id))
+            return priority
+
+    def cancel_queued_event(self, delivery_id: str, *, reason: str) -> bool:
+        """Move a queued event to `skipped` with `reason`; False when it is no longer queued."""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE events SET state = 'skipped', last_error = ?, finished_at = ? "
+                "WHERE delivery_id = ? AND state = 'queued'",
+                (reason, _utcnow(), delivery_id),
+            )
+            return cur.rowcount > 0
+
+    def tool_calls_between(self, issue_key: str, start: str, end: str, *, limit: int = 1000) -> list[ToolCallRow]:
+        """Host-tool audit rows of an issue with `start <= ts <= end`, oldest first."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, tool, args_json, result_json, error, ts FROM tool_calls
+                WHERE issue_key = ? AND ts >= ? AND ts <= ?
+                ORDER BY ts, id
+                LIMIT ?
+                """,
+                (issue_key, start, end, limit),
+            ).fetchall()
+        return [
+            ToolCallRow(
+                id=int(row["id"]),
+                tool=row["tool"],
+                args=json.loads(row["args_json"]),
+                result=json.loads(row["result_json"]) if row["result_json"] is not None else None,
+                error=row["error"],
+                ts=row["ts"],
+            )
+            for row in rows
+        ]
+
+    def index_item_positions(
+        self,
+        repo: str,
+        *,
+        open_only: bool,
+        is_pr: bool | None,
+        number: int | None = None,
+        title_like: str | None = None,
+        before: tuple[str, int] | None = None,
+        limit: int,
+    ) -> list[tuple[str, int]]:
+        """`(updated_at, rowid)` of `issue_index` items of `repo`, newest-updated first."""
+        clauses = ["repo = ?"]
+        params: list[Any] = [repo]
+        if open_only:
+            clauses.append("state = 'open'")
+        if number is not None:
+            clauses.append("number = ?")
+            params.append(number)
+        if title_like is not None:
+            clauses.append("title LIKE ? ESCAPE '\\'")
+            escaped = title_like.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            params.append(f"%{escaped}%")
+        if before is not None:
+            clauses.append("(updated_at, rowid) < (?, ?)")
+            params.extend(before)
+        order = "ORDER BY updated_at DESC, rowid DESC LIMIT ?"
+        if is_pr is None and not open_only:
+            # Walks (repo, updated_at).
+            sql = f"SELECT updated_at, rowid FROM issue_index WHERE {' AND '.join(clauses)} {order}"
+            return self._merged_positions(sql, (tuple(params),), limit=limit)
+        # Walks (repo, state, is_pr, updated_at) once per kind and merges, so
+        # open issues + PRs never go through a sorter.
+        sql = f"SELECT updated_at, rowid FROM issue_index WHERE {' AND '.join([*clauses, 'is_pr = ?'])} {order}"
+        kinds = (0, 1) if is_pr is None else (int(is_pr),)
+        return self._merged_positions(sql, ((*params, kind) for kind in kinds), limit=limit)
+
+    def index_items(self, rowids: Sequence[int]) -> list[IndexItemRow]:
+        """Load `issue_index` rows by rowid, in the order given."""
+        if not rowids:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT rowid, number, is_pr, title, author, labels_json, state, state_reason, html_url, updated_at
+                FROM issue_index WHERE rowid IN ({",".join("?" * len(rowids))})
+                """,
+                tuple(rowids),
+            ).fetchall()
+        by_id = {
+            int(row["rowid"]): IndexItemRow(
+                number=int(row["number"]),
+                is_pr=bool(row["is_pr"]),
+                title=row["title"],
+                author=row["author"],
+                labels=tuple(str(label) for label in json.loads(row["labels_json"] or "[]")),
+                state=row["state"],
+                state_reason=row["state_reason"],
+                html_url=row["html_url"],
+                updated_at=row["updated_at"],
+            )
+            for row in rows
+        }
+        return [by_id[rowid] for rowid in rowids if rowid in by_id]
+
+    def issues_by_keys(self, keys: Iterable[str]) -> dict[str, IssueRow]:
+        """`issues` rows for the given keys, matched case-insensitively and keyed by the lower-case key."""
+        unique = tuple(dict.fromkeys(k.lower() for k in keys if k))
+        if not unique:
+            return {}
+        out: dict[str, IssueRow] = {}
+        with self._lock:
+            for start in range(0, len(unique), 500):
+                batch = unique[start : start + 500]
+                rows = self._conn.execute(
+                    "SELECT key, repo, number, branch, session_dir, pr_number, state, classification, updated_at "
+                    f"FROM issues WHERE key COLLATE NOCASE IN ({','.join('?' * len(batch))})",
+                    batch,
+                ).fetchall()
+                for r in rows:
+                    out[r["key"].lower()] = IssueRow(
+                        key=r["key"],
+                        repo=r["repo"],
+                        number=int(r["number"]),
+                        branch=r["branch"],
+                        session_dir=r["session_dir"],
+                        pr_number=int(r["pr_number"]) if r["pr_number"] is not None else None,
+                        state=r["state"],
+                        updated_at=r["updated_at"],
+                        classification=r["classification"],
+                    )
+        return out
 
     # ---- releases ----
     def upsert_release(
@@ -914,18 +1435,20 @@ class Database:
         assert row is not None
         return row
 
-    def list_releases(self, limit: int = 50) -> list[ReleaseRow]:
-        """List recently updated releases."""
+    def list_releases(self, limit: int = 50, *, repo: str | None = None) -> list[ReleaseRow]:
+        """List recently updated releases, optionally of one repo only (matched case-insensitively)."""
+        where = "" if repo is None else "WHERE repo = ? COLLATE NOCASE"
         with self._lock:
             rows = self._conn.execute(
-                """
+                f"""
                 SELECT key, repo, tag, version, state, current_sha, last_failed_sha,
                        rounds, last_error, session_dir, created_at, updated_at
                 FROM releases
+                {where}
                 ORDER BY updated_at DESC, rowid DESC
                 LIMIT ?
                 """,
-                (limit,),
+                (limit,) if repo is None else (repo, limit),
             ).fetchall()
         return [_release_row_from_db_row(row) for row in rows]
 
@@ -1075,29 +1598,6 @@ class Database:
             )
             for r in rows
         ]
-
-    def processed_issue_keys(self, keys: Iterable[str]) -> set[str]:
-        """Return the subset of `keys` that have a row in the `issues` table.
-
-        Membership in `issues` means robomp has at minimum upserted state for the
-        issue — i.e. it has been picked up by the dispatcher at least once. Used
-        by the browse panel to hide issues we've already started on.
-        """
-        unique = tuple({k for k in keys if k})
-        if not unique:
-            return set()
-        # SQLite parameter limit is 999 by default; chunk to stay well under it.
-        out: set[str] = set()
-        with self._lock:
-            for start in range(0, len(unique), 500):
-                batch = unique[start : start + 500]
-                placeholders = ",".join("?" * len(batch))
-                rows = self._conn.execute(
-                    f"SELECT key FROM issues WHERE key IN ({placeholders})",
-                    batch,
-                ).fetchall()
-                out.update(r["key"] for r in rows)
-        return out
 
     # ---- tool_calls ----
     def log_tool_call(

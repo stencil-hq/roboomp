@@ -57,6 +57,7 @@ from robomp.github_client import IMAGE_EXTENSIONS, REACTION_CONTENTS, REACTION_S
 from robomp.proxy_hmac import HEADER_SIGNATURE, HEADER_TIMESTAMP, verify
 from robomp.sandbox import _safe_directory_env, _slot_subprocess_kwargs
 from robomp.sandbox import workspace_key as compute_workspace_key
+from robomp.setup_wizard import webhook_url
 
 log = logging.getLogger(__name__)
 
@@ -231,6 +232,23 @@ def _workspace_repo_dir(cfg: Settings, workspace_key: str) -> Path:
     if "/" in workspace_key or workspace_key.startswith(".") or ".." in workspace_key:
         raise HTTPException(400, f"invalid workspace_key {workspace_key!r}")
     return Path(cfg.workspace_root) / workspace_key / "repo"
+
+
+def _public_webhook_url(cfg: Settings) -> str | None:
+    """`<ROBOMP_PUBLIC_URL>/webhook/github`: the only webhook this proxy reports or writes."""
+    if cfg.public_url is None:
+        return None
+    try:
+        return webhook_url(cfg.public_url)
+    except ValueError:
+        return None
+
+
+def _configured_webhook_url(cfg: Settings) -> str | None:
+    """The one webhook URL this proxy may write, when it can also sign hooks (GITHUB_WEBHOOK_SECRET)."""
+    if not cfg.github_webhook_secret.get_secret_value():
+        return None
+    return _public_webhook_url(cfg)
 
 
 def _enforce_repo_allowlist(cfg: Settings, repo: str) -> None:
@@ -467,6 +485,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
             _resolve_token(settings),
             base_url=settings.forge_api_url,
             platform=settings.forge_platform,
+            webhook_secret=settings.github_webhook_secret.get_secret_value() or None,
         )
         app.state.settings = settings
         yield
@@ -686,16 +705,6 @@ def create_proxy_app(settings: Settings) -> FastAPI:
             return _gh_error_response(exc)
         return JSONResponse({"items": [_serialize(item) for item in items]})
 
-    @app.get("/gh/v1/issues")
-    async def list_issues(request: Request, repo: str, state: str = "open", limit: int = 30) -> JSONResponse:
-        await _authenticate(request)
-        github: GitHubClient = request.app.state.github
-        try:
-            items = await github.list_issues(repo, state=state, limit=limit)
-        except GitHubError as exc:
-            return _gh_error_response(exc)
-        return JSONResponse({"items": [_serialize(s) for s in items]})
-
     @app.get("/gh/v1/search_issues")
     async def search_issues(request: Request, repo: str, q: str, limit: int = 10) -> JSONResponse:
         await _authenticate(request)
@@ -755,6 +764,49 @@ def create_proxy_app(settings: Settings) -> FastAPI:
             return _gh_error_response(exc)
         return JSONResponse({"items": [_serialize(r) for r in items]})
 
+    # ---- setup reads (console checks) ----
+    @app.get("/gh/v1/repo_access")
+    async def get_repo_access(request: Request, repo: str) -> JSONResponse:
+        await _authenticate(request)
+        _validate_repo_name(repo)
+        github: GitHubClient = request.app.state.github
+        try:
+            info = await github.get_repo_access(repo)
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        return JSONResponse(_serialize(info))
+
+    @app.get("/gh/v1/hooks")
+    async def list_hooks(request: Request, repo: str) -> JSONResponse:
+        """robomp's own webhook on `repo`: hooks delivering to the proxy's configured URL only.
+
+        Other hooks (their URLs can embed credentials) never leave the proxy,
+        and an unconfigured proxy returns none. `HookInfo` never carries the secret.
+        """
+        await _authenticate(request)
+        _validate_repo_name(repo)
+        configured = _public_webhook_url(settings)
+        if configured is None:
+            return JSONResponse({"items": []})
+        github: GitHubClient = request.app.state.github
+        try:
+            hooks = await github.list_hooks(repo)
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        return JSONResponse({"items": [_serialize(hook) for hook in hooks if hook.url == configured]})
+
+    @app.get("/gh/v1/repo_invitations")
+    async def list_repo_invitations(request: Request) -> JSONResponse:
+        await _authenticate(request)
+        github: GitHubClient = request.app.state.github
+        try:
+            invitations = await github.list_repo_invitations()
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        allowlist = settings.repo_allowlist
+        visible = [inv for inv in invitations if not allowlist or inv.repo.lower() in allowlist]
+        return JSONResponse({"items": [_serialize(inv) for inv in visible]})
+
     # ---- writes ----
     async def _json_body(request: Request, *, max_body_bytes: int | None = None) -> dict[str, Any]:
         await _authenticate(request, max_body_bytes=max_body_bytes)
@@ -768,6 +820,41 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         if isinstance(body_repo, str):
             _enforce_repo_allowlist(settings, body_repo)
         return data
+
+    @app.post("/gh/v1/ensure_webhook")
+    async def ensure_webhook(request: Request) -> JSONResponse:
+        """Create / repair robomp's webhook, only ever pointing at the proxy's own configured URL."""
+        data = await _json_body(request)
+        repo = _require_str(data.get("repo"), "repo")
+        _validate_repo_name(repo)
+        url = _require_str(data.get("url"), "url")
+        configured = _configured_webhook_url(settings)
+        if configured is None:
+            raise HTTPException(
+                status.HTTP_501_NOT_IMPLEMENTED,
+                "gh-proxy has no webhook target: set ROBOMP_PUBLIC_URL and GITHUB_WEBHOOK_SECRET on gh-proxy",
+            )
+        if url != configured:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, f"webhook url must be {configured}")
+        github: GitHubClient = request.app.state.github
+        try:
+            hook = await github.ensure_webhook(repo, url=configured)
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        return JSONResponse(_serialize(hook))
+
+    @app.post("/gh/v1/accept_invitation")
+    async def accept_invitation(request: Request) -> JSONResponse:
+        # `_json_body` already rejects repos outside the allowlist.
+        data = await _json_body(request)
+        repo = _require_str(data.get("repo"), "repo")
+        _validate_repo_name(repo)
+        github: GitHubClient = request.app.state.github
+        try:
+            accepted = await github.accept_invitation_for_repo(repo)
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        return JSONResponse({"accepted": accepted})
 
     @app.post("/gh/v1/list_repo_labels")
     async def list_repo_labels(request: Request) -> JSONResponse:

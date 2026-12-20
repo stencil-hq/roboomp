@@ -382,6 +382,30 @@ async def _release_failure_dossier(
     return "\n\n".join(sections), tuple(dict.fromkeys(run_urls))
 
 
+def release_tag(settings: Settings, payload: Mapping[str, Any]) -> str | None:
+    """The tag a release-commit `workflow_run` delivery is about (`<tag_prefix><version>`), or None.
+
+    Release state, its session and its host-tool audit rows are keyed
+    `<repo>#<tag>`; the console resolves a delivery's release through this too.
+    """
+    run = payload.get("workflow_run")
+    repository = payload.get("repository")
+    if not isinstance(run, Mapping) or not isinstance(repository, Mapping):
+        return None
+    repo_full = str(repository.get("full_name") or "")
+    head_commit = run.get("head_commit")
+    message = str(head_commit.get("message") or "") if isinstance(head_commit, Mapping) else ""
+    if not repo_full:
+        return None
+    release_cfg = settings.for_repo(repo_full).release
+    if not message.startswith(release_cfg.commit_prefix):
+        return None
+    remainder = message.removeprefix(release_cfg.commit_prefix).strip()
+    version_token = remainder.split(maxsplit=1)[0] if remainder else ""
+    version = version_token.removeprefix(release_cfg.tag_prefix)
+    return f"{release_cfg.tag_prefix}{version}" if version else None
+
+
 async def handle_release_ci(
     *,
     settings: Settings,
@@ -406,22 +430,15 @@ async def handle_release_ci(
     run_name = str(run.get("name") or "")
     run_url = str(run.get("html_url") or "")
     conclusion = str(run.get("conclusion") or "")
-    head_commit = run.get("head_commit")
-    message = str(head_commit.get("message") or "") if isinstance(head_commit, Mapping) else ""
     if not repo_full or not default_branch or not head_sha:
         log.info("skip: unparseable release workflow", extra={"repo": repo_full, "sha": head_sha})
         return
     release_cfg = settings.for_repo(repo_full).release
-    if not message.startswith(release_cfg.commit_prefix):
+    tag = release_tag(settings, payload)
+    if tag is None:
         log.info("skip: unparseable release workflow", extra={"repo": repo_full, "sha": head_sha})
         return
-    remainder = message.removeprefix(release_cfg.commit_prefix).strip()
-    version_token = remainder.split(maxsplit=1)[0] if remainder else ""
-    version = version_token.removeprefix(release_cfg.tag_prefix)
-    if not version:
-        log.info("skip: release message missing version", extra={"repo": repo_full, "sha": head_sha})
-        return
-    tag = f"{release_cfg.tag_prefix}{version}"
+    version = tag.removeprefix(release_cfg.tag_prefix)
 
     remote_tag_sha = await github.get_tag_sha(repo_full, tag)
     if remote_tag_sha is None:

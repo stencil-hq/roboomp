@@ -13,6 +13,7 @@ from typing import Any, Literal, Protocol
 
 from robomp.github_client import (
     CommentInfo,
+    HookInfo,
     IssueIndexEntry,
     IssueInfo,
     IssueSummary,
@@ -22,7 +23,9 @@ from robomp.github_client import (
     ReactionInfo,
     ReactionSubject,
     ReleaseInfo,
+    RepoAccess,
     RepoInfo,
+    RepoInvitation,
     RepoLabelInfo,
     ReviewCommentInfo,
     WorkflowJobInfo,
@@ -56,14 +59,6 @@ class GitHubBackend(Protocol):
 
     async def list_pr_files(self, repo: str, pr_number: int) -> list[PullRequestFileInfo]: ...
 
-    async def list_issues(
-        self,
-        repo: str,
-        *,
-        state: str = "open",
-        limit: int = 30,
-    ) -> list[IssueSummary]: ...
-
     async def search_issues(self, repo: str, query: str, *, limit: int = 10) -> list[IssueSummary]: ...
     async def list_issue_index_entries(
         self,
@@ -82,6 +77,20 @@ class GitHubBackend(Protocol):
     async def list_pr_reviews(self, repo: str, pr_number: int) -> list[PullRequestReviewInfo]: ...
 
     async def get_authenticated_login(self) -> str: ...
+
+    # ---- setup (console checks) ----
+    async def get_repo_access(self, repo: str) -> RepoAccess: ...
+
+    async def list_hooks(self, repo: str) -> list[HookInfo]:
+        """Repository webhooks: url, events, active and last delivery only (never the secret)."""
+
+    async def list_repo_invitations(self) -> list[RepoInvitation]: ...
+
+    async def ensure_webhook(self, repo: str, *, url: str) -> HookInfo:
+        """Create or repair robomp's webhook delivering to `url` (the proxy accepts only its configured URL)."""
+
+    async def accept_invitation_for_repo(self, repo: str) -> bool:
+        """Accept the pending invitation to `repo`; False when none is pending."""
 
     # ---- writes ----
     async def post_comment(self, repo: str, number: int, body: str) -> CommentInfo: ...

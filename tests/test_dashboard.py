@@ -19,12 +19,11 @@ def _embedded_config(html: str) -> tuple[str, dict[str, Any]]:
 
 
 def test_render_index_defaults() -> None:
-    html = render_index(None)
+    html = render_index(auth_enabled=False)
     assert "__ROBOMP_CONFIG__" not in html
     _, config = _embedded_config(html)
     assert config == {
-        "replayEnabled": False,
-        "replayToken": "",
+        "authEnabled": False,
         "brandName": "robomp",
         "forgeWebUrl": "https://github.com",
         "releaseSentinelEnabled": False,
@@ -33,15 +32,14 @@ def test_render_index_defaults() -> None:
 
 def test_render_index_custom_values() -> None:
     html = render_index(
-        "tok-123",
+        auth_enabled=True,
         brand_name="Acme Bot",
         forge_web_url="https://git.example.com/",
         release_sentinel_enabled=True,
     )
     _, config = _embedded_config(html)
     assert config == {
-        "replayEnabled": True,
-        "replayToken": "tok-123",
+        "authEnabled": True,
         "brandName": "Acme Bot",
         "forgeWebUrl": "https://git.example.com",
         "releaseSentinelEnabled": True,
@@ -50,10 +48,9 @@ def test_render_index_custom_values() -> None:
 
 def test_render_index_escapes_script_close() -> None:
     hostile = "</script><script>alert(1)</script>"
-    html = render_index(hostile, brand_name=hostile)
+    html = render_index(auth_enabled=True, brand_name=hostile)
     raw, config = _embedded_config(html)
     # The only `</script>` after the blob is the real closing tag; the payload
     # itself carries the escaped `<\/` form and still round-trips via JSON.
     assert "</" not in raw
-    assert config["replayToken"] == hostile
     assert config["brandName"] == hostile

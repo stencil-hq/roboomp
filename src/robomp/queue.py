@@ -64,6 +64,11 @@ class WorkerPool:
         # are GIL-safe for single-key ops, which is all we do.
         self._cancel_hooks: dict[str, Callable[[], None]] = {}
         self._cancelled: set[str] = set()
+        # Deliveries with an attempt in progress in this process, from the
+        # claim until `_run_event` starts its cleanup. Cancellation only ever
+        # targets one of these, so a request that loses the race with the
+        # attempt's end cannot leave a marker that cancels a later retry.
+        self._attempts: set[str] = set()
         # Track live tasks so stop() can drain them before interrupting any.
         self._inflight_tasks: dict[asyncio.Task[None], str] = {}
         self._shutting_down: bool = False
@@ -91,11 +96,6 @@ class WorkerPool:
         task = asyncio.create_task(tasks.react_eyes(self.github, repo, subject, subject_id), name="robomp-ack")
         self._acks.add(task)
         task.add_done_callback(self._acks.discard)
-
-    async def inflight_snapshot(self) -> list[str]:
-        """Return a stable, sorted snapshot of currently in-flight issue keys."""
-        async with self._inflight_lock:
-            return sorted(self._inflight)
 
     async def _reap_all_slots(self) -> None:
         if self._slot_pool is None:
@@ -231,6 +231,7 @@ class WorkerPool:
                         pass
                     continue
                 # Schedule the task; the slot pool caps concurrent execution.
+                self._attempts.add(row.delivery_id)
                 task = asyncio.create_task(self._run_event(row), name=f"robomp-event-{row.delivery_id[:8]}")
                 self._inflight_tasks[task] = row.delivery_id
                 task.add_done_callback(lambda t: self._inflight_tasks.pop(t, None))
@@ -302,17 +303,19 @@ class WorkerPool:
         self._cancel_hooks.pop(delivery_id, None)
 
     async def cancel_event(self, delivery_id: str) -> bool:
-        """Request cancellation of a running event. Returns whether a hook fired.
+        """Request cancellation of the delivery's attempt in progress; False when there is none.
 
-        Marks the delivery as cancelled regardless of whether a worker is
-        currently armed, so a late-armed hook still observes the request. The
-        worker thread's exception path is what eventually transitions the row
-        to `failed` with a cancellation marker.
+        The request is recorded for the active attempt even before its worker
+        arms a hook (a late-armed hook fires at once), and is dropped with the
+        attempt, so it never reaches a later retry. The worker's exception path
+        then marks the row `failed` with the cancellation marker.
         """
+        if delivery_id not in self._attempts:
+            return False
         self._cancelled.add(delivery_id)
         hook = self._cancel_hooks.pop(delivery_id, None)
         if hook is None:
-            return False
+            return True
         # `hook` typically kills a subprocess; run it off the loop so its wait()
         # doesn't stall the event loop for up to the omp shutdown grace period.
         try:
@@ -322,6 +325,7 @@ class WorkerPool:
         return True
 
     async def _run_event(self, row: EventRow) -> None:
+        self._attempts.add(row.delivery_id)
         token = set_current_event(self, row.delivery_id)
         slot_uid: int | None = None
         slot_acquired = False
@@ -368,6 +372,8 @@ class WorkerPool:
                     log.exception("event handler failed", extra={"delivery": row.delivery_id})
                     self.db.mark_event(row.delivery_id, "failed", error=err)
         finally:
+            # Synchronously, before any await: from here on the attempt is over.
+            self._attempts.discard(row.delivery_id)
             self._cancelled.discard(row.delivery_id)
             self._shutdown_cancelled.discard(row.delivery_id)
             self._cancel_hooks.pop(row.delivery_id, None)

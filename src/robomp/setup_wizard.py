@@ -32,21 +32,12 @@ import click
 import httpx
 
 from robomp.doctor import probe_gateway
-from robomp.github_client import GitHubClient, GitHubError, RepoAccess, UserInfo
+from robomp.github_client import WEBHOOK_EVENTS, GitHubClient, GitHubError, RepoAccess, UserInfo
 from robomp.init_cmd import DEFAULT_MODEL, GATEWAY_TYPES, STACK_PRESETS, GatewaySpec, ProjectSpec, scaffold_project
 from robomp.labels_sync import sync_repo_labels
 from robomp.repo_config import GatewayConfig, load_file_config
 
 WEBHOOK_PATH = "/webhook/github"
-WEBHOOK_EVENTS: tuple[str, ...] = (
-    "issues",
-    "issue_comment",
-    "pull_request",
-    "pull_request_review",
-    "pull_request_review_comment",
-    "workflow_run",
-)
-"""The events robomp consumes; `ensure_webhook` subscribes exactly these."""
 
 # Root entries that identify a preset, strongest first. A bare package.json is
 # not node-bun: the preset installs with `bun install --frozen-lockfile`.

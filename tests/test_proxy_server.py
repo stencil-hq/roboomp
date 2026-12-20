@@ -327,44 +327,117 @@ async def test_get_issue(proxy_settings: Settings) -> None:
     assert payload["is_pull_request"] is False
 
 
-async def test_list_issues(proxy_settings: Settings) -> None:
+async def _post_json(app, path: str, payload: dict[str, object]) -> httpx.Response:
+    body = json.dumps(payload).encode()
+    async with await _async_client(app) as client:
+        return await client.post(
+            path, content=body, headers={**_signed("POST", path, body), "Content-Type": "application/json"}
+        )
+
+
+def _hook_app(cfg: Settings, calls: list[httpx.Request]):
     def gh(req: httpx.Request) -> httpx.Response:
-        assert req.url.path == "/repos/octo/widget/issues"
+        calls.append(req)
+        if req.method == "GET" and req.url.path == "/repos/octo/widget/hooks":
+            return httpx.Response(200, json=[])
+        if req.method == "POST" and req.url.path == "/repos/octo/widget/hooks":
+            sent = json.loads(req.content)
+            return httpx.Response(
+                201, json={"id": 3, "active": True, "events": sent["events"], "config": {"url": sent["config"]["url"]}}
+            )
+        return httpx.Response(404, json={"message": "unrouted"})
+
+    app = create_proxy_app(cfg)
+    app.state.github = GitHubClient(_TOKEN, transport=httpx.MockTransport(gh), webhook_secret="webhook-secret")
+    app.state.settings = cfg
+    return app
+
+
+async def test_ensure_webhook_refuses_any_url_but_the_configured_one(proxy_settings: Settings) -> None:
+    cfg = proxy_settings.model_copy(update={"public_url": "https://robomp.example"})
+    calls: list[httpx.Request] = []
+    app = _hook_app(cfg, calls)
+
+    refused = await _post_json(
+        app, "/gh/v1/ensure_webhook", {"repo": "octo/widget", "url": "https://attacker.example/webhook/github"}
+    )
+    ensured = await _post_json(
+        app, "/gh/v1/ensure_webhook", {"repo": "octo/widget", "url": "https://robomp.example/webhook/github"}
+    )
+
+    assert refused.status_code == 403
+    assert ensured.status_code == 200
+    assert ensured.json()["url"] == "https://robomp.example/webhook/github"
+    created = [json.loads(req.content) for req in calls if req.method == "POST"]
+    assert len(created) == 1
+    assert created[0]["config"]["url"] == "https://robomp.example/webhook/github"
+    assert created[0]["config"]["secret"] == "webhook-secret"
+
+
+async def test_ensure_webhook_is_not_implemented_without_a_public_url(proxy_settings: Settings) -> None:
+    calls: list[httpx.Request] = []
+    app = _hook_app(proxy_settings, calls)
+    resp = await _post_json(
+        app, "/gh/v1/ensure_webhook", {"repo": "octo/widget", "url": "https://robomp.example/webhook/github"}
+    )
+    assert resp.status_code == 501
+    assert calls == []
+
+
+async def test_hooks_listing_returns_only_robomps_hook_and_never_a_secret(proxy_settings: Settings) -> None:
+    def gh(req: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
             json=[
                 {
-                    "number": 1,
-                    "title": "first",
-                    "state": "open",
-                    "user": {"login": "alice"},
-                    "labels": [{"name": "bug"}],
-                    "comments": 0,
-                    "updated_at": "2026-01-01T00:00:00Z",
-                    "created_at": "2026-01-01T00:00:00Z",
-                    "html_url": "https://example/1",
+                    "id": 1,
+                    "active": True,
+                    "events": ["issues"],
+                    "config": {"url": "https://robomp.example/webhook/github", "secret": "s3cr3t"},
+                    "last_response": {"code": 200, "status": "active", "message": "OK"},
                 },
-                # A PR — must be filtered out.
-                {
-                    "number": 2,
-                    "title": "pr",
-                    "pull_request": {"url": "x"},
-                    "user": {"login": "alice"},
-                },
+                {"id": 2, "active": True, "events": ["push"], "config": {"url": "https://user:pw@ci.example/hook"}},
             ],
         )
 
+    async def hooks(cfg: Settings) -> httpx.Response:
+        async with await _async_client(_build_app(cfg, gh)) as client:
+            return await client.get(
+                "/gh/v1/hooks",
+                params={"repo": "octo/widget"},
+                headers=_signed("GET", "/gh/v1/hooks", params={"repo": "octo/widget"}),
+            )
+
+    configured = await hooks(proxy_settings.model_copy(update={"public_url": "https://robomp.example"}))
+    unconfigured = await hooks(proxy_settings)
+
+    assert configured.status_code == 200
+    assert "s3cr3t" not in configured.text
+    assert "ci.example" not in configured.text
+    (hook,) = configured.json()["items"]
+    assert hook["url"] == "https://robomp.example/webhook/github"
+    assert hook["last_response"]["code"] == 200
+    assert unconfigured.json() == {"items": []}
+
+
+async def test_accept_invitation_is_limited_to_allowlisted_repos(proxy_settings: Settings) -> None:
+    accepted: list[str] = []
+
+    def gh(req: httpx.Request) -> httpx.Response:
+        if req.method == "GET" and req.url.path == "/user/repository_invitations":
+            return httpx.Response(200, json=[{"id": 11, "repository": {"full_name": "octo/widget"}}])
+        if req.method == "PATCH":
+            accepted.append(req.url.path)
+            return httpx.Response(204)
+        return httpx.Response(404, json={"message": "unrouted"})
+
     app = _build_app(proxy_settings, gh)
-    async with await _async_client(app) as client:
-        resp = await client.get(
-            "/gh/v1/issues",
-            params={"repo": "octo/widget"},
-            headers=_signed("GET", "/gh/v1/issues", params={"repo": "octo/widget"}),
-        )
-    assert resp.status_code == 200
-    items = resp.json()["items"]
-    assert len(items) == 1
-    assert items[0]["number"] == 1
+    refused = await _post_json(app, "/gh/v1/accept_invitation", {"repo": "evil/repo"})
+    ok = await _post_json(app, "/gh/v1/accept_invitation", {"repo": "octo/widget"})
+
+    assert refused.status_code == 403
+    assert ok.json() == {"accepted": True}
+    assert accepted == ["/user/repository_invitations/11"]
 
 
 async def test_list_comments(proxy_settings: Settings) -> None:

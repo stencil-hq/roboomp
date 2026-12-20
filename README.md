@@ -348,7 +348,41 @@ Global option: `--config PATH`.
 
 ## HTTP endpoints
 
-`POST /webhook/github` (HMAC-SHA256; bad signature → `401`, accepted → `202`, deduplicated on delivery ID), `GET /healthz`, `/readyz`, `/events`, `/issues`, `/releases`, and the dashboard at `/`.
+`POST /webhook/github` (HMAC-SHA256; bad signature → `401`, accepted → `202`, deduplicated on delivery ID), `GET /healthz` and `/readyz` are open. `GET /events`, `/issues`, `/releases` and the console API need the replay token (below); `POST /replay` needs the `X-Robomp-Replay-Token` header. The operator console is served at `/`.
+
+### Operator console
+
+The console (built from `web/`) is served at `/` and at its client routes (`/queue`, `/runs`, `/runs/<delivery>`, `/logs`, `/repos`, `/repos/<owner>/<name>`, `/setup`), so links deep-link.
+
+Access needs `ROBOMP_REPLAY_TOKEN`; without it the console API answers `503`. Unlock the console once per browser by entering the token: robomp exchanges it for an HttpOnly, SameSite=Strict session cookie (30 days; rotating the token signs every browser out) and never puts the token in the page, which anything on the host, agents included, can fetch. Scripts send the token as `X-Robomp-Replay-Token` instead (`curl -H "X-Robomp-Replay-Token: $ROBOMP_REPLAY_TOKEN" http://localhost:8080/api/overview`).
+
+Set `ROBOMP_PUBLIC_URL` (e.g. `https://robomp.example.com`) so the setup page can check and repair each repository's webhook at `<public_url>/webhook/github`; in proxy mode gh-proxy needs `ROBOMP_PUBLIC_URL` and `GITHUB_WEBHOOK_SECRET` too and only ever writes a webhook pointing there.
+
+JSON API under `/api` (snake_case keys, timestamps as stored ISO-8601 UTC, errors as `{"detail": ...}`, list paging through an opaque `cursor` and `next_cursor`):
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /api/session`, `POST /api/session`, `DELETE /api/session` | Whether this browser is signed in · exchange `{"token": …}` for the session cookie · sign out |
+| `GET /api/config` | Instance (brand, bot, version, start time, GitHub mode), lanes, served repos |
+| `GET /api/overview` | Queued / running / 24 h counts, lanes, running runs, recent failures, hourly throughput, repo summaries |
+| `GET /api/runs` | Runs newest first; filters `repo`, `state=a,b`, `kind`, `q` (delivery-id prefix, `owner/repo#N` or title), `include_skipped`. Title and kind filters scan at most 1000 rows per page; `next_cursor` continues the scan |
+| `GET /api/runs/{delivery}` | One run with payload, last error, issue state and the issue's other runs |
+| `GET /api/runs/{delivery}/tools` | Host-tool audit rows written during the run |
+| `GET /api/runs/{delivery}/trace` | The run's omp session entries (`cursor` = last seen entry id, `tail=N` for the newest N); long text is truncated |
+| `GET /api/runs/{delivery}/trace/stream` | Server-sent events: `entry` (replay, then live), `state`, `end` |
+| `GET /api/runs/{delivery}/trace/{entry}` | One trace entry, untruncated |
+| `POST /api/runs/{delivery}/retry` · `/cancel` · `/promote` | Requeue an inactive run · skip a queued run or stop a running one · move a queued run to the front of its lane |
+| `POST /api/triage` | Queue an issue (`{"issue": "owner/repo#N"}` or its URL) as if just opened |
+| `GET /api/queue` | Per lane: running runs and the queue in claim order |
+| `GET /api/repos`, `GET /api/repos/{owner}/{name}` | Repository summaries; one repo's summary and resolved profile |
+| `GET /api/repos/{owner}/{name}/items` | Open (or all) issues and PRs from the local index with robomp's state and latest run |
+| `GET /api/repos/{owner}/{name}/releases` | Release-sentinel state |
+| `POST /api/repos/{owner}/{name}/backlog` | `robomp backlog` for one repo (`{"dry_run": true}` previews) |
+| `GET /api/logs`, `GET /api/logs/stream` | `robomp.log.jsonl` paged backwards (filters `level`, `logger`, `repo`, `delivery`, `q`); live tail as server-sent `log` events |
+| `GET /api/setup`, `POST /api/setup/check` | Setup checklist: config problems and `robomp doctor` checks; `{"online": true}` adds forge checks and per-repo access, webhook, labels, invitation and backlog checks |
+| `POST /api/setup/repos/{owner}/{name}/labels` · `/webhook`, `POST /api/setup/invitations/accept` | Sync taxonomy labels (`dry_run` diff) · create or repair the webhook · accept the bot's pending invitation |
+
+Queued runs are claimed by priority (raised by promote), then age, within each lane's capacity.
 
 ## Security posture
 
@@ -369,5 +403,15 @@ bun --cwd=web run build        # emits src/robomp/static/
 bun --cwd=web run test
 bun --cwd=web run check:types
 ```
+
+Console development (the SolidJS app in `web/`):
+
+```sh
+bun --cwd=web run dev:mock     # mock API on :8080 (MOCK_PORT=… to move it)
+bun --cwd=web run dev          # Vite on :5173, proxies /api, /healthz, /webhook to ROBOMP_DEV_API
+```
+
+- `ROBOMP_DEV_API` (default `http://127.0.0.1:8080`) points Vite at the backend: the mock, or a real `uv run robomp serve`. Vite copies the backend's injected page config, and the proxy keeps everything same-origin, so the `robomp_console` session cookie works as in production.
+- The mock's replay token is `mock-token`. `MOCK_AUTOLOGIN=1 bun --cwd=web run dev:mock` opens the console already unlocked; `MOCK_READONLY=1` simulates a deployment without `ROBOMP_REPLAY_TOKEN` (console disabled).
 
 Integration smoke test: `ROBOMP_INTEGRATION=1 uv run pytest tests/test_worker_smoke.py` (needs `omp` on `PATH`).
