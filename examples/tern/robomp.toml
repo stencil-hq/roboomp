@@ -11,11 +11,8 @@
 # font and linker packages headless `just test` needs. `robomp provision`
 # installs every language toolchain declared below at boot.
 #
-# Everything Tern-specific lives here declaratively: toolchains, caches,
-# bootstrap, gates (the repo's own `just` / `bun run` recipes, identical to
-# CI), the issue/PR label taxonomy, the release sentinel, and the prompt
-# fragments under ./prompts (shared design philosophy reaches issue
-# triage/fix AND PR review).
+# This manifest configures toolchains, caches, bootstrap, the same gates as CI,
+# labels, and the release sentinel. Prompt fragments live in .omp/robo/ in Tern.
 #
 # Bot identity, credentials and the forge mode stay in env (`ROBOMP_*`) or in
 # the [bot] / [github] tables of your deployment's own robomp.toml.
@@ -42,7 +39,6 @@ enabled = false
 # inherited ones, so the cargo caches are restated next to the uv/go ones).
 [profiles.tern]
 extends = "builtin:rust-cargo"
-prompts_dir = "./prompts"
 
 # rustup is a launcher only: the pinned nightly from `rust-toolchain.toml` is
 # fetched lazily into the shared RUSTUP_HOME on first cargo invocation.
@@ -206,6 +202,9 @@ required_sections = ["## What changed", "## Repro", "## Cause", "## Fix", "## Ve
 
 [repos."stencil-hq/tern"]
 profile = "tern"
+
+[repos."stencil-hq/tern".prompts]
+from_default_branch = true
 
 # Release notes are cut as `docs(tern): cut the <version> release notes` and
 # tagged `v<version>`. Off by default: enable once the bot may push to `main`

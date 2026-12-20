@@ -13,6 +13,7 @@ from robomp.db import Database, IssueRow, IssueState, issue_key
 from robomp.git_ops import rev_parse_head
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import (
+    REPO_PROMPT_DIRECTORY,
     CommentInfo,
     GitHubError,
     IssueInfo,
@@ -566,6 +567,26 @@ async def triage_issue(
     await run_task(task_kind="triage_issue", inputs=inputs)
 
 
+async def _reject_repo_prompt_changes(github: GitHubBackend, repo: str, pr_number: int) -> bool:
+    """Refuse before checkout; failures to check the diff must not start an agent."""
+    directory_prefix = f"{REPO_PROMPT_DIRECTORY}/"
+
+    def is_protected(path: str) -> bool:
+        return path == REPO_PROMPT_DIRECTORY or path.startswith(directory_prefix)
+
+    files = await github.list_pr_files(repo, pr_number)
+    for file in files:
+        if is_protected(file.path) or (file.status == "renamed" and is_protected(file.previous_path)):
+            log.info("skip: PR changes prompt fragments", extra={"repo": repo, "pr": pr_number})
+            await github.add_reaction(repo, subject="issue", subject_id=pr_number, content="-1")
+            return True
+
+    # GitHub truncates the PR files API at 3,000 files.
+    if len(files) >= 3000:
+        raise RuntimeError(f"cannot check prompt changes in {repo}#{pr_number}: PR file list may be truncated")
+    return False
+
+
 async def review_pr(
     *,
     settings: Settings,
@@ -584,6 +605,11 @@ async def review_pr(
     repo_full = str(repo_payload.get("full_name") or "")
     if pr_number <= 0 or not repo_full:
         log.info("skip: review_pr missing repo/number")
+        return
+    profile = settings.for_repo(repo_full)
+    if profile.load_repo_prompt_fragments and await _reject_repo_prompt_changes(github, repo_full, pr_number):
+        return
+    if not profile.pr_review.enabled or payload.get("action") == "synchronize":
         return
     try:
         repo = await github.get_repo(repo_full)
@@ -820,6 +846,10 @@ async def handle_review(
     if not repo_full:
         log.info("skip: review without repo")
         return
+    if settings.for_repo(repo_full).load_repo_prompt_fragments and await _reject_repo_prompt_changes(
+        github, repo_full, pr_number
+    ):
+        return
     issue_row, pr_info = await _resolve_issue_row_for_pr(
         db=db,
         github=github,
@@ -922,6 +952,10 @@ async def handle_pr_conversation(
     pr_number = issue_payload.get("number")
     if not repo_full or not isinstance(pr_number, int):
         log.info("skip: pr-conversation missing repo/number")
+        return
+    if settings.for_repo(repo_full).load_repo_prompt_fragments and await _reject_repo_prompt_changes(
+        github, repo_full, pr_number
+    ):
         return
     issue_row, pr_info = await _resolve_issue_row_for_pr(
         db=db,

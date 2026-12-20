@@ -525,6 +525,7 @@ class PromptsConfig(_Frozen):
     dir: Path | None = None
     fragments: dict[str, str] = Field(default_factory=dict)
     fragment_files: dict[str, Path] = Field(default_factory=dict)
+    from_default_branch: bool | None = None
 
     @field_validator("dir")
     @classmethod
@@ -568,6 +569,7 @@ class RepoProfile(_Frozen):
     reviewer_bots: tuple[str, ...] | None = None
     prompts_dirs: tuple[Path, ...] = ()
     prompt_fragments: dict[str, str] = Field(default_factory=dict)
+    load_repo_prompt_fragments: bool = False
     workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
     gates: tuple[GateSpec, ...] = ()
     artifact_caches: tuple[ArtifactCacheSpec, ...] = ()
@@ -971,8 +973,11 @@ class FileConfig(PolicyOverrides):
                 prompts_dirs.setdefault(directory)
 
         fragments: dict[str, str] = {}
+        load_repo_prompt_fragments = False
         for layer in layers:
             fragments.update(_load_fragments(layer.prompts))
+            if layer.prompts.from_default_branch is not None:
+                load_repo_prompt_fragments = layer.prompts.from_default_branch
 
         return RepoProfile(
             enabled=repo_layer.enabled if repo_layer is not None else True,
@@ -982,6 +987,7 @@ class FileConfig(PolicyOverrides):
             reviewer_bots=_last_set(layers, "reviewer_bots", inherit_logins),
             prompts_dirs=tuple(prompts_dirs),
             prompt_fragments=fragments,
+            load_repo_prompt_fragments=load_repo_prompt_fragments,
             workspace=_merge_section(layers, "workspace", WorkspaceConfig),
             gates=_last_set(layers, "gates", ()),
             artifact_caches=_last_set(layers, "artifact_caches", ()),

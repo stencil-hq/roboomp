@@ -580,6 +580,17 @@ def create_proxy_app(settings: Settings) -> FastAPI:
             return _gh_error_response(exc)
         return JSONResponse(_serialize(info))
 
+    @app.get("/gh/v1/repo_prompt_fragments")
+    async def get_repo_prompt_fragments(request: Request, repo: str) -> JSONResponse:
+        await _authenticate(request)
+        _validate_repo_name(repo)
+        github: GitHubClient = request.app.state.github
+        try:
+            fragments = await github.get_repo_prompt_fragments(repo)
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        return JSONResponse(fragments)
+
     @app.get("/gh/v1/workflow_runs")
     async def list_workflow_runs(request: Request, repo: str, head_sha: str) -> JSONResponse:
         await _authenticate(request)

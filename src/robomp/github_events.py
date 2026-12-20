@@ -194,7 +194,13 @@ def is_implementation_authorizer(
 
 
 def _pr_review_pr(
-    pr: Mapping[str, Any], repo: str, action: str, bot_login: str, skip_bots: frozenset[str] = frozenset()
+    pr: Mapping[str, Any],
+    repo: str,
+    action: str,
+    bot_login: str,
+    *,
+    skip_bots: frozenset[str],
+    refusal_only: bool,
 ) -> RouteDecision:
     """Build a `review_pr` decision for an incoming PR, or the matching skip."""
     if str(pr.get("state") or "open") != "open":
@@ -208,7 +214,7 @@ def _pr_review_pr(
     number = pr.get("number")
     if not isinstance(number, int):
         return RouteDecision("skip", None, repo, None, "PR missing number")
-    login, assoc = _submitter_info(pr)
+    login, assoc = (None, None) if refusal_only else _submitter_info(pr)
     return RouteDecision(
         "queue",
         "review_pr",
@@ -231,6 +237,7 @@ def route(
     resolve_issue_from_pr: PrIssueResolver = None,
     pr_review_enabled: bool = True,
     pr_review_skip_bots: frozenset[str] = frozenset(),
+    protect_repo_prompt_fragments: bool = False,
     release_sentinel_enabled: bool = False,
     release_commit_prefix: str = "chore: bump version to ",
 ) -> RouteDecision:
@@ -390,11 +397,21 @@ def route(
             **_directive_kwargs(comment, login, assoc),
         )
 
-    if event_type == "pull_request" and action in ("opened", "reopened", "ready_for_review"):
-        if not pr_review_enabled:
+    if event_type == "pull_request" and (
+        action in ("opened", "reopened", "ready_for_review")
+        or (protect_repo_prompt_fragments and action == "synchronize")
+    ):
+        if not pr_review_enabled and not protect_repo_prompt_fragments:
             return RouteDecision("skip", None, repo, None, "PR review disabled")
         pr = payload.get("pull_request") or {}
-        return _pr_review_pr(pr, repo, action, bot_login, skip_bots=pr_review_skip_bots)
+        return _pr_review_pr(
+            pr,
+            repo,
+            action,
+            bot_login,
+            skip_bots=pr_review_skip_bots,
+            refusal_only=not pr_review_enabled or action == "synchronize",
+        )
 
     if event_type == "pull_request_review_comment" and action == "created":
         comment = payload.get("comment") or {}

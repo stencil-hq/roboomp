@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import httpx
 import pytest
 
 from robomp import tasks
-from robomp.config import Settings
+from robomp.config import Settings, load_settings
 from robomp.db import Database, EventRow
+from robomp.github_client import GitHubClient, GitHubError
 from robomp.queue import WorkerPool
 from robomp.slot_pool import SlotPool
 
@@ -159,6 +165,74 @@ async def test_dispatch_pr_synchronize_is_noop(
     await _make_pool(settings, db)._dispatch(_pr_row("synchronize"))  # noqa: SLF001
 
     assert called is False
+
+
+@pytest.mark.parametrize(
+    ("event_type", "action", "file", "reject"),
+    [
+        ("pull_request", "opened", {"filename": ".omp/robo/philosophy.md", "status": "modified"}, True),
+        (
+            "pull_request",
+            "synchronize",
+            {"filename": "notes.md", "status": "renamed", "previous_filename": ".omp/robo/release_notes.md"},
+            True,
+        ),
+        ("pull_request", "synchronize", {"filename": ".omp/robot.md", "status": "added"}, False),
+        ("issue_comment", "created", {"filename": ".omp/robo/subdir/notes.md", "status": "added"}, True),
+        ("pull_request_review_comment", "created", {"filename": ".omp/robo", "status": "removed"}, True),
+        ("pull_request", "opened", None, False),
+    ],
+)
+async def test_dispatch_refuses_prompt_changes_before_checkout(
+    tmp_path: Path,
+    env: dict[str, str],
+    db: Database,
+    event_type: str,
+    action: str,
+    file: dict[str, str] | None,
+    reject: bool,
+) -> None:
+    manifest = tmp_path / "robomp.toml"
+    manifest.write_text('[repos."octo/widget".prompts]\nfrom_default_branch = true\n', encoding="utf-8")
+    settings = load_settings(manifest)
+    reactions: list[str] = []
+
+    def forge(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            assert request.url.path == "/repos/octo/widget/pulls/7/files"
+            if file is None:
+                return httpx.Response(403, json={"message": "Forbidden"})
+            return httpx.Response(200, json=[file])
+        assert request.method == "POST"
+        assert request.url.path == "/repos/octo/widget/issues/7/reactions"
+        reactions.append(json.loads(request.content)["content"])
+        return httpx.Response(201, json={})
+
+    pool = WorkerPool(
+        settings=settings,
+        db=db,
+        github=GitHubClient("test-token", transport=httpx.MockTransport(forge)),
+        sandbox=_StubSandbox(),  # type: ignore[arg-type]
+        git_transport=_StubGitTransport(),  # type: ignore[arg-type]
+        slot_pool=SlotPool(),
+    )
+    row = _pr_row(action)
+    row = replace(
+        row,
+        event_type=event_type,
+        payload={
+            **row.payload,
+            "repository": {"full_name": "octo/widget"},
+            "issue": {"number": 7, "pull_request": {}},
+        },
+    )
+    if file is None:
+        with pytest.raises(GitHubError, match="Forbidden"):
+            await pool._dispatch(row)  # noqa: SLF001
+    else:
+        await pool._dispatch(row)  # noqa: SLF001
+    assert reactions == (["-1"] if reject else [])
+    assert db.get_issue("octo/widget#7") is None
 
 
 @pytest.mark.asyncio
