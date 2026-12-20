@@ -1400,3 +1400,54 @@ async def test_run_task_never_writes_artifact_cache_from_pr_head(
     await worker.run_task(task_kind=task_kind, inputs=inputs)
 
     assert calls == (["build", "capture"] if writes_cache else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("task_kind", "trigger", "expected"),
+    [
+        ("triage_issue", {}, ("issue", 1)),
+        ("review_pr", {"pr_number": 7}, ("issue", 7)),
+        (
+            "handle_comment",
+            {"comment": CommentInfo(id=55, author="alice", body="still broken", created_at=""), "pr_number": 7},
+            ("issue_comment", 55),
+        ),
+        (
+            "handle_review",
+            {"pr_number": 7, "review_payload": {"comment_id": 99, "body": "nit"}},
+            ("review_comment", 99),
+        ),
+    ],
+)
+async def test_run_task_reacts_eyes_on_its_trigger(
+    tmp_path: Path,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    task_kind: str,
+    trigger: dict[str, Any],
+    expected: tuple[str, int],
+) -> None:
+    inputs, _bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False)
+    monkeypatch.setattr(worker, "_build_prompt", lambda *args, **kwargs: "prompt")
+    monkeypatch.setattr(worker, "_run_rpc_blocking", lambda *args, **kwargs: "ok")
+
+    await worker.run_task(task_kind=task_kind, inputs=inputs, **trigger)
+
+    assert inputs.github.reactions == [("acme/widgets", *expected, "eyes")]
+
+
+@pytest.mark.asyncio
+async def test_run_task_proceeds_when_pickup_reaction_fails(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inputs, _bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False)
+
+    async def rejected(*_args: object, **_kwargs: object) -> None:
+        raise GitHubError(403, "Resource not accessible by integration")
+
+    inputs.github.add_reaction = rejected
+    monkeypatch.setattr(worker, "_build_prompt", lambda *args, **kwargs: "prompt")
+    monkeypatch.setattr(worker, "_run_rpc_blocking", lambda *args, **kwargs: "ok")
+
+    assert await worker.run_task(task_kind="triage_issue", inputs=inputs) == "ok"
