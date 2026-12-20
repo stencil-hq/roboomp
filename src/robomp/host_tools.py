@@ -28,7 +28,7 @@ from robomp.git_ops import GitCommandError, HeadDriftError
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import GitHubError, IssueInfo, PullRequestFileInfo, RepoInfo
 from robomp.issue_index import entry_state, parse_search_query
-from robomp.repo_config import GateSpec, GateStage, RepoProfile
+from robomp.repo_config import CustomLabelDimension, GateSpec, GateStage, RepoProfile
 from robomp.sandbox import (
     GitTransport,
     Workspace,
@@ -49,7 +49,6 @@ _REPO_COMMAND_SCRUBBED_ENV_KEYS: tuple[str, ...] = (
     "ROBOMP_REPLAY_TOKEN",
     "ROBOMP_GH_PROXY_HMAC_KEY",
 )
-_NEEDS_INFO_LABEL = "needs-info"
 _AGENT_HOME = Path("/srv/agent-home")
 _PRE_PR_CHECK_MAX_OUTPUT = 12_000
 _DIFF_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
@@ -161,6 +160,18 @@ def _run_coro(loop: asyncio.AbstractEventLoop, coro: Any) -> Any:
     return future.result()
 
 
+def _tool_description(bindings: ToolBindings, tool_name: str) -> str:
+    return persona.host_tool_description(
+        tool_name, profile=bindings.repo_profile, default_branch=bindings.repo.default_branch
+    )
+
+
+def _param_description(bindings: ToolBindings, tool_name: str, parameter_name: str) -> str:
+    return persona.host_tool_parameter_description(
+        tool_name, parameter_name, profile=bindings.repo_profile, default_branch=bindings.repo.default_branch
+    )
+
+
 def _issue_needs_info(bindings: ToolBindings) -> bool:
     row = bindings.db.get_issue(bindings.issue_key)
     return row is not None and row.state == "needs_info"
@@ -171,12 +182,13 @@ def _optional_label_error(exc: Exception) -> str:
 
 
 def _remove_needs_info_label(bindings: ToolBindings) -> bool:
+    label = bindings.repo_profile.triage.needs_info_label
+    if label is None:
+        return True
     try:
         _run_coro(
             bindings.loop,
-            bindings.github.remove_issue_label(
-                bindings.repo.full_name, _require_issue(bindings).number, _NEEDS_INFO_LABEL
-            ),
+            bindings.github.remove_issue_label(bindings.repo.full_name, _require_issue(bindings).number, label),
         )
     except GitHubError as exc:
         if exc.status == 404:
@@ -627,7 +639,8 @@ def _build_post_comment(bindings: ToolBindings) -> HostTool[Any, Any]:
         schedule_close = _should_schedule_autoclose(bindings, target_number)
         body_to_post = body
         if schedule_close is not None:
-            body_to_post = f"{body.rstrip()}\n\n{persona.question_autoclose_suffix(schedule_close)}"
+            suffix = persona.question_autoclose_suffix(schedule_close, profile=bindings.repo_profile)
+            body_to_post = f"{body.rstrip()}\n\n{suffix}"
         try:
             comment = _run_coro(
                 bindings.loop,
@@ -650,17 +663,17 @@ def _build_post_comment(bindings: ToolBindings) -> HostTool[Any, Any]:
 
     return host_tool(
         name="gh_post_comment",
-        description=persona.host_tool_description("gh_post_comment"),
+        description=_tool_description(bindings, "gh_post_comment"),
         parameters={
             "type": "object",
             "properties": {
                 "body": {
                     "type": "string",
-                    "description": persona.host_tool_parameter_description("gh_post_comment", "body"),
+                    "description": _param_description(bindings, "gh_post_comment", "body"),
                 },
                 "number": {
                     "type": "integer",
-                    "description": persona.host_tool_parameter_description("gh_post_comment", "number"),
+                    "description": _param_description(bindings, "gh_post_comment", "number"),
                 },
             },
             "required": ["body"],
@@ -944,7 +957,7 @@ def _build_release_ci_status(bindings: ToolBindings) -> HostTool[Any, Any]:
 
     return host_tool(
         name="release_ci_status",
-        description=persona.host_tool_description("release_ci_status"),
+        description=_tool_description(bindings, "release_ci_status"),
         parameters={"type": "object", "properties": {}, "additionalProperties": False},
         execute=execute,
     )
@@ -980,17 +993,17 @@ def _build_release_job_log(bindings: ToolBindings) -> HostTool[Any, Any]:
 
     return host_tool(
         name="release_job_log",
-        description=persona.host_tool_description("release_job_log"),
+        description=_tool_description(bindings, "release_job_log"),
         parameters={
             "type": "object",
             "properties": {
                 "job_id": {
                     "type": "integer",
-                    "description": persona.host_tool_parameter_description("release_job_log", "job_id"),
+                    "description": _param_description(bindings, "release_job_log", "job_id"),
                 },
                 "tail_lines": {
                     "type": "integer",
-                    "description": persona.host_tool_parameter_description("release_job_log", "tail_lines"),
+                    "description": _param_description(bindings, "release_job_log", "tail_lines"),
                 },
             },
             "required": ["job_id"],
@@ -1140,17 +1153,17 @@ def _build_release_retag(bindings: ToolBindings) -> HostTool[Any, Any]:
 
     return host_tool(
         name="release_retag",
-        description=persona.host_tool_description("release_retag"),
+        description=_tool_description(bindings, "release_retag"),
         parameters={
             "type": "object",
             "properties": {
                 "summary": {
                     "type": "string",
-                    "description": persona.host_tool_parameter_description("release_retag", "summary"),
+                    "description": _param_description(bindings, "release_retag", "summary"),
                 },
                 "skip_checks": {
                     "type": "boolean",
-                    "description": persona.host_tool_parameter_description("release_retag", "skip_checks"),
+                    "description": _param_description(bindings, "release_retag", "skip_checks"),
                 },
             },
             "required": ["summary"],
@@ -1184,21 +1197,21 @@ def _build_push_branch(bindings: ToolBindings) -> HostTool[Any, Any]:
 
     return host_tool(
         name="gh_push_branch",
-        description=persona.host_tool_description("gh_push_branch"),
+        description=_tool_description(bindings, "gh_push_branch"),
         parameters={
             "type": "object",
             "properties": {
                 "branch": {
                     "type": "string",
-                    "description": persona.host_tool_parameter_description("gh_push_branch", "branch"),
+                    "description": _param_description(bindings, "gh_push_branch", "branch"),
                 },
                 "base": {
                     "type": "string",
-                    "description": persona.host_tool_parameter_description("gh_push_branch", "base"),
+                    "description": _param_description(bindings, "gh_push_branch", "base"),
                 },
                 "skip_checks": {
                     "type": "boolean",
-                    "description": persona.host_tool_parameter_description("gh_push_branch", "skip_checks"),
+                    "description": _param_description(bindings, "gh_push_branch", "skip_checks"),
                 },
             },
             "additionalProperties": False,
@@ -1221,22 +1234,24 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
             _raise_command("gh_open_pr requires a non-empty 'title'.")
         if not isinstance(body, str) or not body.strip():
             _raise_command("gh_open_pr requires a non-empty 'body'.")
-        for required in ("## Repro", "## Cause", "## Fix", "## Verification"):
+        template = bindings.repo_profile.pr_template
+        for required in template.required_sections:
             if required not in body:
                 _raise_command(
                     f"PR body missing required section header {required!r}. "
                     "Follow the template in the system prompt verbatim."
                 )
-        # Auto-close keyword. GitHub closes the linked issue on merge only when
-        # one of `Fixes / Closes / Resolves #<n>` is present in the PR body.
-        n = _require_issue(bindings).number
-        accepted = [f"{kw} #{n}" for kw in ("Fixes", "Closes", "Resolves", "fixes", "closes", "resolves")]
-        if not any(form in body for form in accepted):
-            _raise_command(
-                f"PR body must include `Fixes #{n}` (or `Closes #{n}` / `Resolves #{n}`) so "
-                "GitHub auto-closes the issue when the PR merges. Put it at the end of the "
-                "Verification section per the template."
-            )
+        if template.require_closing_keyword:
+            # GitHub closes the linked issue on merge only when one of
+            # `Fixes / Closes / Resolves #<n>` is present in the PR body.
+            n = _require_issue(bindings).number
+            accepted = [f"{kw} #{n}" for kw in ("Fixes", "Closes", "Resolves", "fixes", "closes", "resolves")]
+            if not any(form in body for form in accepted):
+                _raise_command(
+                    f"PR body must include `Fixes #{n}` (or `Closes #{n}` / `Resolves #{n}`) so "
+                    "GitHub auto-closes the issue when the PR merges. Put it at the end of the "
+                    "PR body per the template."
+                )
         skip = bool(args.get("skip_checks", False))
         # Gates run against the tree that is actually published, after any
         # mutating gate's amend, so a red PR cannot be created.
@@ -1287,23 +1302,23 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
 
     return host_tool(
         name="gh_open_pr",
-        description=persona.host_tool_description("gh_open_pr"),
+        description=_tool_description(bindings, "gh_open_pr"),
         parameters={
             "type": "object",
             "properties": {
                 "title": {"type": "string"},
                 "body": {
                     "type": "string",
-                    "description": persona.host_tool_parameter_description("gh_open_pr", "body"),
+                    "description": _param_description(bindings, "gh_open_pr", "body"),
                 },
                 "base": {
                     "type": "string",
-                    "description": persona.host_tool_parameter_description("gh_open_pr", "base"),
+                    "description": _param_description(bindings, "gh_open_pr", "base"),
                 },
                 "draft": {"type": "boolean", "default": False},
                 "skip_checks": {
                     "type": "boolean",
-                    "description": persona.host_tool_parameter_description("gh_open_pr", "skip_checks"),
+                    "description": _param_description(bindings, "gh_open_pr", "skip_checks"),
                 },
             },
             "required": ["title", "body"],
@@ -1351,7 +1366,7 @@ def _build_request_review(bindings: ToolBindings) -> HostTool[Any, Any]:
 
     return host_tool(
         name="gh_request_review",
-        description=persona.host_tool_description("gh_request_review"),
+        description=_tool_description(bindings, "gh_request_review"),
         parameters={
             "type": "object",
             "properties": {
@@ -1404,7 +1419,7 @@ def _build_repro_record(bindings: ToolBindings) -> HostTool[Any, Any]:
 
     return host_tool(
         name="repro_record",
-        description=persona.host_tool_description("repro_record"),
+        description=_tool_description(bindings, "repro_record"),
         parameters={
             "type": "object",
             "properties": {
@@ -1414,7 +1429,7 @@ def _build_repro_record(bindings: ToolBindings) -> HostTool[Any, Any]:
                 "exit_code": {"type": "integer"},
                 "reproduced": {
                     "type": "boolean",
-                    "description": persona.host_tool_parameter_description("repro_record", "reproduced"),
+                    "description": _param_description(bindings, "repro_record", "reproduced"),
                 },
             },
             "required": ["title", "command", "output", "exit_code"],
@@ -1425,6 +1440,25 @@ def _build_repro_record(bindings: ToolBindings) -> HostTool[Any, Any]:
 
 
 # ---------- mark_unable_to_reproduce ----------
+def _add_needs_info_label(bindings: ToolBindings, label: str, result: dict[str, Any]) -> None:
+    try:
+        labels = _run_coro(
+            bindings.loop,
+            bindings.github.add_issue_labels(bindings.repo.full_name, _require_issue(bindings).number, [label]),
+        )
+        result["labels"] = list(labels)
+    except GitHubError as exc:
+        # Some repos have not created the optional status label yet. The
+        # durable behavior is the non-terminal sqlite state plus the visible
+        # info-request comment, so label setup must not block resumption.
+        log.warning("needs-info label failed", extra={"issue": bindings.issue_key, "err": str(exc)})
+        result["label_error"] = f"{exc.status} {exc.message}"
+    except Exception as exc:  # noqa: BLE001 - best-effort optional label setup
+        error = _optional_label_error(exc)
+        log.warning("needs-info label failed", extra={"issue": bindings.issue_key, "err": error})
+        result["label_error"] = error
+
+
 def _build_mark_unable(bindings: ToolBindings) -> HostTool[Any, Any]:
     def execute(args: dict[str, Any], _ctx: HostToolContext[Any]) -> str:
         diagnosis = args.get("diagnosis")
@@ -1436,6 +1470,7 @@ def _build_mark_unable(bindings: ToolBindings) -> HostTool[Any, Any]:
         body = persona.unable_to_reproduce_comment(
             diagnosis=diagnosis,
             info_needed=needed,
+            profile=bindings.repo_profile,
         )
         try:
             comment = _run_coro(
@@ -1446,31 +1481,16 @@ def _build_mark_unable(bindings: ToolBindings) -> HostTool[Any, Any]:
             _audit(bindings, "mark_unable_to_reproduce", args, error=str(exc))
             _raise_command(f"GitHub rejected comment: {exc.status} {exc.message}")
         result: dict[str, Any] = {"comment_id": comment.id, "state": "needs_info"}
-        try:
-            labels = _run_coro(
-                bindings.loop,
-                bindings.github.add_issue_labels(
-                    bindings.repo.full_name, _require_issue(bindings).number, [_NEEDS_INFO_LABEL]
-                ),
-            )
-            result["labels"] = list(labels)
-        except GitHubError as exc:
-            # Some repos have not created the optional status label yet. The
-            # durable behavior is the non-terminal sqlite state plus the visible
-            # info-request comment, so label setup must not block resumption.
-            log.warning("needs-info label failed", extra={"issue": bindings.issue_key, "err": str(exc)})
-            result["label_error"] = f"{exc.status} {exc.message}"
-        except Exception as exc:  # noqa: BLE001 - best-effort optional label setup
-            error = _optional_label_error(exc)
-            log.warning("needs-info label failed", extra={"issue": bindings.issue_key, "err": error})
-            result["label_error"] = error
+        needs_info_label = bindings.repo_profile.triage.needs_info_label
+        if needs_info_label is not None:
+            _add_needs_info_label(bindings, needs_info_label, result)
         bindings.db.set_issue_state(bindings.issue_key, "needs_info")
         _audit(bindings, "mark_unable_to_reproduce", args, result=result)
         return f"posted needs-info comment id={comment.id}"
 
     return host_tool(
         name="mark_unable_to_reproduce",
-        description=persona.host_tool_description("mark_unable_to_reproduce"),
+        description=_tool_description(bindings, "mark_unable_to_reproduce"),
         parameters={
             "type": "object",
             "properties": {
@@ -1508,7 +1528,7 @@ def _build_abort_task(bindings: ToolBindings) -> HostTool[Any, Any]:
 
     return host_tool(
         name="abort_task",
-        description=persona.host_tool_description("abort_task"),
+        description=_tool_description(bindings, "abort_task"),
         parameters={
             "type": "object",
             "properties": {
@@ -1555,13 +1575,13 @@ def _build_fetch_thread(bindings: ToolBindings) -> HostTool[Any, Any]:
 
     return host_tool(
         name="fetch_issue_thread",
-        description=persona.host_tool_description("fetch_issue_thread"),
+        description=_tool_description(bindings, "fetch_issue_thread"),
         parameters={
             "type": "object",
             "properties": {
                 "number": {
                     "type": "integer",
-                    "description": persona.host_tool_parameter_description("fetch_issue_thread", "number"),
+                    "description": _param_description(bindings, "fetch_issue_thread", "number"),
                 },
             },
             "additionalProperties": False,
@@ -1661,17 +1681,17 @@ def _build_search_issues(bindings: ToolBindings) -> HostTool[Any, Any]:
 
     return host_tool(
         name="gh_search_issues",
-        description=persona.host_tool_description("gh_search_issues"),
+        description=_tool_description(bindings, "gh_search_issues"),
         parameters={
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": persona.host_tool_parameter_description("gh_search_issues", "query"),
+                    "description": _param_description(bindings, "gh_search_issues", "query"),
                 },
                 "limit": {
                     "type": "integer",
-                    "description": persona.host_tool_parameter_description("gh_search_issues", "limit"),
+                    "description": _param_description(bindings, "gh_search_issues", "limit"),
                 },
             },
             "required": ["query"],
@@ -1747,27 +1767,27 @@ def _build_search_commits(bindings: ToolBindings) -> HostTool[Any, Any]:
 
     return host_tool(
         name="search_commits",
-        description=persona.host_tool_description("search_commits"),
+        description=_tool_description(bindings, "search_commits"),
         parameters={
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": persona.host_tool_parameter_description("search_commits", "query"),
+                    "description": _param_description(bindings, "search_commits", "query"),
                 },
                 "mode": {
                     "type": "string",
                     "enum": ["message", "patch"],
-                    "description": persona.host_tool_parameter_description("search_commits", "mode"),
+                    "description": _param_description(bindings, "search_commits", "mode"),
                 },
                 "paths": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": persona.host_tool_parameter_description("search_commits", "paths"),
+                    "description": _param_description(bindings, "search_commits", "paths"),
                 },
                 "limit": {
                     "type": "integer",
-                    "description": persona.host_tool_parameter_description("search_commits", "limit"),
+                    "description": _param_description(bindings, "search_commits", "limit"),
                 },
             },
             "required": ["query"],
@@ -1864,14 +1884,15 @@ def _build_close_duplicate(bindings: ToolBindings) -> HostTool[Any, Any]:
                 "duplicates another issue, say so in one gh_post_comment and leave the call to the maintainer.",
             )
 
-        comment_body = persona.duplicate_close_comment(header=header, body=body.strip())
+        comment_body = persona.duplicate_close_comment(header=header, body=body.strip(), profile=bindings.repo_profile)
         try:
             comment = _run_coro(bindings.loop, bindings.github.post_comment(repo, issue.number, comment_body))
         except GitHubError as exc:
             refuse(args, f"GitHub rejected the comment: {exc.status} {exc.message}")
         try:
-            if "duplicate" not in live.labels:
-                _run_coro(bindings.loop, bindings.github.add_issue_labels(repo, issue.number, ["duplicate"]))
+            duplicate_label = bindings.repo_profile.triage.duplicate_label
+            if duplicate_label is not None and duplicate_label not in live.labels:
+                _run_coro(bindings.loop, bindings.github.add_issue_labels(repo, issue.number, [duplicate_label]))
             _run_coro(bindings.loop, bindings.github.close_issue(repo, issue.number, reason=reason))
         except GitHubError as exc:
             refuse(
@@ -1885,21 +1906,21 @@ def _build_close_duplicate(bindings: ToolBindings) -> HostTool[Any, Any]:
 
     return host_tool(
         name="gh_close_duplicate",
-        description=persona.host_tool_description("gh_close_duplicate"),
+        description=_tool_description(bindings, "gh_close_duplicate"),
         parameters={
             "type": "object",
             "properties": {
                 "duplicate_of": {
                     "type": "integer",
-                    "description": persona.host_tool_parameter_description("gh_close_duplicate", "duplicate_of"),
+                    "description": _param_description(bindings, "gh_close_duplicate", "duplicate_of"),
                 },
                 "fixed_in": {
                     "type": "string",
-                    "description": persona.host_tool_parameter_description("gh_close_duplicate", "fixed_in"),
+                    "description": _param_description(bindings, "gh_close_duplicate", "fixed_in"),
                 },
                 "body": {
                     "type": "string",
-                    "description": persona.host_tool_parameter_description("gh_close_duplicate", "body"),
+                    "description": _param_description(bindings, "gh_close_duplicate", "body"),
                 },
             },
             "required": ["body"],
@@ -1909,13 +1930,6 @@ def _build_close_duplicate(bindings: ToolBindings) -> HostTool[Any, Any]:
     )
 
 
-_PRIMARY_TYPES = ("bug", "enhancement", "question", "proposal", "documentation", "wontfix", "invalid", "duplicate")
-_AUTO_PR_CLASSIFICATIONS = frozenset({"bug", "documentation"})
-_PRIORITIES = ("prio:p0", "prio:p1", "prio:p2", "prio:p3")
-_FUNCTIONAL = ("agent", "tool", "tui", "cli", "prompting", "sdk", "auth", "setup", "ux", "providers")
-_PLATFORMS = ("platform:linux", "platform:macos", "platform:windows", "platform:wsl")
-_PR_RANKS = ("review:p0", "review:p1", "review:p2", "review:p3")
-_PR_TYPES = ("feat", "fix", "docs", "refactor", "perf", "test", "chore", "ci", "build")
 _CLOSING_ISSUE_RE = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)", re.IGNORECASE)
 
 
@@ -1936,7 +1950,7 @@ def _enforce_impl_authorization(
         if row.pr_number is not None:
             return
         classification = row.classification
-        if classification in _AUTO_PR_CLASSIFICATIONS:
+        if classification in bindings.repo_profile.triage.auto_pr_types:
             return
     else:
         classification = None
@@ -1996,23 +2010,53 @@ def _build_fetch_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
 
     return host_tool(
         name="fetch_pr",
-        description=persona.host_tool_description("fetch_pr"),
+        description=_tool_description(bindings, "fetch_pr"),
         parameters={"type": "object", "properties": {}, "additionalProperties": False},
         execute=execute,
     )
 
 
+def _custom_dimension_properties(dimensions: Mapping[str, CustomLabelDimension]) -> dict[str, Any]:
+    return {
+        name: {
+            "type": "string",
+            "description": spec.description
+            or f"Optional label starting with `{spec.prefix}`. Omit when not applicable.",
+        }
+        for name, spec in dimensions.items()
+    }
+
+
+def _custom_dimension_labels(args: Mapping[str, Any], dimensions: Mapping[str, CustomLabelDimension]) -> list[str]:
+    labels: list[str] = []
+    for name, spec in dimensions.items():
+        value = args.get(name)
+        if not isinstance(value, str):
+            continue
+        value = value.strip()
+        if not value.startswith(spec.prefix):
+            continue
+        if spec.parent_label:
+            labels.append(spec.parent_label)
+        labels.append(value)
+    return labels
+
+
 def _build_classify_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
+    pr_review = bindings.repo_profile.pr_review
+    areas = bindings.repo_profile.effective_pr_review_areas()
+    custom_dims = bindings.repo_profile.effective_pr_review_custom_dimensions()
+
     def execute(args: dict[str, Any], _ctx: HostToolContext[Any]) -> str:
         _require_review_mode(bindings, "classify_pr", args)
         rank = args.get("rank")
-        if rank not in _PR_RANKS:
-            msg = f"classify_pr 'rank' must be one of {_PR_RANKS}; got {rank!r}."
+        if pr_review.rank_labels and rank not in pr_review.rank_labels:
+            msg = f"classify_pr 'rank' must be one of {pr_review.rank_labels}; got {rank!r}."
             _audit(bindings, "classify_pr", args, error=msg)
             _raise_command(msg)
         pr_type = args.get("type")
-        if pr_type not in _PR_TYPES:
-            msg = f"classify_pr 'type' must be one of {_PR_TYPES}; got {pr_type!r}."
+        if pr_review.type_labels and pr_type not in pr_review.type_labels:
+            msg = f"classify_pr 'type' must be one of {pr_review.type_labels}; got {pr_type!r}."
             _audit(bindings, "classify_pr", args, error=msg)
             _raise_command(msg)
         rationale = args.get("rationale")
@@ -2021,14 +2065,28 @@ def _build_classify_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
             _audit(bindings, "classify_pr", args, error=msg)
             _raise_command(msg)
 
-        labels: list[str] = ["triaged", str(rank), str(pr_type)]
-        for area in args.get("area") or ():
-            if isinstance(area, str) and area in _FUNCTIONAL:
-                labels.append(area)
-        provider = args.get("provider")
-        if isinstance(provider, str) and provider.strip() and provider.startswith("provider:"):
-            labels.append("providers")
-            labels.append(provider)
+        labels: list[str] = []
+        if pr_review.triaged_label is not None:
+            labels.append(pr_review.triaged_label)
+        if pr_review.rank_labels:
+            labels.append(str(rank))
+        else:
+            rank = None
+        if pr_review.type_labels:
+            labels.append(str(pr_type))
+        else:
+            pr_type = None
+        if areas:
+            for area in args.get("area") or ():
+                if isinstance(area, str) and area in areas:
+                    labels.append(area)
+        labels.extend(_custom_dimension_labels(args, custom_dims))
+        if rank is not None:
+            classification = str(rank)
+        elif pr_type is not None:
+            classification = str(pr_type)
+        else:
+            classification = "reviewed"
         try:
             applied = _run_coro(
                 bindings.loop,
@@ -2037,46 +2095,50 @@ def _build_classify_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
         except GitHubError as exc:
             _audit(bindings, "classify_pr", args, error=str(exc))
             _raise_command(f"GitHub rejected labels: {exc.status} {exc.message}")
-        bindings.db.set_issue_classification(bindings.issue_key, str(rank))
+        bindings.db.set_issue_classification(bindings.issue_key, classification)
         _audit(
             bindings,
             "classify_pr",
             args,
             result={"rank": rank, "type": pr_type, "labels": list(applied), "rationale": rationale},
         )
-        return f"classified PR as {rank}; labels applied: {', '.join(applied)}."
+        return f"classified PR as {classification}; labels applied: {', '.join(applied)}."
 
+    properties: dict[str, Any] = {}
+    required: list[str] = []
+    if pr_review.rank_labels:
+        properties["rank"] = {
+            "type": "string",
+            "enum": list(pr_review.rank_labels),
+            "description": _param_description(bindings, "classify_pr", "rank"),
+        }
+        required.append("rank")
+    if pr_review.type_labels:
+        properties["type"] = {
+            "type": "string",
+            "enum": list(pr_review.type_labels),
+            "description": _param_description(bindings, "classify_pr", "type"),
+        }
+        required.append("type")
+    if areas:
+        properties["area"] = {
+            "type": "array",
+            "items": {"type": "string", "enum": list(areas)},
+            "description": _param_description(bindings, "classify_pr", "area"),
+        }
+    properties.update(_custom_dimension_properties(custom_dims))
+    properties["rationale"] = {
+        "type": "string",
+        "description": _param_description(bindings, "classify_pr", "rationale"),
+    }
+    required.append("rationale")
     return host_tool(
         name="classify_pr",
-        description=persona.host_tool_description("classify_pr"),
+        description=_tool_description(bindings, "classify_pr"),
         parameters={
             "type": "object",
-            "properties": {
-                "rank": {
-                    "type": "string",
-                    "enum": list(_PR_RANKS),
-                    "description": persona.host_tool_parameter_description("classify_pr", "rank"),
-                },
-                "type": {
-                    "type": "string",
-                    "enum": list(_PR_TYPES),
-                    "description": persona.host_tool_parameter_description("classify_pr", "type"),
-                },
-                "area": {
-                    "type": "array",
-                    "items": {"type": "string", "enum": list(_FUNCTIONAL)},
-                    "description": persona.host_tool_parameter_description("classify_pr", "area"),
-                },
-                "provider": {
-                    "type": "string",
-                    "description": persona.host_tool_parameter_description("classify_pr", "provider"),
-                },
-                "rationale": {
-                    "type": "string",
-                    "description": persona.host_tool_parameter_description("classify_pr", "rationale"),
-                },
-            },
-            "required": ["rank", "type", "rationale"],
+            "properties": properties,
+            "required": required,
             "additionalProperties": False,
         },
         execute=execute,
@@ -2146,36 +2208,36 @@ def _build_pr_review_comment(bindings: ToolBindings) -> HostTool[Any, Any]:
 
     return host_tool(
         name="pr_review_comment",
-        description=persona.host_tool_description("pr_review_comment"),
+        description=_tool_description(bindings, "pr_review_comment"),
         parameters={
             "type": "object",
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": persona.host_tool_parameter_description("pr_review_comment", "path"),
+                    "description": _param_description(bindings, "pr_review_comment", "path"),
                 },
                 "line": {
                     "type": "integer",
-                    "description": persona.host_tool_parameter_description("pr_review_comment", "line"),
+                    "description": _param_description(bindings, "pr_review_comment", "line"),
                 },
                 "body": {
                     "type": "string",
-                    "description": persona.host_tool_parameter_description("pr_review_comment", "body"),
+                    "description": _param_description(bindings, "pr_review_comment", "body"),
                 },
                 "side": {
                     "type": "string",
                     "enum": ["RIGHT", "LEFT"],
                     "default": "RIGHT",
-                    "description": persona.host_tool_parameter_description("pr_review_comment", "side"),
+                    "description": _param_description(bindings, "pr_review_comment", "side"),
                 },
                 "start_line": {
                     "type": "integer",
-                    "description": persona.host_tool_parameter_description("pr_review_comment", "start_line"),
+                    "description": _param_description(bindings, "pr_review_comment", "start_line"),
                 },
                 "start_side": {
                     "type": "string",
                     "enum": ["RIGHT", "LEFT"],
-                    "description": persona.host_tool_parameter_description("pr_review_comment", "start_side"),
+                    "description": _param_description(bindings, "pr_review_comment", "start_side"),
                 },
             },
             "required": ["path", "line", "body"],
@@ -2408,19 +2470,19 @@ def _build_submit_pr_review(bindings: ToolBindings) -> HostTool[Any, Any]:
 
     return host_tool(
         name="submit_pr_review",
-        description=persona.host_tool_description("submit_pr_review"),
+        description=_tool_description(bindings, "submit_pr_review"),
         parameters={
             "type": "object",
             "properties": {
                 "body": {
                     "type": "string",
-                    "description": persona.host_tool_parameter_description("submit_pr_review", "body"),
+                    "description": _param_description(bindings, "submit_pr_review", "body"),
                 },
                 "event": {
                     "type": "string",
                     "enum": ["COMMENT"],
                     "default": "COMMENT",
-                    "description": persona.host_tool_parameter_description("submit_pr_review", "event"),
+                    "description": _param_description(bindings, "submit_pr_review", "event"),
                 },
             },
             "required": ["body"],
@@ -2462,14 +2524,14 @@ def _build_set_issue_labels(bindings: ToolBindings) -> HostTool[Any, Any]:
 
     return host_tool(
         name="set_issue_labels",
-        description=persona.host_tool_description("set_issue_labels"),
+        description=_tool_description(bindings, "set_issue_labels"),
         parameters={
             "type": "object",
             "properties": {
                 "labels": {"type": "array", "items": {"type": "string"}},
                 "number": {
                     "type": "integer",
-                    "description": persona.host_tool_parameter_description("set_issue_labels", "number"),
+                    "description": _param_description(bindings, "set_issue_labels", "number"),
                 },
             },
             "required": ["labels"],
@@ -2480,9 +2542,10 @@ def _build_set_issue_labels(bindings: ToolBindings) -> HostTool[Any, Any]:
 
 
 def _build_classify_issue(bindings: ToolBindings) -> HostTool[Any, Any]:
-    """Triage step. Pick a primary type, optional priority/functional/provider/platform,
-    apply labels on GitHub, persist the primary type in sqlite, and signal which workflow
-    branch the agent should follow."""
+    """Triage step. Pick a primary type plus the optional label dimensions the repo
+    profile configures, apply labels on GitHub, persist the primary type in sqlite,
+    and signal which workflow branch the agent should follow."""
+    triage = bindings.repo_profile.triage
 
     def execute(args: dict[str, Any], _ctx: HostToolContext[Any]) -> str:
         existing = bindings.db.get_issue(bindings.issue_key)
@@ -2503,8 +2566,8 @@ def _build_classify_issue(bindings: ToolBindings) -> HostTool[Any, Any]:
                 f"{existing.classification!r}. Continue with that workflow; do not re-classify."
             )
         primary = args.get("primary")
-        if primary not in _PRIMARY_TYPES:
-            msg = f"classify_issue 'primary' must be one of {_PRIMARY_TYPES}; got {primary!r}."
+        if primary not in triage.primary_types:
+            msg = f"classify_issue 'primary' must be one of {triage.primary_types}; got {primary!r}."
             _audit(bindings, "classify_issue", args, error=msg)
             _raise_command(msg)
         rationale = args.get("rationale")
@@ -2513,13 +2576,13 @@ def _build_classify_issue(bindings: ToolBindings) -> HostTool[Any, Any]:
             _audit(bindings, "classify_issue", args, error=msg)
             _raise_command(msg)
         priority = args.get("priority")
-        if primary == "bug":
-            if priority not in _PRIORITIES:
-                msg = f"classify_issue requires 'priority' in {_PRIORITIES} when primary=='bug'."
+        if triage.priority_labels and primary in triage.priority_required_types:
+            if priority not in triage.priority_labels:
+                msg = f"classify_issue requires 'priority' in {triage.priority_labels} when primary=={primary!r}."
                 _audit(bindings, "classify_issue", args, error=msg)
                 _raise_command(msg)
         else:
-            # Non-bug primaries: silently drop any priority the model included
+            # Other primaries: silently drop any priority the model included
             # rather than rejecting the call. Some models (notably gpt-5.5 over
             # OpenAI Completions) treat every property as required and loop
             # forever when a non-empty optional value triggers a hard error.
@@ -2536,21 +2599,20 @@ def _build_classify_issue(bindings: ToolBindings) -> HostTool[Any, Any]:
             branch_slug = None
 
         labels: list[str] = [primary]
-        if primary == "bug" and isinstance(priority, str):
+        if isinstance(priority, str):
             labels.append(priority)
-        for fn in args.get("functional") or ():
-            # Unknown functional tags are dropped silently — they aren't worth
-            # rejecting the whole classification over.
-            if isinstance(fn, str) and fn in _FUNCTIONAL:
-                labels.append(fn)
-        provider = args.get("provider")
-        if isinstance(provider, str) and provider.strip() and provider.startswith("provider:"):
-            labels.append("providers")
-            labels.append(provider)
+        if triage.area_labels:
+            for area in args.get("area") or ():
+                # Unknown area tags are dropped silently — they aren't worth
+                # rejecting the whole classification over.
+                if isinstance(area, str) and area in triage.area_labels:
+                    labels.append(area)
+        labels.extend(_custom_dimension_labels(args, triage.custom_dimensions))
         platform = args.get("platform")
-        if isinstance(platform, str) and platform in _PLATFORMS:
+        if triage.platform_labels and isinstance(platform, str) and platform in triage.platform_labels:
             labels.append(platform)
-        labels.append("triaged")
+        if triage.triaged_label is not None:
+            labels.append(triage.triaged_label)
 
         renamed_to: str | None = None
         if branch_slug:
@@ -2602,49 +2664,50 @@ def _build_classify_issue(bindings: ToolBindings) -> HostTool[Any, Any]:
         )
         # Echo back the workflow the agent should now follow. The persona prompt
         # already describes each branch; the tool result reminds it.
-        next_step = persona.classify_next_step(str(primary))
+        next_step = persona.classify_next_step(str(primary), profile=bindings.repo_profile)
         suffix = f" Branch renamed to `{renamed_to}`." if renamed_to else ""
         return f"classified as {primary}; labels applied: {', '.join(applied)}.{suffix} Next: {next_step}."
 
+    properties: dict[str, Any] = {
+        "primary": {
+            "type": "string",
+            "enum": list(triage.primary_types),
+            "description": _param_description(bindings, "classify_issue", "primary"),
+        },
+    }
+    if triage.priority_labels:
+        properties["priority"] = {
+            "type": "string",
+            "enum": list(triage.priority_labels),
+            "description": _param_description(bindings, "classify_issue", "priority"),
+        }
+    if triage.area_labels:
+        properties["area"] = {
+            "type": "array",
+            "items": {"type": "string", "enum": list(triage.area_labels)},
+            "description": _param_description(bindings, "classify_issue", "area"),
+        }
+    if triage.platform_labels:
+        properties["platform"] = {
+            "type": "string",
+            "enum": list(triage.platform_labels),
+            "description": _param_description(bindings, "classify_issue", "platform"),
+        }
+    properties.update(_custom_dimension_properties(triage.custom_dimensions))
+    properties["rationale"] = {
+        "type": "string",
+        "description": _param_description(bindings, "classify_issue", "rationale"),
+    }
+    properties["branch_slug"] = {
+        "type": "string",
+        "description": _param_description(bindings, "classify_issue", "branch_slug"),
+    }
     return host_tool(
         name="classify_issue",
-        description=persona.host_tool_description("classify_issue"),
+        description=_tool_description(bindings, "classify_issue"),
         parameters={
             "type": "object",
-            "properties": {
-                "primary": {
-                    "type": "string",
-                    "enum": list(_PRIMARY_TYPES),
-                    "description": persona.host_tool_parameter_description("classify_issue", "primary"),
-                },
-                "priority": {
-                    "type": "string",
-                    "enum": list(_PRIORITIES),
-                    "description": persona.host_tool_parameter_description("classify_issue", "priority"),
-                },
-                "functional": {
-                    "type": "array",
-                    "items": {"type": "string", "enum": list(_FUNCTIONAL)},
-                    "description": persona.host_tool_parameter_description("classify_issue", "functional"),
-                },
-                "provider": {
-                    "type": "string",
-                    "description": persona.host_tool_parameter_description("classify_issue", "provider"),
-                },
-                "platform": {
-                    "type": "string",
-                    "enum": list(_PLATFORMS),
-                    "description": persona.host_tool_parameter_description("classify_issue", "platform"),
-                },
-                "rationale": {
-                    "type": "string",
-                    "description": persona.host_tool_parameter_description("classify_issue", "rationale"),
-                },
-                "branch_slug": {
-                    "type": "string",
-                    "description": persona.host_tool_parameter_description("classify_issue", "branch_slug"),
-                },
-            },
+            "properties": properties,
             "required": ["primary", "rationale"],
             "additionalProperties": False,
         },

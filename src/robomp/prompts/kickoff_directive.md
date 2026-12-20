@@ -22,10 +22,10 @@ Working branch (checked out at cwd): `{{workspace.branch}}`
 
 ## What to do
 
-1. Classify first. MUST call `classify_issue(primary=..., priority=..., functional=[...], rationale=...)` before any other side effect, even if directive states answer. Labels: org triage.
+1. Classify first. MUST call `classify_issue(primary=..., rationale=..., ...)` (plus any applicable optional labels its schema exposes, e.g. `priority`, `area`) before any other side effect, even if directive states answer. Labels: org triage.
 
 2. Execute directive in same session on `{{workspace.branch}}`:
-   - Code change → commit on `{{workspace.branch}}`; then `gh_push_branch` + `gh_open_pr`. Both run `bun run fix`, then `bun check`, against worktree; `gh_open_pr` also runs the repo's full `bun run test` and refuses while it is red. On failure, fix cause and call again. PR body MUST use verbatim: `## Repro` / `## Cause` / `## Fix` / `## Verification`. Reply: single `gh_post_comment` linking PR.
+   - Code change → commit on `{{workspace.branch}}`; then `gh_push_branch` + `gh_open_pr` against `{{default_branch}}`.{{#if gates.has_push}} `gh_push_branch` runs pre-publish gate: {{gates.push}}.{{/if}}{{#if gates.has_open_pr}} `gh_open_pr` runs pre-publish gate: {{gates.open_pr}}, and refuses while any gate is red.{{/if}}{{#if gates.has_any}} On failure, fix cause and call again.{{else}} No repo-specific pre-publish gates configured: run the repository's own relevant checks and tests before pushing.{{/if}}{{#if pr_template.has_required_sections}} PR body MUST use verbatim sections, in order: {{pr_template.required_sections}}.{{/if}} Reply: single `gh_post_comment` linking PR.
    - Question / clarification → one `gh_post_comment`. No branch or PR.
    - Explicit stop / ignore → one acknowledging `gh_post_comment`; halt.
 

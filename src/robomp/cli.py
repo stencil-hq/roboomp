@@ -14,6 +14,7 @@ from typing import Any
 import click
 import uvicorn
 
+from robomp import persona
 from robomp.config import Settings, load_settings
 from robomp.db import INACTIVE_EVENT_STATES, get_database
 from robomp.github_backend import GitHubBackend
@@ -339,6 +340,7 @@ def config_check(as_json: bool) -> None:
             errors.append(f"{repo}: {exc}")
             continue
         repo_summaries[repo] = _check_profile(repo, profile, warnings, errors)
+        errors.extend(f"{repo}: {msg}" for msg in persona.validate_prompts(profile))
     summary["repos"] = repo_summaries
     summary["warnings"] = warnings
     summary["errors"] = errors

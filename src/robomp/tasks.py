@@ -723,7 +723,7 @@ async def handle_comment(
                 await github.post_comment(
                     repo.full_name,
                     issue.number,
-                    persona.finalized_issue_comment(),
+                    persona.finalized_issue_comment(profile=settings.for_repo(repo.full_name)),
                 )
             except GitHubError as exc:
                 log.warning("ack comment failed", extra={"err": str(exc)})
@@ -943,7 +943,7 @@ async def handle_pr_conversation(
                 await github.post_comment(
                     repo_full,
                     pr_number,
-                    persona.finalized_pr_comment(),
+                    persona.finalized_pr_comment(profile=settings.for_repo(repo_full)),
                 )
             except GitHubError as exc:
                 log.warning("ack comment failed", extra={"err": str(exc)})
@@ -967,7 +967,9 @@ async def handle_pr_conversation(
             "bare mention, prompting for request", extra={"repo": repo_full, "pr": pr_number, "author": comment.author}
         )
         try:
-            await github.post_comment(repo_full, pr_number, persona.bare_mention_reply())
+            await github.post_comment(
+                repo_full, pr_number, persona.bare_mention_reply(profile=settings.for_repo(repo_full))
+            )
         except GitHubError as exc:
             log.warning("bare mention reply failed", extra={"err": str(exc)})
         return

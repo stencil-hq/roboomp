@@ -267,7 +267,6 @@ def _build_extra_env(settings: Settings) -> dict[str, str]:
 _TERMINAL_TRIAGE_TOOLS: frozenset[str] = frozenset({"gh_open_pr", "mark_unable_to_reproduce", "abort_task"})
 _TERMINAL_REVIEW_TOOLS: frozenset[str] = frozenset({"submit_pr_review", "abort_task"})
 _TERMINAL_RELEASE_TOOLS: frozenset[str] = frozenset({"release_retag", "abort_task"})
-_PR_REQUIRING_CLASSIFICATIONS: frozenset[str] = frozenset({"bug", "documentation"})
 
 
 def _task_timeout(settings: Settings, repo_profile: RepoProfile, task_kind: str) -> float:
@@ -294,7 +293,7 @@ def _needs_completion_reminder(
     if task_kind != "triage_issue":
         return False
     row = inputs.db.get_issue(bindings.issue_key)
-    if row is None or row.classification not in _PR_REQUIRING_CLASSIFICATIONS:
+    if row is None or row.classification not in bindings.repo_profile.triage.auto_pr_types:
         return False
     return not (tools_called & _TERMINAL_TRIAGE_TOOLS)
 
@@ -384,6 +383,7 @@ def _drive_turn(
                     repo=inputs.repo,
                     release=inputs.release,
                     workspace=inputs.workspace,
+                    profile=bindings.repo_profile,
                 )
             elif task_kind == "review_pr":
                 assert inputs.issue is not None
@@ -391,6 +391,7 @@ def _drive_turn(
                     repo=inputs.repo,
                     issue=inputs.issue,
                     workspace=inputs.workspace,
+                    profile=bindings.repo_profile,
                 )
             else:
                 assert inputs.issue is not None
@@ -398,6 +399,7 @@ def _drive_turn(
                     repo=inputs.repo,
                     issue=inputs.issue,
                     workspace=inputs.workspace,
+                    profile=bindings.repo_profile,
                 )
         else:
             assert dirty is not None
@@ -418,6 +420,7 @@ def _drive_turn(
                     repo=inputs.repo,
                     release=inputs.release,
                     workspace=inputs.workspace,
+                    profile=bindings.repo_profile,
                 )
             else:
                 assert inputs.issue is not None
@@ -426,6 +429,7 @@ def _drive_turn(
                     issue=inputs.issue,
                     workspace=inputs.workspace,
                     dirty=dirty,
+                    profile=bindings.repo_profile,
                 )
         next_turn = _run(reminder)
         if next_turn is None:
@@ -486,31 +490,36 @@ def _build_prompt(
     thread: tuple[ThreadMessage, ...] = (),
     resuming: bool = False,
 ) -> str:
+    profile = inputs.settings.for_repo(inputs.repo.full_name)
     if task_kind == "handle_release_ci":
         assert inputs.release is not None
         renderer = persona.followup_release if resuming else persona.kickoff_release
-        return renderer(repo=inputs.repo, release=inputs.release, workspace=inputs.workspace)
+        return renderer(repo=inputs.repo, release=inputs.release, workspace=inputs.workspace, profile=profile)
     if task_kind == "triage_issue":
         assert inputs.issue is not None
         if resuming:
-            return persona.resume_triage(repo=inputs.repo, issue=inputs.issue, workspace=inputs.workspace)
+            return persona.resume_triage(
+                repo=inputs.repo, issue=inputs.issue, workspace=inputs.workspace, profile=profile
+            )
         if directive is not None:
             return persona.kickoff_directive(
                 repo=inputs.repo,
                 issue=inputs.issue,
                 workspace=inputs.workspace,
                 directive=directive,
+                profile=profile,
             )
         return persona.kickoff(
             repo=inputs.repo,
             issue=inputs.issue,
             workspace=inputs.workspace,
             candidates=duplicate_candidates(inputs.db, inputs.issue),
+            profile=profile,
         )
     if task_kind == "review_pr":
         assert inputs.issue is not None
         assert pr is not None
-        return persona.kickoff_pr_review(repo=inputs.repo, pr=pr, workspace=inputs.workspace)
+        return persona.kickoff_pr_review(repo=inputs.repo, pr=pr, workspace=inputs.workspace, profile=profile)
     if task_kind == "handle_comment":
         assert inputs.issue is not None
         assert comment is not None
@@ -534,6 +543,7 @@ def _build_prompt(
                 directive=directive,
                 pr_status=pr_status,
                 pr_number=pr_number,
+                profile=profile,
             )
         return persona.followup_comment(
             repo=inputs.repo,
@@ -543,6 +553,7 @@ def _build_prompt(
             pr_status=pr_status,
             pr_number=pr_number,
             thread=thread,
+            profile=profile,
         )
     if task_kind == "handle_review":
         assert review_payload is not None
@@ -565,6 +576,7 @@ def _build_prompt(
             comment_body=body,
             comment_path=path,
             comment_line_range=line_range,
+            profile=profile,
         )
     raise ValueError(f"unknown task kind: {task_kind!r}")
 
@@ -717,6 +729,7 @@ def _run_rpc_blocking(
             release=inputs.release,
             workspace=inputs.workspace,
             release_commit_prefix=repo_profile.release.commit_prefix,
+            profile=repo_profile,
         )
     elif task_kind == "review_pr":
         assert inputs.issue is not None
@@ -725,6 +738,7 @@ def _run_rpc_blocking(
             issue=inputs.issue,
             workspace=inputs.workspace,
             bot_login=inputs.settings.bot_login,
+            profile=repo_profile,
         )
     else:
         assert inputs.issue is not None
@@ -733,6 +747,7 @@ def _run_rpc_blocking(
             issue=inputs.issue,
             workspace=inputs.workspace,
             bot_login=inputs.settings.bot_login,
+            profile=repo_profile,
         )
 
     with RpcClient(
@@ -787,7 +802,7 @@ def _run_rpc_blocking(
             client.on_host_tool_completed(_on_host_tool_completed)
             client.on_message_update(_on_msg)
 
-            phases = persona.seed_phases(task_kind)
+            phases = persona.seed_phases(task_kind, profile=repo_profile)
             if phases:
                 try:
                     if task_kind in ("triage_issue", "review_pr") and not resuming:

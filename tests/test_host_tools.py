@@ -19,11 +19,32 @@ from robomp.db import Database
 from robomp.git_ops import PushResult
 from robomp.github_client import GitHubClient, IssueIndexEntry, IssueInfo, RepoInfo
 from robomp.host_tools import AbortController, ReleaseToolContext, ToolBindings, build
-from robomp.repo_config import BootstrapStep, GateSpec, GateStage, PrivateCacheSpec, RepoProfile, WorkspaceConfig
+from robomp.repo_config import (
+    BootstrapStep,
+    CustomLabelDimension,
+    GateSpec,
+    GateStage,
+    PrivateCacheSpec,
+    PrReviewConfig,
+    PrTemplateConfig,
+    RepoProfile,
+    TriageConfig,
+    WorkspaceConfig,
+)
 from robomp.sandbox import LocalGitTransport, Workspace
 
 # A JS/bun-style toolchain: autofix (mutating), typecheck, and a suite that only
 # gates PR creation. Each is skipped when `package.json` lacks the script.
+# Optional triage dimensions are opt-in per repo; tests that exercise area,
+# platform, and custom-prefix labels configure them explicitly.
+_LABELED_PROFILE = RepoProfile(
+    triage=TriageConfig(
+        area_labels=("agent", "tool", "tui"),
+        platform_labels=("platform:linux", "platform:macos"),
+        custom_dimensions={"provider": CustomLabelDimension(prefix="provider:", parent_label="providers")},
+    )
+)
+
 _BUN_FIX_GATE = GateSpec(name="fix", command=("bun", "run", "fix"), mutates=True, when_package_json_script="fix")
 _BUN_CHECK_GATE = GateSpec(name="check", command=("bun", "check"), when_package_json_script="check")
 _BUN_TEST_GATE = GateSpec(
@@ -1017,6 +1038,52 @@ def test_mark_unable_posts_comment_marks_needs_info_and_labels_issue(db: Databas
     assert issue and issue.state == "needs_info"
 
 
+def test_mark_unable_skips_label_when_needs_info_label_disabled(db: Database, tmp_path: Path) -> None:
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(201, json={"id": 321, "user": {"login": "robomp-bot"}, "body": "x", "created_at": "t"})
+
+    profile = RepoProfile(triage=TriageConfig(needs_info_label=None))
+    bindings, loop, t = _bindings(db, tmp_path, httpx.MockTransport(handler), repo_profile=profile)
+    try:
+        tool = next(x for x in build(bindings) if x.name == "mark_unable_to_reproduce")
+        tool.execute({"diagnosis": "needed exact version", "info_needed": "post the version"}, _ctx())
+    finally:
+        _stop_loop(loop, t)
+
+    assert paths == ["/repos/octo/widget/issues/42/comments"]
+    row = db._conn.execute(
+        "SELECT result_json FROM tool_calls WHERE issue_key=? AND tool='mark_unable_to_reproduce'",
+        (bindings.issue_key,),
+    ).fetchone()
+    assert row is not None and "label_error" not in row[0]
+    issue = db.get_issue(bindings.issue_key)
+    assert issue and issue.state == "needs_info"
+
+
+def test_repro_record_advances_needs_info_without_label_when_disabled(db: Database, tmp_path: Path) -> None:
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        return httpx.Response(500)
+
+    profile = RepoProfile(triage=TriageConfig(needs_info_label=None))
+    bindings, loop, t = _bindings(db, tmp_path, httpx.MockTransport(handler), repo_profile=profile)
+    db.set_issue_state(bindings.issue_key, "needs_info")
+    try:
+        tool = next(x for x in build(bindings) if x.name == "repro_record")
+        tool.execute({"title": "panic", "command": "run", "output": "boom", "exit_code": 1}, _ctx())
+    finally:
+        _stop_loop(loop, t)
+
+    assert requests == []
+    issue = db.get_issue(bindings.issue_key)
+    assert issue and issue.state == "reproducing"
+
+
 def test_mark_unable_keeps_needs_info_when_label_is_missing(db: Database, tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/labels"):
@@ -1177,14 +1244,14 @@ def test_classify_issue_applies_labels_and_persists_primary(db: Database, tmp_pa
             json=[{"name": n} for n in captured["body"]["labels"]],
         )
 
-    bindings, loop, t = _bindings(db, tmp_path, httpx.MockTransport(handler))
+    bindings, loop, t = _bindings(db, tmp_path, httpx.MockTransport(handler), repo_profile=_LABELED_PROFILE)
     try:
         tool = next(x for x in build(bindings) if x.name == "classify_issue")
         result = tool.execute(
             {
                 "primary": "bug",
                 "priority": "prio:p1",
-                "functional": ["tool", "agent"],
+                "area": ["tool", "agent", "unknown"],
                 "provider": "provider:openai",
                 "platform": "platform:macos",
                 "rationale": "tool call panics on empty arg on macOS",
@@ -1460,6 +1527,25 @@ def test_gh_close_duplicate_links_original_then_closes_as_duplicate(db: Database
     assert mutations[1] == ("PATCH", "/repos/octo/widget/issues/42", {"state": "closed", "state_reason": "duplicate"})
 
 
+@pytest.mark.parametrize(("duplicate_label", "expected_label_posts"), [(None, []), ("dupe", [["dupe"]])])
+def test_gh_close_duplicate_uses_profile_duplicate_label(
+    db: Database, tmp_path: Path, duplicate_label: str | None, expected_label_posts: list[list[str]]
+) -> None:
+    transport, calls = _close_duplicate_github(state="open")
+    profile = RepoProfile(triage=TriageConfig(duplicate_label=duplicate_label))
+    bindings, loop, t = _bindings(db, tmp_path, transport, repo_profile=profile)
+    db.set_issue_classification(bindings.issue_key, "duplicate")
+    try:
+        tool = next(x for x in build(bindings) if x.name == "gh_close_duplicate")
+        tool.execute({"duplicate_of": 7, "body": "Same crash; #7 tracks it."}, _ctx())
+    finally:
+        _stop_loop(loop, t)
+
+    label_posts = [b["labels"] for m, p, b in calls if m == "POST" and p.endswith("/labels")]
+    assert label_posts == expected_label_posts
+    assert calls[-1] == ("PATCH", "/repos/octo/widget/issues/42", {"state": "closed", "state_reason": "duplicate"})
+
+
 def test_gh_close_duplicate_fixed_in_commit_closes_completed(db: Database, tmp_path: Path) -> None:
     transport, calls = _close_duplicate_github(state="open")
     bindings, loop, t = _bindings(db, tmp_path, transport)
@@ -1617,6 +1703,7 @@ def _review_bindings(
     *,
     platform: str = "github",
     classified: bool = True,
+    repo_profile: RepoProfile | None = None,
 ) -> tuple[ToolBindings, asyncio.AbstractEventLoop, threading.Thread]:
     github = GitHubClient("token", transport=transport, platform=platform)
     loop, thread = _make_loop_in_background()
@@ -1645,6 +1732,7 @@ def _review_bindings(
         inbound_thread_number=99,
         inbound_is_pr=True,
         review_mode=True,
+        repo_profile=repo_profile if repo_profile is not None else RepoProfile(),
     )
     db.upsert_issue(
         key=bindings.issue_key,
@@ -1704,7 +1792,7 @@ def test_classify_pr_applies_review_labels_and_persists_rank(db: Database, tmp_p
         captured["body"] = json.loads(request.content)
         return httpx.Response(200, json=[{"name": label} for label in captured["body"]["labels"]])
 
-    bindings, loop, t = _review_bindings(db, tmp_path, httpx.MockTransport(handler))
+    bindings, loop, t = _review_bindings(db, tmp_path, httpx.MockTransport(handler), repo_profile=_LABELED_PROFILE)
     try:
         tool = next(x for x in build(bindings) if x.name == "classify_pr")
         result = tool.execute(
@@ -1735,6 +1823,123 @@ def test_classify_pr_rejects_bad_rank(db: Database, tmp_path: Path) -> None:
             tool.execute({"rank": "prio:p1", "type": "fix", "rationale": "wrong namespace"}, _ctx())
     finally:
         _stop_loop(loop, t)
+
+
+def test_default_profile_omits_optional_label_dimensions_from_classify_schemas(db: Database, tmp_path: Path) -> None:
+    transport = httpx.MockTransport(lambda _r: httpx.Response(500))
+    bindings, loop, t = _bindings(db, tmp_path, transport)
+    try:
+        issue_tool = next(x for x in build(bindings) if x.name == "classify_issue")
+    finally:
+        _stop_loop(loop, t)
+    review_bindings, loop, t = _review_bindings(db, tmp_path, transport)
+    try:
+        pr_tool = next(x for x in build(review_bindings) if x.name == "classify_pr")
+    finally:
+        _stop_loop(loop, t)
+
+    issue_props = issue_tool.parameters["properties"]
+    pr_props = pr_tool.parameters["properties"]
+    for absent in ("area", "platform", "provider", "functional"):
+        assert absent not in issue_props
+        assert absent not in pr_props
+    assert set(issue_props) == {"primary", "priority", "rationale", "branch_slug"}
+    assert set(pr_props) == {"rank", "type", "rationale"}
+    assert pr_tool.parameters["required"] == ["rank", "type", "rationale"]
+
+
+def test_classify_issue_honors_profile_without_priority_or_triaged_label(db: Database, tmp_path: Path) -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json=[{"name": n} for n in captured["body"]["labels"]])
+
+    profile = RepoProfile(
+        triage=TriageConfig(
+            priority_labels=(),
+            area_labels=("backend",),
+            custom_dimensions={"component": CustomLabelDimension(prefix="comp:")},
+            triaged_label=None,
+        )
+    )
+    bindings, loop, t = _bindings(db, tmp_path, httpx.MockTransport(handler), repo_profile=profile)
+    try:
+        tool = next(x for x in build(bindings) if x.name == "classify_issue")
+        tool.execute(
+            {
+                "primary": "bug",
+                "priority": "prio:p1",
+                "area": ["backend", "frontend"],
+                "component": " comp:parser ",
+                "rationale": "parser rejects valid input",
+            },
+            _ctx(),
+        )
+    finally:
+        _stop_loop(loop, t)
+
+    props = tool.parameters["properties"]
+    assert "priority" not in props
+    assert props["area"]["items"]["enum"] == ["backend"]
+    assert "comp:" in props["component"]["description"]
+    assert captured["body"]["labels"] == ["bug", "backend", "comp:parser"]
+    row = db.get_issue(bindings.issue_key)
+    assert row is not None and row.classification == "bug"
+
+
+def test_classify_pr_without_rank_labels_persists_type(db: Database, tmp_path: Path) -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json=[{"name": n} for n in captured["body"]["labels"]])
+
+    profile = RepoProfile(
+        triage=TriageConfig(area_labels=("core",)),
+        pr_review=PrReviewConfig(
+            rank_labels=(),
+            triaged_label=None,
+            custom_dimensions={"component": CustomLabelDimension(prefix="comp:", parent_label="components")},
+        ),
+    )
+    bindings, loop, t = _review_bindings(db, tmp_path, httpx.MockTransport(handler), repo_profile=profile)
+    try:
+        tool = next(x for x in build(bindings) if x.name == "classify_pr")
+        result = tool.execute(
+            {"type": "fix", "area": ["core", "ui"], "component": "comp:parser", "rationale": "scoped parser fix"},
+            _ctx(),
+        )
+    finally:
+        _stop_loop(loop, t)
+
+    assert "rank" not in tool.parameters["properties"]
+    assert tool.parameters["required"] == ["type", "rationale"]
+    assert captured["body"]["labels"] == ["fix", "core", "components", "comp:parser"]
+    assert "classified PR as fix" in result
+    row = db.get_issue(bindings.issue_key)
+    assert row is not None and row.classification == "fix"
+
+
+def test_classify_pr_without_rank_or_type_labels_persists_reviewed(db: Database, tmp_path: Path) -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json=[{"name": n} for n in captured["body"]["labels"]])
+
+    profile = RepoProfile(pr_review=PrReviewConfig(rank_labels=(), type_labels=()))
+    bindings, loop, t = _review_bindings(db, tmp_path, httpx.MockTransport(handler), repo_profile=profile)
+    try:
+        tool = next(x for x in build(bindings) if x.name == "classify_pr")
+        tool.execute({"rank": "review:p0", "type": "fix", "rationale": "looks fine"}, _ctx())
+    finally:
+        _stop_loop(loop, t)
+
+    assert tool.parameters["required"] == ["rationale"]
+    assert captured["body"]["labels"] == ["triaged"]
+    row = db.get_issue(bindings.issue_key)
+    assert row is not None and row.classification == "reviewed"
 
 
 def test_submit_pr_review_requires_prior_classify_pr(db: Database, tmp_path: Path) -> None:
@@ -2608,6 +2813,27 @@ def test_impl_gate_allows_bug_without_directive_to_reach_pr_validation(db: Datab
     assert "OWNER or allowlisted maintainer" not in msg
 
 
+@pytest.mark.parametrize(("classification", "allowed"), [("enhancement", True), ("bug", False)])
+def test_impl_gate_follows_profile_auto_pr_types(
+    db: Database, tmp_path: Path, classification: str, allowed: bool
+) -> None:
+    profile = RepoProfile(triage=TriageConfig(auto_pr_types=("enhancement",)))
+    bindings, loop, t = _bindings(
+        db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)), repo_profile=profile
+    )
+    db.set_issue_classification(bindings.issue_key, classification)
+    try:
+        tool = next(x for x in build(bindings) if x.name == "gh_open_pr")
+        with pytest.raises(RpcCommandError) as exc:
+            tool.execute({"title": "fix: x", "body": ""}, _ctx())
+    finally:
+        _stop_loop(loop, t)
+
+    msg = str(exc.value)
+    assert ("OWNER or allowlisted maintainer" not in msg) is allowed
+    assert ("requires a non-empty 'body'" in msg) is allowed
+
+
 def test_impl_gate_allows_existing_proposal_pr_to_reach_pr_validation(db: Database, tmp_path: Path) -> None:
     bindings, loop, t = _bindings(db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)))
     db.set_issue_classification(bindings.issue_key, "proposal")
@@ -3358,6 +3584,57 @@ def test_gh_push_branch_rejects_invalid_identity_scan_range(db: Database, tmp_pa
         assert "origin/main..HEAD" in row["error"]
     finally:
         _stop_loop(loop, thread)
+
+
+class _ReachedGates(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("template", "body"),
+    [
+        (PrTemplateConfig(required_sections=("## Summary",)), "## Summary\nshort\n\nFixes #42"),
+        (PrTemplateConfig(required_sections=(), require_closing_keyword=False), "free-form description"),
+        (
+            PrTemplateConfig(require_closing_keyword=False),
+            "## Repro\nr\n\n## Cause\nc\n\n## Fix\nf\n\n## Verification\nv\n",
+        ),
+    ],
+)
+def test_gh_open_pr_validates_body_against_profile_template(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, template: PrTemplateConfig, body: str
+) -> None:
+    def reached_gates(*_args: Any, **_kwargs: Any) -> None:
+        raise _ReachedGates
+
+    monkeypatch.setattr(host_tools, "_run_pre_publish_gates", reached_gates)
+    profile = RepoProfile(pr_template=template)
+    bindings, loop, t = _bindings(
+        db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)), repo_profile=profile
+    )
+    db.set_issue_classification(bindings.issue_key, "bug")
+    try:
+        tool = next(x for x in build(bindings) if x.name == "gh_open_pr")
+        with pytest.raises(_ReachedGates):
+            tool.execute({"title": "fix: x", "body": body}, _ctx())
+    finally:
+        _stop_loop(loop, t)
+
+
+def test_gh_open_pr_requires_custom_template_sections(db: Database, tmp_path: Path) -> None:
+    profile = RepoProfile(pr_template=PrTemplateConfig(required_sections=("## Summary", "## Testing")))
+    bindings, loop, t = _bindings(
+        db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)), repo_profile=profile
+    )
+    db.set_issue_classification(bindings.issue_key, "bug")
+    try:
+        tool = next(x for x in build(bindings) if x.name == "gh_open_pr")
+        with pytest.raises(RpcCommandError) as exc:
+            tool.execute({"title": "fix: x", "body": "## Summary\nshort\n\nFixes #42"}, _ctx())
+    finally:
+        _stop_loop(loop, t)
+
+    assert "## Testing" in str(exc.value)
 
 
 def test_gh_open_pr_requires_closes_keyword(db: Database, tmp_path: Path) -> None:

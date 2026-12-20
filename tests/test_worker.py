@@ -20,7 +20,7 @@ import pytest
 from robomp import worker
 from robomp.config import Settings
 from robomp.git_ops import DirtyState
-from robomp.repo_config import ArtifactCacheSpec, PrivateCacheSpec, RepoProfile, WorkspaceConfig
+from robomp.repo_config import ArtifactCacheSpec, PrivateCacheSpec, RepoProfile, TriageConfig, WorkspaceConfig
 
 
 class _FakeRpcClient:
@@ -198,11 +198,11 @@ def _patch_worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr("robomp.worker.host_tools.bootstrap_workspace", lambda _b: None)
     monkeypatch.setattr(
         "robomp.worker.persona.system_append",
-        lambda *, repo, issue, workspace, bot_login: "SYS",
+        lambda *, repo, issue, workspace, bot_login, profile=None: "SYS",
     )
     monkeypatch.setattr(
         "robomp.worker.persona.seed_phases",
-        lambda _kind: [dict(p) for p in _SEEDED_PHASES],
+        lambda _kind, *, profile=None: [dict(p) for p in _SEEDED_PHASES],
     )
 
 
@@ -722,6 +722,52 @@ async def test_run_rpc_stops_reminding_after_terminal_tool(
     fake = _FakeRpcClient.instances[0]
     # kickoff + 1 reminder; second reminder NOT sent because gh_open_pr fired.
     assert len(fake.prompts) == 2, fake.prompts
+
+
+def test_needs_completion_reminder_honors_profile_auto_pr_types(tmp_path: Path, settings: Settings) -> None:
+    """Classifications that require a PR come from `triage.auto_pr_types`, not a hardcoded set."""
+    inputs, bindings = _make_inputs_with_classification(tmp_path, settings, classification="feature")
+    bindings.repo_profile = RepoProfile(triage=TriageConfig(auto_pr_types=("feature",)))
+    assert worker._needs_completion_reminder(
+        task_kind="triage_issue",
+        inputs=inputs,
+        bindings=bindings,  # type: ignore[arg-type]
+        tools_called=set(),
+    )
+    bindings.repo_profile = RepoProfile(triage=TriageConfig(auto_pr_types=("documentation",)))
+    assert not worker._needs_completion_reminder(
+        task_kind="triage_issue",
+        inputs=inputs,
+        bindings=bindings,  # type: ignore[arg-type]
+        tools_called=set(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_run_task_threads_repo_profile_into_persona(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = RepoProfile(triage=TriageConfig(auto_pr_types=("feature",)))
+    monkeypatch.setattr(Settings, "for_repo", lambda self, _repo: profile)
+    inputs, _bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False)
+    seen: dict[str, object] = {}
+
+    def fake_system_append(**kwargs: Any) -> str:
+        seen["system_append"] = kwargs.get("profile")
+        return "SYS"
+
+    def fake_seed_phases(_kind: str, *, profile: RepoProfile | None = None) -> list[dict[str, Any]]:
+        seen["seed_phases"] = profile
+        return []
+
+    monkeypatch.setattr(worker.persona, "system_append", fake_system_append)
+    monkeypatch.setattr(worker.persona, "seed_phases", fake_seed_phases)
+    monkeypatch.setattr(worker, "_build_prompt", lambda *args, **kwargs: "prompt")
+
+    await worker.run_task(task_kind="triage_issue", inputs=inputs)
+
+    assert seen["system_append"] is profile
+    assert seen["seed_phases"] is profile
 
 
 @pytest.mark.asyncio
