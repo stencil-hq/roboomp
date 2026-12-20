@@ -1,0 +1,156 @@
+/* robomp design tokens: the Geist Glass chassis (pure black ramp, white-alpha
+   hairlines, top-lit gradient borders) with the operator-console flavor, an
+   amber → orange gradient that drives accent, focus, selection and the active
+   nav stroke. Purple (`--rb-signal`) is reserved for live / real-time state. */
+
+@property --rb-app-a {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #ffb224;
+}
+
+@property --rb-app-b {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #ff5d3a;
+}
+
+/* Pointer coordinates for the spotlight; non-inheriting so a nested host keeps its own. */
+@property --rb-mx {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: -999px;
+}
+
+@property --rb-my {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: -999px;
+}
+
+:root {
+  --rb-app-a: #ffb224;
+  --rb-app-b: #ff5d3a;
+
+  /* Chassis */
+  --rb-bg: #000000;
+  --rb-surface-1: #0a0a0a;
+  --rb-surface-2: #0f0f10;
+  --rb-surface-3: #19191b;
+
+  /* Hairlines */
+  --rb-border-subtle: rgba(255, 255, 255, 0.06);
+  --rb-border-default: rgba(255, 255, 255, 0.09);
+  --rb-border-strong: rgba(255, 255, 255, 0.14);
+  --rb-border-heavy: rgba(255, 255, 255, 0.22);
+
+  /* Ink */
+  --rb-text-primary: #ededed;
+  --rb-text-secondary: #a1a1a1;
+  --rb-text-tertiary: #757575;
+  --rb-text-disabled: #4f4f4f;
+
+  /* Glass (floating layers only) */
+  --rb-glass: rgba(18, 18, 20, 0.56);
+  --rb-glass-strong: rgba(20, 20, 22, 0.78);
+  --rb-blur: blur(18px) saturate(170%);
+  --rb-blur-strong: blur(30px) saturate(180%);
+
+  /* Status hues */
+  --rb-signal: #a86af4;
+  --rb-signal-900: #c9a4ff;
+  --rb-success: #4ade80;
+  --rb-success-900: #8df0b0;
+  --rb-warning: #f5b04a;
+  --rb-warning-800: #f8c070;
+  --rb-danger: #f4644a;
+  --rb-danger-800: #f7836e;
+
+  /* Cyanotype chart palette (fixed; never app-tinted) */
+  --rb-chart-fill: #1e7fa6;
+  --rb-chart-line: #75deff;
+  --rb-chart-star: #e6faff;
+  --rb-chart-cyan: #44cfff;
+  --rb-chart-danger-fill: #7a2a1f;
+  --rb-chart-danger-line: #f4644a;
+  --rb-chart-neutral-fill: #2e2e2e;
+  --rb-chart-neutral-line: #666666;
+  --rb-dither-cyan: conic-gradient(rgba(68, 207, 255, 0.25) 90deg, transparent 90deg 180deg, rgba(68, 207, 255, 0.25) 180deg 270deg, transparent 270deg);
+  --rb-dither-cyan-strong: conic-gradient(rgba(68, 207, 255, 0.6) 90deg, transparent 90deg 180deg, rgba(68, 207, 255, 0.6) 180deg 270deg, transparent 270deg);
+
+  /* Geometry */
+  --rb-radius-chip: 6px;
+  --rb-radius-control: 8px;
+  --rb-radius-card: 12px;
+  --rb-radius-modal: 16px;
+  --rb-radius-panel: 16px;
+  --rb-radius-pill: 999px;
+
+  /* Elevation */
+  --rb-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.5), 0 12px 32px -18px rgba(0, 0, 0, 0.9);
+  --rb-shadow-2:
+    0 0 0 1px rgba(255, 255, 255, 0.1), inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 24px 60px -12px rgba(0, 0, 0, 0.8);
+
+  /* Type */
+  --rb-font-sans: "Geist", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --rb-font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --rb-text-xs: 12px;
+  --rb-text-sm: 13px;
+  --rb-text-ui: 14px;
+  --rb-text-base: 15px;
+  --rb-text-lg: 18px;
+  --rb-text-xl: 24px;
+  --rb-text-2xl: 32px;
+  --rb-tracking-lg: -0.02em;
+  --rb-tracking-xl: -0.035em;
+  --rb-tracking-2xl: -0.045em;
+
+  /* Space */
+  --rb-space-1: 4px;
+  --rb-space-2: 8px;
+  --rb-space-3: 12px;
+  --rb-space-4: 16px;
+  --rb-space-5: 24px;
+  --rb-space-6: 32px;
+  --rb-space-7: 48px;
+
+  /* Chassis metrics */
+  --rb-topbar-h: 56px;
+  --rb-sidebar-w: 244px;
+
+  /* Motion */
+  --rb-ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --rb-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --rb-ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --rb-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --rb-dur-press: 120ms;
+  --rb-dur-hover: 160ms;
+  --rb-dur-pop: 180ms;
+  --rb-dur-modal: 220ms;
+  --rb-dur-sheet: 400ms;
+  --rb-stagger: 45ms;
+
+  /* Derived from the flavor */
+  --rb-app-gradient: linear-gradient(135deg, var(--rb-app-a), var(--rb-app-b));
+  --rb-app-a-10: color-mix(in oklab, var(--rb-app-a) 10%, transparent);
+  --rb-app-a-20: color-mix(in oklab, var(--rb-app-a) 20%, transparent);
+  --rb-app-a-35: color-mix(in oklab, var(--rb-app-a) 35%, transparent);
+  --rb-app-b-25: color-mix(in oklab, var(--rb-app-b) 25%, transparent);
+  --rb-accent: var(--rb-app-a);
+  --rb-accent-hover: color-mix(in oklab, var(--rb-app-a) 78%, #ffffff);
+  --rb-accent-active: color-mix(in oklab, var(--rb-app-a) 80%, #000000);
+  --rb-accent-muted: color-mix(in oklab, var(--rb-app-a) 22%, #000000);
+  --rb-accent-subtle: var(--rb-app-a-10);
+  --rb-on-accent: #000000;
+  --rb-focus-ring: 0 0 0 1px var(--rb-app-a), 0 0 0 4px var(--rb-app-a-20);
+  --rb-shadow-3:
+    0 0 0 1px rgba(255, 255, 255, 0.11), inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    0 40px 100px -20px rgba(0, 0, 0, 0.9), 0 0 120px -40px var(--rb-app-a-35);
+}
+
+@media (max-width: 1360px) {
+  :root {
+    --rb-sidebar-w: 224px;
+  }
+}

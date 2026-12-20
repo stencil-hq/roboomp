@@ -1,0 +1,385 @@
+/* Inverted-L shell: fixed frosted topbar + fixed sidebar framing one inset
+   panel in document flow. The document scrolls; the panel is not a scroller,
+   so `.rb-sticky-bar` docks under the topbar. */
+
+.rb-shell {
+  background: var(--rb-bg);
+  color: var(--rb-text-secondary);
+  min-height: 100dvh;
+  position: relative;
+}
+
+.rb-shell-defs {
+  height: 0;
+  overflow: hidden;
+  position: absolute;
+  width: 0;
+}
+
+.rb-ambient {
+  background:
+    radial-gradient(52% 46% at 68% -10%, color-mix(in oklab, var(--rb-app-a) 15%, transparent), transparent 70%),
+    radial-gradient(36% 36% at 96% -8%, color-mix(in oklab, var(--rb-app-b) 14%, transparent), transparent 70%),
+    radial-gradient(30% 40% at 0% 0%, rgba(255, 255, 255, 0.035), transparent 70%);
+  inset: 0;
+  pointer-events: none;
+  position: fixed;
+  z-index: 0;
+}
+
+.rb-shell-topbar {
+  -webkit-backdrop-filter: blur(18px) saturate(180%);
+  backdrop-filter: blur(18px) saturate(180%);
+  align-items: center;
+  background: rgba(0, 0, 0, 0.56);
+  box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0);
+  color: var(--rb-text-primary);
+  display: flex;
+  gap: 2px;
+  height: var(--rb-topbar-h);
+  inset: 0 0 auto 0;
+  padding: 0 14px 0 16px;
+  position: fixed;
+  transition: box-shadow 0.3s var(--rb-ease);
+  z-index: 60;
+}
+
+.rb-shell-topbar[data-scrolled] {
+  box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.rb-shell-sidebar {
+  bottom: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  left: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 8px 12px 12px;
+  position: fixed;
+  scrollbar-width: none;
+  top: var(--rb-topbar-h);
+  width: var(--rb-sidebar-w);
+  z-index: 20;
+}
+
+.rb-shell-sidebar::-webkit-scrollbar {
+  display: none;
+}
+
+.rb-shell-panel {
+  background: linear-gradient(180deg, rgba(13, 13, 14, 0.84), #0a0a0a 560px);
+  border-radius: var(--rb-radius-panel);
+  box-shadow: 0 40px 120px -40px rgba(0, 0, 0, 0.9);
+  display: flow-root;
+  margin: var(--rb-topbar-h) 8px 8px var(--rb-sidebar-w);
+  min-height: calc(100dvh - var(--rb-topbar-h) - 8px);
+  overflow: clip;
+  position: relative;
+  transform-origin: 50% var(--rb-recede-origin, 0px);
+  transition:
+    transform var(--rb-dur-sheet) var(--rb-ease-out),
+    filter var(--rb-dur-sheet) var(--rb-ease-out);
+  z-index: 10;
+}
+
+.rb-shell-panel::after {
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.2), rgba(255, 255, 255, 0.08) 120px, rgba(255, 255, 255, 0.06));
+  border-radius: inherit;
+  content: "";
+  inset: 0;
+  mask:
+    linear-gradient(#000 0 0) content-box exclude,
+    linear-gradient(#000 0 0);
+  padding: 1px;
+  pointer-events: none;
+  position: absolute;
+  z-index: 40;
+}
+
+/* While a dimming overlay is open the panel recedes a hair. */
+.rb-receded .rb-shell-panel {
+  filter: saturate(0.8) brightness(0.8);
+  transform: scale(0.992);
+}
+
+.rb-shell-scrim {
+  display: none;
+}
+
+.rb-shell-menu {
+  background: none;
+  border: 0;
+  border-radius: var(--rb-radius-control);
+  color: var(--rb-text-secondary);
+  cursor: pointer;
+  display: none;
+  flex: none;
+  height: 32px;
+  padding: 0;
+  place-items: center;
+  transition:
+    background 0.15s,
+    color 0.15s,
+    transform 0.1s;
+  width: 32px;
+}
+
+.rb-shell-menu:hover {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--rb-text-primary);
+}
+
+.rb-shell-menu:active {
+  transform: scale(0.94);
+}
+
+@media (max-width: 900px) {
+  .rb-shell-menu {
+    display: grid;
+  }
+
+  .rb-shell-sidebar {
+    -webkit-backdrop-filter: var(--rb-blur-strong);
+    backdrop-filter: var(--rb-blur-strong);
+    background: var(--rb-glass-strong);
+    box-shadow:
+      inset -1px 0 0 var(--rb-border-default),
+      30px 0 80px -20px rgba(0, 0, 0, 0.8);
+    transform: translateX(-100%);
+    transition:
+      transform 0.4s var(--rb-ease-drawer),
+      visibility 0s linear 0.4s;
+    visibility: hidden;
+    width: min(280px, 86vw);
+    z-index: 50;
+  }
+
+  .rb-shell[data-nav-open] .rb-shell-sidebar {
+    transform: none;
+    transition: transform 0.4s var(--rb-ease-drawer);
+    visibility: visible;
+  }
+
+  .rb-shell-scrim {
+    -webkit-backdrop-filter: blur(2px);
+    backdrop-filter: blur(2px);
+    background: rgba(0, 0, 0, 0.45);
+    display: block;
+    inset: var(--rb-topbar-h) 0 0 0;
+    opacity: 0;
+    pointer-events: none;
+    position: fixed;
+    transition: opacity 0.3s var(--rb-ease);
+    z-index: 45;
+  }
+
+  .rb-shell[data-nav-open] .rb-shell-scrim {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .rb-shell-panel {
+    margin: var(--rb-topbar-h) 8px 8px;
+  }
+}
+
+/* ─── Topbar furniture ─── */
+
+.rb-topbar-slash {
+  color: #333;
+  display: inline-flex;
+  flex: none;
+  font-size: 16px;
+  margin: 0 6px;
+  user-select: none;
+}
+
+.rb-topbar-spacer {
+  flex: 1;
+}
+
+/* ─── Sidebar navigation ─── */
+
+.rb-nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.rb-nav-heading {
+  align-items: center;
+  color: var(--rb-text-tertiary);
+  display: flex;
+  font-size: 12.5px;
+  font-weight: 500;
+  height: 28px;
+  justify-content: space-between;
+  padding: 0 10px;
+}
+
+.rb-nav-action {
+  display: inline-flex;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+
+.rb-nav-group:hover .rb-nav-action,
+.rb-nav-action:focus-within {
+  opacity: 1;
+}
+
+:where(.rb-nav-action) > :where(button, a) {
+  align-items: center;
+  background: none;
+  border: 0;
+  border-radius: var(--rb-radius-chip);
+  color: var(--rb-text-tertiary);
+  cursor: pointer;
+  display: inline-flex;
+  height: 22px;
+  justify-content: center;
+  padding: 0;
+  transition:
+    background 0.15s,
+    color 0.15s;
+  width: 22px;
+}
+
+:where(.rb-nav-action) > :where(button, a):hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--rb-text-primary);
+}
+
+.rb-nav-row {
+  align-items: center;
+  background: none;
+  border: 0;
+  border-radius: var(--rb-radius-control);
+  color: var(--rb-text-secondary);
+  cursor: pointer;
+  display: flex;
+  flex: none;
+  font-size: var(--rb-text-ui);
+  font-weight: 450;
+  gap: 10px;
+  height: 32px;
+  letter-spacing: -0.003em;
+  padding: 0 10px;
+  position: relative;
+  text-align: left;
+  transition:
+    background 0.15s,
+    color 0.15s;
+  white-space: nowrap;
+  width: 100%;
+}
+
+.rb-nav-icon {
+  color: var(--rb-text-tertiary);
+  display: inline-flex;
+  flex: none;
+  height: 16px;
+  transition: color 0.15s;
+  width: 16px;
+}
+
+.rb-nav-icon > svg {
+  height: 100%;
+  width: 100%;
+}
+
+.rb-nav-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rb-nav-label--mono {
+  font-family: var(--rb-font-mono);
+  font-size: 13px;
+}
+
+.rb-nav-count {
+  color: var(--rb-text-disabled);
+  font-family: var(--rb-font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  margin-left: auto;
+}
+
+.rb-nav-row:hover {
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--rb-text-primary);
+}
+
+.rb-nav-row:hover .rb-nav-icon {
+  color: var(--rb-text-secondary);
+}
+
+.rb-nav-row[aria-current="page"],
+.rb-nav-row[aria-current="page"]:hover {
+  background: rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  color: var(--rb-text-primary);
+}
+
+.rb-nav-row[aria-current="page"] .rb-nav-icon > svg {
+  stroke: url(#rb-app-gradient);
+}
+
+.rb-nav-row[aria-current="page"] .rb-nav-count {
+  color: var(--rb-text-secondary);
+}
+
+.rb-sidebar-card {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.04), rgba(255, 255, 255, 0.015));
+  border-radius: var(--rb-radius-card);
+  color: var(--rb-text-tertiary);
+  font-size: 12.5px;
+  line-height: 1.45;
+  margin-top: auto;
+  padding: 12px;
+  position: relative;
+}
+
+.rb-sidebar-card b,
+.rb-sidebar-card strong {
+  color: var(--rb-text-primary);
+  font-weight: 500;
+}
+
+.rb-sidebar-card-title {
+  align-items: center;
+  color: var(--rb-text-primary);
+  display: flex;
+  font-size: 13px;
+  font-weight: 500;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rb-shell-topbar,
+  .rb-shell-sidebar,
+  .rb-shell[data-nav-open] .rb-shell-sidebar,
+  .rb-shell-scrim,
+  .rb-shell-menu,
+  .rb-shell-panel,
+  .rb-nav-action,
+  .rb-nav-row,
+  .rb-nav-icon {
+    transition: none;
+  }
+
+  .rb-shell-menu:active {
+    transform: none;
+  }
+}

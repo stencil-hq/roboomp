@@ -20,5 +20,5 @@
     "useDefineForClassFields": true,
     "types": ["vite/client", "bun"]
   },
-  "include": ["src/**/*", "vite.config.ts"]
+  "include": ["src/**/*", "mock/**/*", "vite.config.ts"]
 }

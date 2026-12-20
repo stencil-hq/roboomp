@@ -1,0 +1,176 @@
+// Typed fetch layer for /api. Auth is the same-origin HttpOnly session cookie;
+// every non-GET also sends `X-Robomp-Console: 1` (the server's CSRF guard).
+// Every failure becomes an ApiError; unless `silent`, it is also surfaced as a
+// danger toast. 401 sends the app back to the unlock gate, 503 "console
+// disabled" to the disabled notice (no toast for either).
+
+import { toast } from "../ui";
+import { reportDisabled, reportUnauthenticated } from "./auth";
+import { qs, repoSegment } from "./query";
+import type {
+  BacklogResponse,
+  ConfigResponse,
+  InvitationResponse,
+  LabelsResponse,
+  LogsQuery,
+  LogsResponse,
+  OverviewResponse,
+  PromoteResponse,
+  QueueResponse,
+  ReleasesResponse,
+  RepoDetailResponse,
+  RepoItemsQuery,
+  RepoItemsResponse,
+  ReposResponse,
+  RunDetailResponse,
+  RunMutationResponse,
+  RunsQuery,
+  RunsResponse,
+  SessionResponse,
+  SetupResponse,
+  ToolsResponse,
+  TraceEntry,
+  TraceQuery,
+  TraceResponse,
+  WebhookResponse,
+} from "./types";
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly detail: string;
+  constructor(status: number, detail: string) {
+    super(detail);
+    this.name = "ApiError";
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+export interface RequestOptions {
+  method?: "GET" | "POST" | "DELETE";
+  body?: unknown;
+  signal?: AbortSignal;
+  /** Skip the error toast (polls report through the live indicator instead). */
+  silent?: boolean;
+}
+
+async function errorDetail(response: Response): Promise<string> {
+  try {
+    const body: unknown = await response.json();
+    if (body && typeof body === "object" && "detail" in body) {
+      return typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail);
+    }
+  } catch {
+    // Non-JSON error page (proxy, crash); fall through to the status text.
+  }
+  return response.statusText || `HTTP ${response.status}`;
+}
+
+export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const method = options.method ?? "GET";
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (method !== "GET") {
+    headers["Content-Type"] = "application/json";
+    headers["X-Robomp-Console"] = "1";
+  }
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method,
+      headers,
+      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      signal: options.signal,
+      credentials: "same-origin",
+    });
+  } catch (cause) {
+    if (cause instanceof DOMException && cause.name === "AbortError") throw cause;
+    const error = new ApiError(0, "Network error: the robomp server is unreachable");
+    if (!options.silent) toast("Request failed", { tone: "danger", description: error.detail, id: `err:${path}` });
+    throw error;
+  }
+  if (!response.ok) {
+    const error = new ApiError(response.status, await errorDetail(response));
+    // POST /api/session's own 401 means "wrong token" and is shown inline.
+    if (error.status === 401 && path !== "/api/session") {
+      reportUnauthenticated();
+      throw error;
+    }
+    if (error.status === 503 && error.detail.startsWith("console disabled")) {
+      reportDisabled();
+      throw error;
+    }
+    if (!options.silent) {
+      toast(method === "GET" ? "Could not load data" : "Action failed", {
+        tone: "danger",
+        description: `${error.status} · ${error.detail}`,
+        id: `err:${method}:${path}`,
+      });
+    }
+    throw error;
+  }
+  return (await response.json()) as T;
+}
+
+/**
+ * Runs a mutation, toasting `success` on completion. Errors are already
+ * toasted by `request`, so this resolves to `undefined` on failure.
+ */
+export async function runAction<T>(fn: () => Promise<T>, success?: string | ((result: T) => string)): Promise<T | undefined> {
+  try {
+    const result = await fn();
+    if (success) toast(typeof success === "string" ? success : success(result), { tone: "success" });
+    return result;
+  } catch (error) {
+    if (error instanceof ApiError) return undefined;
+    throw error;
+  }
+}
+
+type GetOpts = Pick<RequestOptions, "signal" | "silent">;
+
+const post = <T>(path: string, body?: unknown, o?: GetOpts) => request<T>(path, { method: "POST", body: body ?? {}, ...o });
+
+/** One typed function per contract endpoint. */
+export const api = {
+  session: (o?: GetOpts) => request<SessionResponse>("/api/session", o),
+  /** Exchanges the replay token for the session cookie; 401 = wrong token (not toasted). */
+  unlock: (token: string) => request<SessionResponse>("/api/session", { method: "POST", body: { token }, silent: true }),
+  lock: () => request<SessionResponse>("/api/session", { method: "DELETE" }),
+  config: (o?: GetOpts) => request<ConfigResponse>("/api/config", o),
+  overview: (o?: GetOpts) => request<OverviewResponse>("/api/overview", o),
+
+  runs: (q: RunsQuery, o?: GetOpts) => request<RunsResponse>(`/api/runs${qs(q)}`, o),
+  run: (id: string, o?: GetOpts) => request<RunDetailResponse>(`/api/runs/${encodeURIComponent(id)}`, o),
+  runTools: (id: string, o?: GetOpts) => request<ToolsResponse>(`/api/runs/${encodeURIComponent(id)}/tools`, o),
+  trace: (id: string, q: TraceQuery = {}, o?: GetOpts) => request<TraceResponse>(`/api/runs/${encodeURIComponent(id)}/trace${qs(q)}`, o),
+  traceEntry: (id: string, entryId: string, o?: GetOpts) =>
+    request<TraceEntry>(`/api/runs/${encodeURIComponent(id)}/trace/${encodeURIComponent(entryId)}`, o),
+  retry: (id: string) => post<RunMutationResponse>(`/api/runs/${encodeURIComponent(id)}/retry`),
+  cancel: (id: string) => post<RunMutationResponse>(`/api/runs/${encodeURIComponent(id)}/cancel`),
+  promote: (id: string) => post<PromoteResponse>(`/api/runs/${encodeURIComponent(id)}/promote`),
+  triage: (issue: string) => post<RunMutationResponse>("/api/triage", { issue }),
+
+  queue: (o?: GetOpts) => request<QueueResponse>("/api/queue", o),
+
+  repos: (o?: GetOpts) => request<ReposResponse>("/api/repos", o),
+  repo: (repo: string, o?: GetOpts) => request<RepoDetailResponse>(`/api/repos/${repoSegment(repo)}`, o),
+  repoItems: (repo: string, q: RepoItemsQuery, o?: GetOpts) => request<RepoItemsResponse>(`/api/repos/${repoSegment(repo)}/items${qs(q)}`, o),
+  releases: (repo: string, o?: GetOpts) => request<ReleasesResponse>(`/api/repos/${repoSegment(repo)}/releases`, o),
+  /** Can take tens of seconds on big repos; pass `silent` to render the error inline instead of toasting. */
+  backlog: (repo: string, dryRun: boolean, o?: GetOpts) =>
+    request<BacklogResponse>(`/api/repos/${repoSegment(repo)}/backlog`, { method: "POST", body: { dry_run: dryRun }, ...o }),
+
+  logs: (q: LogsQuery, o?: GetOpts) => request<LogsResponse>(`/api/logs${qs(q)}`, o),
+
+  setup: (o?: GetOpts) => request<SetupResponse>("/api/setup", o),
+  setupCheck: (o?: GetOpts) => post<SetupResponse>("/api/setup/check", { online: true }, o),
+  syncLabels: (repo: string, dryRun: boolean, o?: GetOpts) => post<LabelsResponse>(`/api/setup/repos/${repoSegment(repo)}/labels`, { dry_run: dryRun }, o),
+  ensureWebhook: (repo: string, o?: GetOpts) => post<WebhookResponse>(`/api/setup/repos/${repoSegment(repo)}/webhook`, undefined, o),
+  acceptInvitation: (repo: string, o?: GetOpts) => post<InvitationResponse>("/api/setup/invitations/accept", { repo }, o),
+};
+
+/** SSE endpoint URLs (cursor is appended by `createEventStream`). */
+export const streams = {
+  trace: (id: string) => `/api/runs/${encodeURIComponent(id)}/trace/stream`,
+  logs: (q: Omit<LogsQuery, "cursor" | "limit">) => `/api/logs/stream${qs(q)}`,
+};

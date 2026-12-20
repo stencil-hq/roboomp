@@ -1,0 +1,337 @@
+/* Setup checklist. Scoped with an `su-` prefix. */
+
+.su-readonly {
+  align-items: center;
+  display: inline-flex;
+  font-size: 12.5px;
+  gap: 6px;
+}
+
+.su-mode {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  font-size: 13px;
+  gap: 10px;
+}
+
+.su-layout {
+  align-items: start;
+  display: grid;
+  gap: 20px;
+  grid-template-columns: minmax(0, 1fr) 340px;
+}
+
+.su-main {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  min-width: 0;
+}
+
+.su-side {
+  position: sticky;
+  top: calc(var(--rb-topbar-h) + 20px);
+}
+
+@media (max-width: 1180px) {
+  .su-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .su-side {
+    position: static;
+  }
+}
+
+.su-problems {
+  display: grid;
+  gap: 8px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.su-problem-repo {
+  color: var(--rb-text-primary);
+}
+
+/* ─── Sections ─── */
+
+.su-section-title {
+  align-items: center;
+  display: inline-flex;
+  gap: 10px;
+}
+
+/* Step number: a small mono disc, like an install guide. */
+.su-step {
+  background: var(--rb-surface-3);
+  border-radius: var(--rb-radius-pill);
+  box-shadow: inset 0 0 0 1px var(--rb-border-strong);
+  color: var(--rb-text-primary);
+  display: inline-grid;
+  flex: none;
+  font-family: var(--rb-font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  height: 22px;
+  place-items: center;
+  width: 22px;
+}
+
+.su-section-body {
+  display: grid;
+}
+
+.su-none {
+  border-top: 1px solid var(--rb-border-subtle);
+  font-size: 13px;
+  margin: 0;
+  padding: 14px 16px;
+}
+
+.su-facts {
+  border-top: 1px solid var(--rb-border-subtle);
+  display: grid;
+  gap: 10px 24px;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  margin: 0;
+  padding: 14px 16px;
+}
+
+.su-facts > div {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.su-facts dt {
+  color: var(--rb-text-tertiary);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.su-facts dd {
+  color: var(--rb-text-primary);
+  font-size: 13px;
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.su-facts > .su-fact--wide {
+  grid-column: 1 / -1;
+}
+
+.su-file {
+  display: block;
+}
+
+.su-lanes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+/* ─── Check rows ─── */
+
+.su-checks {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.su-check {
+  align-items: start;
+  border-top: 1px solid var(--rb-border-subtle);
+  display: grid;
+  gap: 4px 16px;
+  grid-template-columns: 64px minmax(0, 1fr) auto;
+  padding: 12px 16px;
+}
+
+.su-check-status {
+  font-family: var(--rb-font-mono);
+  font-size: 12px;
+  padding-top: 1px;
+}
+
+.su-check-main {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.su-check-title {
+  color: var(--rb-text-primary);
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+.su-check-detail {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.su-check[data-status="skip"] .su-check-title {
+  color: var(--rb-text-secondary);
+}
+
+.su-check-action {
+  align-self: start;
+}
+
+.su-check-note {
+  align-items: center;
+  color: var(--rb-success-900);
+  display: flex;
+  font-size: 12.5px;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+/* Fix: an instruction line with inline commands and a copy button. */
+.su-fix {
+  align-items: start;
+  background: rgba(255, 255, 255, 0.025);
+  border-radius: var(--rb-radius-control);
+  box-shadow: inset 0 0 0 1px var(--rb-border-subtle);
+  color: var(--rb-text-secondary);
+  display: grid;
+  font-size: 13px;
+  gap: 8px;
+  grid-template-columns: 12px minmax(0, 1fr) auto;
+  margin-top: 6px;
+  padding: 6px 6px 6px 10px;
+}
+
+.su-fix > .rb-icon {
+  color: var(--rb-text-tertiary);
+  margin-top: 4px;
+}
+
+.su-fix-text {
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  padding-top: 1px;
+}
+
+.su-code {
+  background: rgba(255, 255, 255, 0.06);
+  border-radius: var(--rb-radius-chip);
+  color: var(--rb-text-primary);
+  font-family: var(--rb-font-mono);
+  font-size: 12.5px;
+  padding: 1px 5px;
+}
+
+.su-instruction {
+  margin-top: 8px;
+}
+
+.su-instruction-code {
+  margin: 8px 0;
+}
+
+@media (max-width: 640px) {
+  .su-check {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .su-check-action {
+    justify-self: start;
+  }
+}
+
+/* ─── Repositories ─── */
+
+.su-repo {
+  border-top: 1px solid var(--rb-border-subtle);
+}
+
+.su-repo-head {
+  align-items: center;
+  background: rgba(255, 255, 255, 0.02);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  justify-content: space-between;
+  padding: 10px 16px;
+}
+
+.su-repo-name {
+  color: var(--rb-text-primary);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.su-repo-name:hover {
+  text-decoration: underline;
+  text-decoration-color: var(--rb-border-heavy);
+  text-underline-offset: 3px;
+}
+
+.su-repo > .su-checks > .su-check {
+  padding-left: 28px;
+}
+
+/* ─── Add a repository ─── */
+
+.su-add-body {
+  display: grid;
+  gap: 12px;
+  padding: 0 16px 16px;
+}
+
+.su-add-p {
+  color: var(--rb-text-secondary);
+  font-size: 13px;
+  margin: 0;
+}
+
+/* ─── Label sync dialog ─── */
+
+.su-labels {
+  display: grid;
+  gap: 12px;
+}
+
+.su-labels-lede {
+  color: var(--rb-text-secondary);
+  font-size: 13px;
+  margin: 0;
+}
+
+.su-label-chip {
+  align-items: center;
+  border-radius: var(--rb-radius-pill);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--su-swatch, #888) 55%, transparent);
+  color: var(--rb-text-primary);
+  display: inline-flex;
+  font-family: var(--rb-font-mono);
+  font-size: 12px;
+  gap: 6px;
+  height: 22px;
+  padding: 0 9px;
+  background: color-mix(in oklab, var(--su-swatch, #888) 18%, transparent);
+}
+
+.su-swatch-cell {
+  align-items: center;
+  display: inline-flex;
+  gap: 8px;
+}
+
+.su-swatch {
+  background: var(--su-swatch, transparent);
+  border-radius: 4px;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+  display: inline-block;
+  height: 14px;
+  width: 14px;
+}
+
+.su-label-row--ok td {
+  color: var(--rb-text-tertiary);
+}

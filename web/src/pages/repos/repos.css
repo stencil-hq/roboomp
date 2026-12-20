@@ -1,0 +1,182 @@
+/* Repositories page. Scoped with an `rp-` prefix. Table ≥ 961px, cards below. */
+
+.rp-toolbar {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.rp-search {
+  max-width: 320px;
+  width: 100%;
+}
+
+.rp-count {
+  font-size: 12.5px;
+}
+
+.rp-name {
+  color: var(--rb-text-primary);
+  font-size: 13px;
+}
+
+a.rp-name:hover {
+  text-decoration: underline;
+  text-decoration-color: var(--rb-border-heavy);
+  text-underline-offset: 3px;
+}
+
+.rp-sep {
+  color: var(--rb-text-disabled);
+  margin: 0 6px;
+}
+
+.rp-fail {
+  color: var(--rb-danger-800);
+}
+
+.rp-live {
+  align-items: center;
+  color: var(--rb-signal-900);
+  display: inline-flex;
+  gap: 6px;
+}
+
+.rp-active {
+  align-items: center;
+  display: inline-flex;
+  font-family: var(--rb-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.rp-flags {
+  flex-wrap: nowrap;
+}
+
+/* Sortable header: the whole label is the button. */
+.rp-sort {
+  align-items: center;
+  background: none;
+  border: 0;
+  border-radius: var(--rb-radius-chip);
+  color: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  font: inherit;
+  gap: 4px;
+  margin: 0 -4px;
+  padding: 2px 4px;
+  white-space: nowrap;
+}
+
+.rp-sort > .rb-icon {
+  opacity: 0;
+  transition: opacity var(--rb-dur-hover) var(--rb-ease);
+}
+
+.rp-sort:hover,
+.rp-sort--active {
+  color: var(--rb-text-primary);
+}
+
+.rp-sort:hover > .rb-icon,
+.rp-sort--active > .rb-icon {
+  opacity: 1;
+}
+
+.rp-sort:focus-visible {
+  box-shadow: var(--rb-focus-ring);
+  outline: none;
+}
+
+/* Coverage: handled count over a square cyan bar (handled / open). */
+.rp-cov {
+  align-items: flex-end;
+  display: inline-flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 96px;
+}
+
+.rp-cov-num {
+  font-family: var(--rb-font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.rp-cov-track {
+  background: rgba(255, 255, 255, 0.04);
+  box-shadow: inset 0 0 0 1px var(--rb-border-subtle);
+  display: block;
+  height: 6px;
+  width: 100%;
+}
+
+.rp-cov-track > .rb-bar-cell {
+  height: 6px;
+}
+
+.rp-cov--wide {
+  align-items: stretch;
+  flex: 1;
+  min-width: 0;
+}
+
+/* ─── Cards (narrow) ─── */
+
+.rp-cards {
+  display: none;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.rp-card {
+  display: grid;
+  gap: 14px;
+  height: 100%;
+}
+
+.rp-card-head {
+  align-items: center;
+  display: flex;
+  gap: 8px;
+  justify-content: space-between;
+  min-width: 0;
+}
+
+.rp-card-head .rp-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-card-kv {
+  gap: 10px 16px;
+  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+}
+
+.rp-card-foot {
+  align-items: flex-end;
+  display: flex;
+  gap: 16px;
+}
+
+@media (max-width: 960px) {
+  .rp-table {
+    display: none;
+  }
+
+  .rp-cards {
+    display: grid;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rp-sort > .rb-icon {
+    transition: none;
+  }
+}
