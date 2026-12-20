@@ -45,8 +45,10 @@ ARG OMP_INSTALL_URL=https://omp.sh/install.sh
 #   MISE_VERSION=skip     install nothing (`[toolchains]` then needs your own mise)
 ARG MISE_VERSION=2026.12.13
 ARG MISE_INSTALL_URL=https://mise.run
-# pip requirement spec for the omp RPC client library.
-ARG OMP_RPC_SPEC=omp-rpc>=0.1.0
+# pip requirement spec for the omp RPC client library. omp-rpc is not on PyPI,
+# so the default builds it from the oh-my-pi monorepo; pin a commit with
+# `--build-arg OMP_RPC_SPEC="omp-rpc @ git+https://github.com/can1357/oh-my-pi@<sha>#subdirectory=sdk/python/omp-rpc"`.
+ARG OMP_RPC_SPEC="omp-rpc @ git+https://github.com/can1357/oh-my-pi@main#subdirectory=sdk/python/omp-rpc"
 
 # Container-fixed paths shared by the entrypoint / `robomp provision` (which
 # prepare them) and robomp's Settings, so a plain `docker run` agrees with
