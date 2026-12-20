@@ -11,15 +11,17 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
-from robomp.config import Settings, reset_settings_cache
+from robomp import github_events
+from robomp.config import Settings, load_settings, reset_settings_cache
 from robomp.dashboard import tail_jsonl
 from robomp.db import Database, close_database, get_database, issue_key
 from robomp.github_client import GitHubClient
 from robomp.manual_triage import InvalidIssueRef, ManualTriageTimeout, await_terminal_state, parse_issue_ref
 from robomp.queue import WorkerPool
 from robomp.sandbox import LocalGitTransport
-from robomp.server import create_app
+from robomp.server import _build_github_and_transport, create_app
 from tests.paused_pool import PausedPoolFactory
 
 
@@ -60,6 +62,31 @@ def test_create_app_runs_the_default_worker_pool(settings: Settings) -> None:
     assert pool._stop.is_set(), "the lifespan did not stop the pool"
     assert pool._workers == []
     assert dispatch[0].done()
+
+
+def test_build_github_and_transport_direct_mode(
+    proxy_env: dict[str, str], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("ROBOMP_GITHUB_MODE", "direct")
+    monkeypatch.setenv("ROBOMP_FORGE_API_URL", "https://git.corp.internal/api/v1")
+    monkeypatch.setenv("ROBOMP_FORGE_PLATFORM", "forgejo")
+    cfg = Settings()  # type: ignore[call-arg]
+
+    with caplog.at_level("WARNING", logger="robomp.server"):
+        github, transport = _build_github_and_transport(cfg)
+
+    assert isinstance(github, GitHubClient)
+    assert isinstance(transport, LocalGitTransport)
+    assert github.base_url == "https://git.corp.internal/api/v1"
+    assert any("direct-PAT mode" in record.getMessage() for record in caplog.records)
+
+
+def test_build_github_and_transport_proxy_mode_refuses_pat(settings: Settings) -> None:
+    cfg = settings.model_copy(
+        update={"github_mode": "proxy", "github_token": SecretStr("ghp_leaked_into_orchestrator")}
+    )
+    with pytest.raises(SystemExit, match="GITHUB_TOKEN"):
+        _build_github_and_transport(cfg)
 
 
 def _seed_db(settings: Settings) -> None:
@@ -951,6 +978,67 @@ def _post_issue_opened(
         content=body,
         headers=_signed_headers(secret, body, event="issues", delivery=delivery),
     )
+
+
+def test_webhook_routes_with_per_repo_profile_from_robomp_toml(
+    env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path = tmp_path / "robomp.toml"
+    config_path.write_text(
+        """
+[profiles.release-bot.release]
+enabled = true
+commit_prefix = "release: "
+
+[profiles.release-bot.pr_review]
+enabled = false
+skip_bots = ["renovate[bot]"]
+
+[repos."octo/widget"]
+profile = "release-bot"
+
+[repos."octo/plain"]
+""",
+        encoding="utf-8",
+    )
+    cfg = load_settings(config_path)
+    cfg.ensure_paths()
+
+    captured: dict[str, dict[str, object]] = {}
+    real_route = github_events.route
+
+    def spy(event_type: str, payload: dict[str, object], **kwargs: object) -> github_events.RouteDecision:
+        captured[str(payload["repository"]["full_name"])] = kwargs  # type: ignore[index]
+        return real_route(event_type, payload, **kwargs)
+
+    monkeypatch.setattr(github_events, "route", spy)
+    app = _create_app(cfg)
+    with TestClient(app) as client:
+        for n, repo in enumerate(("octo/widget", "octo/plain"), start=1):
+            body = json.dumps(
+                {
+                    "action": "opened",
+                    "issue": {"number": n, "user": {"login": "alice"}, "author_association": "NONE"},
+                    "repository": {"full_name": repo},
+                }
+            ).encode()
+            resp = client.post(
+                "/webhook/github",
+                content=body,
+                headers=_signed_headers("test-webhook-secret", body, event="issues", delivery=f"d-profile-{n}"),
+            )
+            assert resp.status_code == 202, resp.text
+        status_payload = client.get("/api/status").json()
+
+    widget = captured["octo/widget"]
+    assert widget["release_sentinel_enabled"] is True
+    assert widget["release_commit_prefix"] == "release: "
+    assert widget["pr_review_enabled"] is False
+    assert widget["pr_review_skip_bots"] == frozenset({"renovate"})
+    plain = captured["octo/plain"]
+    assert plain["release_sentinel_enabled"] is False
+    assert plain["pr_review_enabled"] is True
+    assert status_payload["runtime"]["release_sentinel_enabled"] is True
 
 
 def _post_pr_issue_comment(

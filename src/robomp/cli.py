@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shutil
 import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
 import click
 import uvicorn
 
-from robomp.config import Settings, get_settings
+from robomp.config import Settings, load_settings
 from robomp.db import INACTIVE_EVENT_STATES, get_database
+from robomp.github_backend import GitHubBackend
 from robomp.logging_config import configure_logging
 from robomp.manual_triage import (
     InvalidIssueRef,
@@ -20,36 +26,41 @@ from robomp.manual_triage import (
     enqueue_manual_triage,
     parse_issue_ref,
 )
-from robomp.proxy_client import GitHubProxyClient
+from robomp.repo_config import FileConfig, RepoProfile, load_file_config
 from robomp.sandbox import SandboxManager
-from robomp.server import create_app
+from robomp.server import _build_github_and_transport, create_app
+
+_DEFAULT_CONFIG_NAME = "robomp.toml"
+
+
+def _resolve_config_path(explicit: Path | None) -> Path | None:
+    """`--config`, then `ROBOMP_CONFIG`, then `./robomp.toml` if present."""
+    if explicit is not None:
+        return explicit
+    env_value = os.environ.get("ROBOMP_CONFIG", "").strip()
+    if env_value:
+        return Path(env_value)
+    local = Path.cwd() / _DEFAULT_CONFIG_NAME
+    return local if local.is_file() else None
+
+
+def _config_path() -> Path | None:
+    obj = click.get_current_context().find_root().obj
+    return obj.get("config_path") if isinstance(obj, dict) else None
 
 
 def _settings_or_die() -> Settings:
     try:
-        return get_settings()
+        return load_settings(_config_path())
     except Exception as exc:
         click.echo(f"configuration error: {exc}", err=True)
         sys.exit(2)
 
 
-def _require_proxy_mode(cfg: Settings) -> tuple[str, bytes]:
-    if cfg.github_token is not None:
-        raise SystemExit(
-            "robomp orchestrator refuses to start with GITHUB_TOKEN set in env. "
-            "The PAT must live only in the gh-proxy container."
-        )
-    if cfg.gh_proxy_url is None or cfg.gh_proxy_hmac_key is None:
-        raise SystemExit(
-            "robomp orchestrator requires ROBOMP_GH_PROXY_URL and "
-            "ROBOMP_GH_PROXY_HMAC_KEY (run gh-proxy in a sibling container)."
-        )
-    return cfg.gh_proxy_url, cfg.gh_proxy_hmac_key.get_secret_value().encode("utf-8")
-
-
-def _build_github(cfg: Settings) -> GitHubProxyClient:
-    base_url, key = _require_proxy_mode(cfg)
-    return GitHubProxyClient(base_url=base_url, hmac_key=key)
+def _build_github(cfg: Settings) -> GitHubBackend:
+    """Forge backend for one-shot CLI commands; same mode rules as `serve`."""
+    github, _transport = _build_github_and_transport(cfg)
+    return github
 
 
 def _default_wait_timeout(cfg: Settings) -> float:
@@ -57,8 +68,18 @@ def _default_wait_timeout(cfg: Settings) -> float:
 
 
 @click.group()
-def main() -> None:
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path, dir_okay=False),
+    default=None,
+    help="Path to robomp.toml (default: $ROBOMP_CONFIG, else ./robomp.toml if present).",
+)
+@click.pass_context
+def main(ctx: click.Context, config_path: Path | None) -> None:
     """roboomp control surface."""
+    ctx.ensure_object(dict)
+    ctx.obj["config_path"] = _resolve_config_path(config_path)
 
 
 @main.command()
@@ -88,7 +109,7 @@ def triage(issue_ref: str, wait_timeout: float | None) -> None:
     configure_logging(cfg.log_dir)
     cfg.ensure_paths()
     try:
-        repo_full, number = parse_issue_ref(issue_ref)
+        repo_full, number = parse_issue_ref(issue_ref, web_url=cfg.forge_web_url)
     except InvalidIssueRef as exc:
         click.echo(str(exc), err=True)
         sys.exit(2)
@@ -229,6 +250,118 @@ def cleanup(issue_key: str) -> None:
     sandbox.remove_workspace(repo=row.repo, number=row.number)
     db.set_issue_state(issue_key, "abandoned")
     click.echo(f"cleaned up {issue_key}")
+
+
+@main.group("config")
+def config_group() -> None:
+    """Inspect and validate robomp.toml."""
+
+
+def _missing_executable(command: tuple[str, ...]) -> str | None:
+    exe = command[0]
+    return None if shutil.which(exe) is not None else exe
+
+
+def _check_profile(repo: str, profile: RepoProfile, warnings: list[str], errors: list[str]) -> dict[str, Any]:
+    for prompts_dir in profile.prompts_dirs:
+        if not prompts_dir.is_dir():
+            errors.append(f"{repo}: prompts_dir {prompts_dir} does not exist")
+    for step in profile.workspace.bootstrap:
+        if (exe := _missing_executable(step.command)) is not None:
+            warnings.append(f"{repo}: bootstrap step {step.name!r} executable {exe!r} not found on PATH")
+    for gate in profile.gates:
+        if (exe := _missing_executable(gate.command)) is not None:
+            warnings.append(f"{repo}: gate {gate.name!r} executable {exe!r} not found on PATH")
+    return {
+        "prompts_dirs": [str(p) for p in profile.prompts_dirs],
+        "bootstrap": [step.name for step in profile.workspace.bootstrap],
+        "gates": {stage: [g.name for g in profile.gates_for_stage(stage)] for stage in ("push", "open_pr", "retag")},
+        "artifact_caches": [cache.name for cache in profile.artifact_caches],
+        "pr_review_enabled": profile.pr_review.enabled,
+        "release_enabled": profile.release.enabled,
+    }
+
+
+@config_group.command("check")
+@click.option("--json", "as_json", is_flag=True, help="Emit the summary as JSON.")
+def config_check(as_json: bool) -> None:
+    """Validate settings, robomp.toml, and every configured repo profile.
+
+    Exits 0 when valid, 2 on errors. Missing gate/bootstrap executables are
+    warnings only: they may exist inside the agent sandbox image.
+    """
+    config_path = _config_path()
+    errors: list[str] = []
+    warnings: list[str] = []
+    file_cfg: FileConfig | None = None
+    cfg: Settings | None = None
+
+    if config_path is not None:
+        try:
+            file_cfg = load_file_config(config_path)
+        except Exception as exc:
+            errors.append(f"{config_path}: {exc}")
+    try:
+        cfg = load_settings(config_path)
+    except Exception as exc:
+        errors.append(f"settings: {exc}")
+
+    summary: dict[str, Any] = {"config_path": str(config_path) if config_path is not None else None}
+    if cfg is not None:
+        try:
+            github_mode: str | None = cfg.resolved_github_mode
+        except Exception as exc:
+            github_mode = None
+            errors.append(f"github mode: {exc}")
+        summary.update(
+            github_mode=github_mode,
+            forge_platform=cfg.forge_platform,
+            forge_api_url=cfg.forge_api_url,
+            forge_web_url=cfg.forge_web_url,
+            brand_name=cfg.brand_name,
+        )
+        if cfg.prompts_dir is not None and not cfg.prompts_dir.is_dir():
+            errors.append(f"prompts_dir {cfg.prompts_dir} does not exist")
+
+    repos: set[str] = set()
+    resolve: Callable[[str], RepoProfile] | None = None
+    if file_cfg is not None:
+        repos |= file_cfg.configured_repos()
+        resolve = file_cfg.resolve_repo
+    if cfg is not None:
+        repos |= cfg.repo_allowlist
+        resolve = cfg.for_repo  # runtime path: what `serve` will actually use
+    repo_summaries: dict[str, Any] = {}
+    for repo in sorted(repos) if resolve is not None else ():
+        try:
+            profile = resolve(repo)
+        except Exception as exc:
+            errors.append(f"{repo}: {exc}")
+            continue
+        repo_summaries[repo] = _check_profile(repo, profile, warnings, errors)
+    summary["repos"] = repo_summaries
+    summary["warnings"] = warnings
+    summary["errors"] = errors
+    summary["valid"] = not errors
+
+    for warning in warnings:
+        click.echo(f"warning: {warning}", err=True)
+    if as_json:
+        click.echo(json.dumps(summary, indent=2, sort_keys=True))
+    else:
+        click.echo(f"config: {summary['config_path'] or '(none; env only)'}")
+        if cfg is not None:
+            click.echo(f"github mode: {summary['github_mode']}  forge: {cfg.forge_platform} {cfg.forge_web_url}")
+        for repo, info in repo_summaries.items():
+            gates = ", ".join(f"{stage}={len(names)}" for stage, names in info["gates"].items())
+            click.echo(
+                f"{repo:<40} gates[{gates}] bootstrap={len(info['bootstrap'])} "
+                f"pr_review={info['pr_review_enabled']} release={info['release_enabled']}"
+            )
+        for error in errors:
+            click.echo(f"error: {error}", err=True)
+        click.echo("OK" if not errors else f"{len(errors)} error(s)")
+    sys.exit(0 if not errors else 2)
 
 
 if __name__ == "__main__":

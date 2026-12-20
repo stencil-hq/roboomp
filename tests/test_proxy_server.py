@@ -1440,6 +1440,77 @@ async def test_git_clone_rejects_unsafe_url(proxy_settings: Settings, clone_url:
     assert not (Path(proxy_settings.workspace_root) / "_pool" / "octo__widget").exists()
 
 
+async def test_git_clone_custom_forge_accepts_matching_url(
+    proxy_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_git_clone(target: Path, **kwargs: object) -> None:
+        captured.update(kwargs)
+
+    monkeypatch.setattr("robomp.proxy.server.git_clone", fake_git_clone)
+    cfg = proxy_settings.model_copy(update={"forge_web_url": "https://Git.Corp.Internal/"})
+    app = _build_app(cfg)
+    body = b'{"repo":"octo/widget","clone_url":"https://git.corp.internal/octo/widget","default_branch":"main"}'
+    async with await _async_client(app) as client:
+        resp = await client.post(
+            "/gh/v1/git/clone",
+            content=body,
+            headers={**_signed("POST", "/gh/v1/git/clone", body), "Content-Type": "application/json"},
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert captured["clone_url"] == "https://Git.Corp.Internal/octo/widget.git"
+    assert captured["auth_url"] == "https://Git.Corp.Internal/octo/widget.git"
+    assert captured["token"] == _TOKEN
+
+
+@pytest.mark.parametrize(
+    ("forge_web_url", "clone_url"),
+    [
+        ("https://git.corp.internal", "https://github.com/octo/widget.git"),  # default forge no longer trusted
+        ("https://git.corp.internal", "https://git.corp.internal.evil.example/octo/widget.git"),  # host suffix
+        ("https://git.corp.internal", "https://git.corp.internal:8443/octo/widget.git"),  # port not configured
+        ("https://git.corp.internal", "http://git.corp.internal/octo/widget.git"),  # scheme downgrade
+        ("https://git.corp.internal:8443", "https://git.corp.internal/octo/widget.git"),  # configured port missing
+        ("https://git.corp.internal/gitea", "https://git.corp.internal/octo/widget.git"),  # base path missing
+        ("https://git.corp.internal/gitea", "https://git.corp.internal/other/octo/widget.git"),  # wrong base path
+    ],
+)
+async def test_git_clone_custom_forge_rejects_mismatched_url(
+    proxy_settings: Settings, forge_web_url: str, clone_url: str
+) -> None:
+    cfg = proxy_settings.model_copy(update={"forge_web_url": forge_web_url})
+    app = _build_app(cfg)
+    body = b'{"repo":"octo/widget","clone_url":"' + clone_url.encode() + b'","default_branch":"main"}'
+    async with await _async_client(app) as client:
+        resp = await client.post(
+            "/gh/v1/git/clone",
+            content=body,
+            headers={**_signed("POST", "/gh/v1/git/clone", body), "Content-Type": "application/json"},
+        )
+    assert resp.status_code == 400, resp.text
+    assert not (Path(cfg.workspace_root) / "_pool" / "octo__widget").exists()
+
+
+async def test_git_clone_custom_forge_with_port_and_base_path(
+    proxy_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, object] = {}
+    monkeypatch.setattr("robomp.proxy.server.git_clone", lambda target, **kwargs: captured.update(kwargs))
+    cfg = proxy_settings.model_copy(update={"forge_web_url": "http://forge.lan:3000/gitea"})
+    app = _build_app(cfg)
+    body = b'{"repo":"octo/widget","clone_url":"http://forge.lan:3000/gitea/octo/widget.git","default_branch":"main"}'
+    async with await _async_client(app) as client:
+        resp = await client.post(
+            "/gh/v1/git/clone",
+            content=body,
+            headers={**_signed("POST", "/gh/v1/git/clone", body), "Content-Type": "application/json"},
+        )
+    assert resp.status_code == 200, resp.text
+    assert captured["clone_url"] == "http://forge.lan:3000/gitea/octo/widget.git"
+
+
 async def test_git_push_rejects_attacker_pushurl(proxy_settings: Settings, upstream_repo: Path) -> None:
     """`origin` keeps a legit fetch URL but a separate `pushurl` points at an
     attacker host. `git push` would use the pushurl, so the guard MUST refuse

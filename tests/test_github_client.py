@@ -534,3 +534,29 @@ def test_missing_tag_and_release_return_none() -> None:
     )
     assert _run_async(client.get_tag_sha("octo/widget", "v1.2.3")) is None
     assert _run_async(client.get_release_by_tag("octo/widget", "v1.2.3")) is None
+
+
+def test_custom_base_url_routes_async_and_sync_requests() -> None:
+    seen: list[httpx.URL] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.url)
+        return httpx.Response(200, json={"ok": True})
+
+    client = GitHubClient("tok", base_url="https://git.example.com/api/v1/", transport=httpx.MockTransport(handler))
+    assert client.base_url == "https://git.example.com/api/v1"
+    _run_async(client.request("GET", "/repos/o/r"))
+    client.request_sync("GET", "/repos/o/r")
+    assert [(u.host, u.path) for u in seen] == [("git.example.com", "/api/v1/repos/o/r")] * 2
+
+
+def test_default_base_url_is_github_api() -> None:
+    seen: list[httpx.URL] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.url)
+        return httpx.Response(200, json={})
+
+    client = GitHubClient("tok", transport=httpx.MockTransport(handler))
+    client.request_sync("GET", "/repos/o/r")
+    assert seen[0].host == "api.github.com"

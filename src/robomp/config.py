@@ -1,22 +1,75 @@
-"""Env-driven configuration for roboomp."""
+"""Runtime configuration for roboomp.
+
+Precedence (highest first): explicit init kwargs > process env > `.env` >
+`robomp.toml` global tables > field defaults. `load_settings()` is the
+entrypoint that reads `robomp.toml`; a bare `Settings()` is env-only.
+"""
 
 from __future__ import annotations
 
 import random
+from contextvars import ContextVar
 from functools import cache
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import Field, SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, PrivateAttr, SecretStr, field_validator, model_validator
+from pydantic.fields import FieldInfo
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
+
+from robomp.repo_config import (
+    FileConfig,
+    PolicyOverrides,
+    PrReviewConfig,
+    ReleaseConfig,
+    RepoProfile,
+    load_file_config,
+)
 
 ThinkingLevel = Literal["off", "low", "medium", "high", "xhigh", "max"]
+GitHubMode = Literal["auto", "proxy", "direct"]
+ForgePlatform = Literal["github", "forgejo"]
+
+# `robomp.toml` being applied by the in-flight `load_settings()` call; read by
+# `_TomlDefaultsSource` (sources are built per instantiation with no hook to
+# pass state through `Settings()`).
+_LOADING_FILE_CONFIG: ContextVar[FileConfig | None] = ContextVar("robomp_loading_file_config", default=None)
+_EMPTY_FILE_CONFIG = FileConfig()
+
+
+def _blank_to_none(value: object) -> object:
+    if isinstance(value, str) and not value.strip():
+        return None
+    return value
+
+
+def _normalize_forge_url(value: str) -> str:
+    cleaned = value.strip().rstrip("/")
+    if not cleaned.startswith(("http://", "https://")):
+        raise ValueError(f"forge URL must start with http:// or https://: {value!r}")
+    return cleaned
+
+
+class _TomlDefaultsSource(PydanticBaseSettingsSource):
+    """Lowest-precedence source: `robomp.toml` global tables, keyed by env alias
+    so env / `.env` values for the same field win in the source merge."""
+
+    def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
+        return None, field_name, False
+
+    def __call__(self) -> dict[str, Any]:
+        file_config = _LOADING_FILE_CONFIG.get()
+        if file_config is None:
+            return {}
+        fields = self.settings_cls.model_fields
+        return {(fields[name].alias or name): value for name, value in file_config.flat_env_defaults().items()}
 
 
 class Settings(BaseSettings):
     """Strongly-typed runtime configuration.
 
-    Loaded from process env, optionally pre-populated by `.env`.
+    Loaded from process env, optionally pre-populated by `.env`; global
+    defaults can come from `robomp.toml` via `load_settings()`.
     """
 
     model_config = SettingsConfigDict(
@@ -26,6 +79,21 @@ class Settings(BaseSettings):
         case_sensitive=False,
     )
 
+    # Parsed `robomp.toml`, attached by `load_settings()`. None for env-only
+    # deployments and `model_construct` instances.
+    _file_config: FileConfig | None = PrivateAttr(default=None)
+
+    # Path of the `robomp.toml` in effect (informational once loaded).
+    config_file: Path | None = Field(None, alias="ROBOMP_CONFIG")
+
+    # GitHub / forge access. `auto` picks gh-proxy when ROBOMP_GH_PROXY_URL is
+    # set and direct PAT otherwise; `proxy` / `direct` pin the mode and reject
+    # credentials belonging to the other one.
+    github_mode: GitHubMode = Field("auto", alias="ROBOMP_GITHUB_MODE")
+    forge_platform: ForgePlatform = Field("github", alias="ROBOMP_FORGE_PLATFORM")
+    forge_api_url: str = Field("https://api.github.com", alias="ROBOMP_FORGE_API_URL")
+    forge_web_url: str = Field("https://github.com", alias="ROBOMP_FORGE_WEB_URL")
+
     # GitHub
     # `github_token` is REQUIRED on the gh-proxy side (it holds the PAT) and
     # OPTIONAL on the orchestrator side when `gh_proxy_url` is configured —
@@ -34,6 +102,7 @@ class Settings(BaseSettings):
     github_token: SecretStr | None = Field(None, alias="GITHUB_TOKEN")
     github_webhook_secret: SecretStr = Field(..., alias="GITHUB_WEBHOOK_SECRET")
     bot_login: str = Field(..., alias="ROBOMP_BOT_LOGIN")
+    brand_name: str = Field("robomp", alias="ROBOMP_BRAND_NAME")
     git_author_name: str | None = Field(None, alias="ROBOMP_GIT_AUTHOR_NAME")
     git_author_email: str = Field(..., alias="ROBOMP_GIT_AUTHOR_EMAIL")
     repo_allowlist_raw: str = Field("", alias="ROBOMP_REPO_ALLOWLIST")
@@ -113,6 +182,15 @@ class Settings(BaseSettings):
     workspace_root: Path = Field(Path("./data/workspaces"), alias="ROBOMP_WORKSPACE_ROOT")
     sqlite_path: Path = Field(Path("./data/robomp.sqlite"), alias="ROBOMP_SQLITE_PATH")
     log_dir: Path = Field(Path("./data/logs"), alias="ROBOMP_LOG_DIR")
+    # Prompt template override dir; lowest-precedence entry of every repo's
+    # `RepoProfile.prompts_dirs` (after repo/profile/global `robomp.toml` dirs).
+    prompts_dir: Path | None = Field(None, alias="ROBOMP_PROMPTS_DIR")
+    agent_home_dir: Path | None = Field(None, alias="ROBOMP_AGENT_HOME_DIR")
+
+    # Sandbox: per-slot unix users for agent processes.
+    slot_group: str = Field("omp", alias="ROBOMP_SLOT_GROUP")
+    slot_uid_base: int = Field(2001, alias="ROBOMP_SLOT_UID_BASE")
+    slot_isolation: Literal["auto", "enabled", "disabled"] = Field("auto", alias="ROBOMP_SLOT_ISOLATION")
 
     # Server
     bind_host: str = Field("0.0.0.0", alias="ROBOMP_BIND_HOST")
@@ -177,6 +255,27 @@ class Settings(BaseSettings):
     # at boot. Costs a dependency re-download on the next run for that issue.
     reclaim_workspace_caches: bool = Field(True, alias="ROBOMP_RECLAIM_WORKSPACE_CACHES")
 
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        return (init_settings, env_settings, dotenv_settings, file_secret_settings, _TomlDefaultsSource(settings_cls))
+
+    @field_validator("config_file", "prompts_dir", "agent_home_dir", mode="before")
+    @classmethod
+    def _blank_path_unset(cls, value: object) -> object:
+        return _blank_to_none(value)
+
+    @field_validator("forge_api_url", "forge_web_url", mode="after")
+    @classmethod
+    def _normalize_forge_urls(cls, value: str) -> str:
+        return _normalize_forge_url(value)
+
     @field_validator("bot_login", mode="after")
     @classmethod
     def _require_bot_login(cls, value: str) -> str:
@@ -236,6 +335,9 @@ class Settings(BaseSettings):
     def _validate_proxy_or_pat(self) -> Settings:
         """Enforce mutual exclusion between PAT and proxy mode.
 
+        `proxy`: PAT forbidden, proxy URL + HMAC key required.
+        `direct`: proxy URL / HMAC key forbidden, PAT required.
+        `auto`:
         - Both set → reject (silent fallback to direct GitHub would defeat
           the isolation goal).
         - Proxy URL set but no HMAC key (or vice versa) → reject (gh-proxy
@@ -245,6 +347,20 @@ class Settings(BaseSettings):
         has_token = self.github_token is not None
         has_url = bool(self.gh_proxy_url)
         has_key = self.gh_proxy_hmac_key is not None
+        if self.github_mode == "proxy":
+            if has_token:
+                raise ValueError(
+                    "ROBOMP_GITHUB_MODE=proxy forbids GITHUB_TOKEN — the PAT belongs to gh-proxy, not the orchestrator."
+                )
+            if not (has_url and has_key):
+                raise ValueError("ROBOMP_GITHUB_MODE=proxy requires ROBOMP_GH_PROXY_URL and ROBOMP_GH_PROXY_HMAC_KEY.")
+            return self
+        if self.github_mode == "direct":
+            if has_url or has_key:
+                raise ValueError("ROBOMP_GITHUB_MODE=direct forbids ROBOMP_GH_PROXY_URL and ROBOMP_GH_PROXY_HMAC_KEY.")
+            if not has_token:
+                raise ValueError("ROBOMP_GITHUB_MODE=direct requires GITHUB_TOKEN.")
+            return self
         if has_token and has_url:
             raise ValueError(
                 "GITHUB_TOKEN and ROBOMP_GH_PROXY_URL are mutually exclusive — "
@@ -261,6 +377,12 @@ class Settings(BaseSettings):
             )
         return self
 
+    @property
+    def resolved_github_mode(self) -> Literal["proxy", "direct"]:
+        if self.github_mode == "proxy" or (self.github_mode == "auto" and self.gh_proxy_url):
+            return "proxy"
+        return "direct"
+
     @field_validator("repo_allowlist_raw", mode="before")
     @classmethod
     def _coerce_allowlist(cls, v: object) -> str:
@@ -274,8 +396,60 @@ class Settings(BaseSettings):
 
     @property
     def repo_allowlist(self) -> frozenset[str]:
-        items = [piece.strip().lower() for piece in self.repo_allowlist_raw.split(",")]
+        """`ROBOMP_REPO_ALLOWLIST` plus every `[repos]` key of `robomp.toml`."""
+        items = {piece.strip().lower() for piece in self.repo_allowlist_raw.split(",")}
+        if self._file_config is not None:
+            items |= self._file_config.configured_repos()
         return frozenset(item for item in items if item)
+
+    def for_repo(self, repo: str) -> RepoProfile:
+        """Resolved per-repo policy: `robomp.toml` layers with env settings bridged in.
+
+        Env-level policy settings sit above the top-level `robomp.toml`
+        defaults but below the repo's own table and its profile.
+        `ROBOMP_PROMPTS_DIR` is the lowest-precedence prompts dir.
+        """
+        file_config = self._file_config or _EMPTY_FILE_CONFIG
+        profile = file_config.resolve_repo(repo, env_overrides=self._env_policy_overrides())
+        if self.prompts_dir is not None and self.prompts_dir not in profile.prompts_dirs:
+            profile = profile.model_copy(update={"prompts_dirs": (*profile.prompts_dirs, self.prompts_dir)})
+        return profile
+
+    def _env_policy_overrides(self) -> PolicyOverrides:
+        """Env policy fields as a policy layer.
+
+        Without `robomp.toml` every field is bridged (env-only deployments);
+        with it, only fields set explicitly (env / `.env` / init) are, so
+        unset env defaults never mask TOML values.
+        """
+        bridge_all = self._file_config is None
+        explicit = self.model_fields_set
+
+        def wants(name: str) -> bool:
+            return bridge_all or name in explicit
+
+        pr_review: dict[str, Any] = {}
+        if wants("pr_review_enabled"):
+            pr_review["enabled"] = self.pr_review_enabled
+        if wants("pr_review_skip_bots_raw"):
+            pr_review["skip_bots"] = tuple(sorted(self.pr_review_skip_bots))
+        release: dict[str, Any] = {}
+        for field_name, key in (
+            ("release_sentinel_enabled", "enabled"),
+            ("release_commit_prefix", "commit_prefix"),
+            ("release_max_rounds", "max_rounds"),
+            ("release_task_timeout_seconds", "task_timeout_seconds"),
+        ):
+            if wants(field_name):
+                release[key] = getattr(self, field_name)
+        if self.release_model and self.release_model.strip() and wants("release_model"):
+            release["models"] = self.release_model_pool
+        return PolicyOverrides(pr_review=PrReviewConfig(**pr_review), release=ReleaseConfig(**release))
+
+    def any_release_sentinel_enabled(self) -> bool:
+        if self.release_sentinel_enabled:
+            return True
+        return any(self.for_repo(repo).release.enabled for repo in self.repo_allowlist)
 
     @field_validator("rate_limit_unlimited_raw", mode="before")
     @classmethod
@@ -304,7 +478,7 @@ class Settings(BaseSettings):
             return ",".join(str(item) for item in v)
         return str(v)
 
-    @field_validator("reviewer_bots_raw", mode="before")
+    @field_validator("reviewer_bots_raw", "pr_review_skip_bots_raw", mode="before")
     @classmethod
     def _coerce_reviewer_bots(cls, v: object) -> str:
         if v is None:
@@ -403,9 +577,45 @@ class Settings(BaseSettings):
             path.mkdir(parents=True, exist_ok=True)
 
 
+class _ConfigLocator(BaseSettings):
+    """Reads only `ROBOMP_CONFIG` (env / `.env`) to find `robomp.toml`."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    config_file: Path | None = Field(None, alias="ROBOMP_CONFIG")
+
+    @field_validator("config_file", mode="before")
+    @classmethod
+    def _blank_unset(cls, value: object) -> object:
+        return _blank_to_none(value)
+
+
+def load_settings(config_path: Path | None = None) -> Settings:
+    """Build `Settings`, layering `robomp.toml` (`config_path`, else
+    `ROBOMP_CONFIG`) underneath env / `.env` and attaching the parsed file."""
+    path = config_path if config_path is not None else _ConfigLocator().config_file
+    if path is None:
+        return Settings()  # type: ignore[call-arg]
+    path = Path(path).expanduser()
+    file_config = load_file_config(path)
+    token = _LOADING_FILE_CONFIG.set(file_config)
+    try:
+        settings = Settings()  # type: ignore[call-arg]
+    finally:
+        _LOADING_FILE_CONFIG.reset(token)
+    settings._file_config = file_config
+    settings.config_file = path
+    return settings
+
+
 @cache
 def get_settings() -> Settings:
-    return Settings()  # type: ignore[call-arg]
+    return load_settings()
 
 
 def reset_settings_cache() -> None:
@@ -439,6 +649,14 @@ class _ProxyEnvLoader(BaseSettings):
     log_dir: Path = Field(Path("./data/logs"), alias="ROBOMP_LOG_DIR")
     gh_proxy_max_body_bytes: int = Field(1 << 20, alias="ROBOMP_GH_PROXY_MAX_BODY_BYTES")
     gh_proxy_git_timeout_seconds: float = Field(60.0, alias="ROBOMP_GH_PROXY_GIT_TIMEOUT_SECONDS")
+    forge_platform: ForgePlatform = Field("github", alias="ROBOMP_FORGE_PLATFORM")
+    forge_api_url: str = Field("https://api.github.com", alias="ROBOMP_FORGE_API_URL")
+    forge_web_url: str = Field("https://github.com", alias="ROBOMP_FORGE_WEB_URL")
+
+    @field_validator("forge_api_url", "forge_web_url", mode="after")
+    @classmethod
+    def _normalize_forge_urls(cls, value: str) -> str:
+        return _normalize_forge_url(value)
 
     @field_validator("github_token", "gh_proxy_hmac_key", mode="before")
     @classmethod
@@ -475,4 +693,7 @@ def load_proxy_settings() -> Settings:
         log_dir=loader.log_dir,
         gh_proxy_max_body_bytes=loader.gh_proxy_max_body_bytes,
         gh_proxy_git_timeout_seconds=loader.gh_proxy_git_timeout_seconds,
+        forge_platform=loader.forge_platform,
+        forge_api_url=loader.forge_api_url,
+        forge_web_url=loader.forge_web_url,
     )
