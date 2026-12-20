@@ -5,12 +5,17 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from robomp.builtin_profiles import BUILTIN_PROFILES
 from robomp.config import Settings
 from robomp.repo_config import (
     _GLOBAL_SECTION_FIELDS,
     ArtifactCacheSpec,
+    FileConfig,
     GateSpec,
+    GatewayConfig,
     RepoProfile,
+    ToolchainConfig,
+    WorkspaceConfig,
     load_file_config,
 )
 
@@ -279,3 +284,287 @@ def test_duplicate_gate_names_rejected() -> None:
 def test_blank_label_disables_it(tmp_path: Path) -> None:
     cfg = load_file_config(_write(tmp_path, '[triage]\ntriaged_label = ""\n'))
     assert cfg.resolve_repo("octo/widget").triage.triaged_label is None
+
+
+BUILTINS = """
+[repos."octo/py"]
+profile = "builtin:python-uv"
+
+[repos."octo/rs"]
+profile = "builtin:rust-cargo"
+
+[repos."octo/js"]
+profile = "builtin:node-bun"
+
+[repos."octo/go"]
+profile = "builtin:go"
+"""
+
+
+def test_builtin_profiles_resolve(tmp_path: Path) -> None:
+    cfg = load_file_config(_write(tmp_path, BUILTINS))
+
+    py = cfg.resolve_repo("octo/py")
+    assert py.toolchains.tools == {"uv": "latest"}
+    assert py.workspace.env == {"UV_LINK_MODE": "copy"}
+    assert [(spec.env, spec.path) for spec in py.workspace.shared_caches] == [("UV_CACHE_DIR", "/data/cache/uv")]
+    assert [step.command for step in py.workspace.bootstrap] == [("uv", "sync", "--frozen")]
+    assert [gate.name for gate in py.gates_for_stage("push")] == ["format", "lint"]
+    assert [gate.name for gate in py.gates_for_stage("open_pr")] == ["format", "lint", "test"]
+    assert py.gates[0].mutates
+
+    rs = cfg.resolve_repo("octo/rs")
+    assert rs.toolchains.rustup is True
+    assert {spec.env for spec in rs.workspace.shared_caches} == {"CARGO_HOME", "CARGO_TARGET_DIR", "RUSTUP_HOME"}
+    assert rs.workspace.env == {"CARGO_TERM_COLOR": "never"}
+    assert [gate.name for gate in rs.gates_for_stage("open_pr")] == ["fmt", "clippy", "test"]
+
+    js = cfg.resolve_repo("octo/js")
+    assert js.toolchains.tools == {"bun": "1.4.5"}
+    assert js.toolchains.append_shims == {"node": "bun"}
+    assert js.workspace.home_files == {".bunfig.toml": '[install]\nbackend = "copyfile"\n'}
+    assert [cache.env for cache in js.workspace.private_caches] == ["BUN_INSTALL_CACHE_DIR"]
+    assert js.workspace.bootstrap[0].command == ("bun", "install", "--frozen-lockfile", "--ignore-scripts")
+    assert [(gate.name, gate.when_package_json_script) for gate in js.gates] == [
+        ("fix", "fix"),
+        ("check", "check"),
+        ("test", "test"),
+    ]
+    assert js.gates[0].mutates
+    assert js.gates[2].on == ("open_pr",)
+
+    go = cfg.resolve_repo("octo/go")
+    assert go.toolchains.tools == {"go": "1.24"}
+    assert {spec.env for spec in go.workspace.shared_caches} == {"GOMODCACHE", "GOCACHE"}
+
+    assert len(cfg.all_toolchain_configs()) == 4
+    assert set(cfg.all_shared_cache_paths()) == {
+        "/data/cache/uv",
+        "/data/cache/cargo",
+        "/data/cache/cargo-target",
+        "/data/cache/rustup",
+        "/data/cache/go-mod",
+        "/data/cache/go-build",
+    }
+    assert cfg.all_home_files() == {".bunfig.toml": '[install]\nbackend = "copyfile"\n'}
+
+
+def test_every_builtin_profile_is_listed() -> None:
+    assert set(BUILTIN_PROFILES) == {"builtin:python-uv", "builtin:rust-cargo", "builtin:node-bun", "builtin:go"}
+
+
+EXTENDS = """
+[workspace]
+env = { CI = "1" }
+
+[profiles.web]
+extends = "builtin:node-bun"
+
+[profiles.web.toolchains]
+tools = { bun = "1.5.0", node = "22" }
+prepend_shims = { npx = "bunx" }
+
+[profiles.web.workspace]
+env = { NODE_ENV = "test" }
+home_files = { "config/extra.toml" = "x = 1\\n" }
+
+[profiles.web.agent]
+model = "anthropic/a, openai/b"
+thinking = "low"
+
+[profiles.web-strict]
+extends = "web"
+reviewer_bots = ["@Codex-Bot"]
+
+[[profiles.web-strict.gates]]
+name = "lint"
+command = ["bun", "run", "lint"]
+
+[repos."octo/site"]
+profile = "web-strict"
+maintainers = ["@Alice"]
+
+[repos."octo/site".agent]
+provider = "gateway"
+
+[repos."octo/site".toolchains]
+append_shims = { node = "node22" }
+"""
+
+
+def test_extends_chain_merges_base_first(tmp_path: Path) -> None:
+    cfg = load_file_config(_write(tmp_path, EXTENDS))
+    site = cfg.resolve_repo("octo/site")
+    assert site.toolchains.tools == {"bun": "1.5.0", "node": "22"}
+    assert site.toolchains.prepend_shims == {"npx": "bunx"}
+    assert site.toolchains.append_shims == {"node": "node22"}
+    assert site.workspace.env == {"CI": "1", "NODE_ENV": "test"}
+    assert site.workspace.reclaim_dirs == ("node_modules",)
+    assert set(site.workspace.home_files) == {".bunfig.toml", "config/extra.toml"}
+    assert [gate.name for gate in site.gates] == ["lint"]
+    assert site.agent.model == "anthropic/a, openai/b"
+    assert site.agent.thinking == "low"
+    assert site.agent.provider == "gateway"
+    assert site.maintainers == ("@Alice",)
+    assert site.reviewer_bots == ("@Codex-Bot",)
+    # Unreferenced repos keep the plain top-level defaults.
+    other = cfg.resolve_repo("octo/other")
+    assert other.toolchains.is_empty
+    assert other.agent.model is None
+    assert other.maintainers is None
+    assert cfg.all_configured_models() == ("anthropic/a", "openai/b")
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ('[profiles.a]\nextends = "b"\n[profiles.b]\nextends = "a"\n', "profile cycle"),
+        ('[profiles.a]\nextends = "a"\n', "profile cycle"),
+        ('[profiles.a]\nextends = "nope"\n', "profile 'a' extends unknown profile 'nope'"),
+        ('[profiles.a]\nextends = "builtin:cobol"\n', "unknown profile 'builtin:cobol'"),
+        ('[repos."octo/widget"]\nprofile = "builtin:cobol"\n', "unknown profile 'builtin:cobol'"),
+        ('[profiles."builtin:mine"]\n', "reserved"),
+        ("maintainers = ['alice']\n", r"under \[bot\]"),
+    ],
+)
+def test_invalid_profile_references_rejected(tmp_path: Path, text: str, message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
+        load_file_config(_write(tmp_path, text))
+
+
+def test_disabled_repo_excluded_from_allowlist_and_aggregates(tmp_path: Path) -> None:
+    cfg = load_file_config(
+        _write(
+            tmp_path,
+            """
+[agent]
+model = "global/a,global/b"
+
+[github]
+repo_allowlist = ["octo/off", "extra/one"]
+
+[release]
+models = ["rel/x"]
+
+[repos."octo/on".agent]
+model = "repo/on"
+
+[repos."octo/off"]
+enabled = false
+profile = "builtin:rust-cargo"
+
+[repos."octo/off".agent]
+model = "repo/off"
+""",
+        )
+    )
+    assert cfg.configured_repos() == frozenset({"octo/on"})
+    assert cfg.all_declared_repos() == frozenset({"octo/on", "octo/off"})
+    assert cfg.flat_env_defaults()["repo_allowlist_raw"] == "extra/one,octo/on"
+    assert cfg.resolve_repo("octo/off").enabled is False
+    assert cfg.resolve_repo("octo/on").enabled is True
+    assert cfg.all_toolchain_configs() == ()
+    assert cfg.all_shared_cache_paths() == ()
+    assert cfg.all_configured_models() == ("global/a", "global/b", "rel/x", "repo/on")
+
+
+def test_config_dir_tracks_loaded_file(tmp_path: Path) -> None:
+    assert load_file_config(_write(tmp_path, "")).config_dir == tmp_path
+    assert FileConfig().config_dir is None
+
+
+@pytest.mark.parametrize(
+    ("table", "expected"),
+    [
+        (
+            'type = "omp-gateway"\nurl = "https://gw.example/"\ntoken_env = "GW_TOKEN"\nproviders = ["anthropic"]\n',
+            {"url": "https://gw.example", "token_env": "GW_TOKEN", "providers": ("anthropic",)},
+        ),
+        (
+            'type = "openai-compat"\nurl = "http://llm:4000/v1/"\nprovider = "corp"\nmodels = ["m1"]\n'
+            'discovery = "litellm"\nheaders = { X-Team = "bots" }\n',
+            {"url": "http://llm:4000/v1", "provider": "corp", "models": ("m1",), "discovery": "litellm"},
+        ),
+        ('type = "anthropic-compat"\nurl = "https://claude.proxy"\n', {"url": "https://claude.proxy"}),
+        ('type = "omp-broker"\nurl = "https://broker.example"\n', {"url": "https://broker.example"}),
+        ('type = "models-file"\nmodels_file = "models.yml"\n', {"url": None}),
+    ],
+)
+def test_gateway_types_accepted(tmp_path: Path, table: str, expected: dict[str, object]) -> None:
+    cfg = load_file_config(_write(tmp_path, f"[gateway]\n{table}"))
+    assert cfg.gateway is not None
+    for key, value in expected.items():
+        assert getattr(cfg.gateway, key) == value
+    if cfg.gateway.type == "models-file":
+        assert cfg.gateway.models_file == tmp_path / "models.yml"
+
+
+@pytest.mark.parametrize(
+    ("data", "message"),
+    [
+        ({"type": "openai-compat"}, "requires url"),
+        ({"type": "omp-gateway", "url": ""}, "requires url"),
+        ({"type": "models-file"}, "requires models_file"),
+        ({"type": "models-file", "models_file": "m.yml", "url": "https://x"}, "does not take url"),
+        ({"type": "omp-gateway", "url": "https://x", "models_file": "m.yml"}, "does not take models_file"),
+        ({"type": "omp-broker", "url": "ftp://x"}, "http:// or https://"),
+        ({"type": "omp-broker", "url": "https://"}, "http:// or https://"),
+        ({"type": "omp-gateway", "url": "https://x", "token_env": "lower_case"}, "token_env"),
+        ({"type": "omp-gateway", "url": "https://x", "headers": {"Bad: Name": "v"}}, "header name"),
+        ({"type": "bogus", "url": "https://x"}, "type"),
+    ],
+)
+def test_gateway_invalid_combinations_rejected(data: dict[str, object], message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
+        GatewayConfig.model_validate(data)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"tools": {"": "1"}},
+        {"tools": {"bun": ""}},
+        {"tools": {"bun": "1 2"}},
+        {"prepend_shims": {"../evil": "bun"}},
+        {"prepend_shims": {"a/b": "bun"}},
+        {"append_shims": {"a\\b": "bun"}},
+        {"append_shims": {"": "bun"}},
+        {"append_shims": {".hidden": "bun"}},
+        {"append_shims": {"node": "a..b"}},
+        {"append_shims": {"node": "/usr/bin/bun"}},
+        {"prepend_shims": {"node": "bun"}, "append_shims": {"node": "bun"}},
+    ],
+)
+def test_toolchain_config_rejects_invalid_entries(data: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        ToolchainConfig.model_validate(data)
+
+
+def test_toolchain_config_accepts_mise_tool_specs() -> None:
+    config = ToolchainConfig(tools={"npm:prettier": "3", "go": "1.24"}, prepend_shims={"python3.12": "python"})
+    assert not config.is_empty
+    assert ToolchainConfig().is_empty
+
+
+@pytest.mark.parametrize("relpath", ["/etc/passwd", "../escape", "a/../../b", "a\\b", "", " ", "."])
+def test_home_files_must_stay_inside_agent_home(relpath: str) -> None:
+    with pytest.raises(ValidationError, match="home_files"):
+        WorkspaceConfig(home_files={relpath: "x"})
+
+
+def test_home_files_accepts_nested_relative_paths() -> None:
+    assert WorkspaceConfig(home_files={".config/omp/x.yml": "a"}).home_files == {".config/omp/x.yml": "a"}
+
+
+def test_artifact_cache_build_on_miss_requires_command() -> None:
+    with pytest.raises(ValidationError, match="build_on_miss requires build_command"):
+        ArtifactCacheSpec(name="x", key_paths=("src",), output_dir="out", required_files=("f",), build_on_miss=True)
+    spec = ArtifactCacheSpec(
+        name="x",
+        key_paths=("src",),
+        output_dir="out",
+        required_files=("f",),
+        build_command=("make", "natives"),
+        build_on_miss=True,
+    )
+    assert spec.build_timeout == 1800.0

@@ -210,6 +210,13 @@ def _workspace_repo_dir(cfg: Settings, workspace_key: str) -> Path:
     return Path(cfg.workspace_root) / workspace_key / "repo"
 
 
+def _enforce_repo_allowlist(cfg: Settings, repo: str) -> None:
+    """Reject `repo` with 403 when a non-empty `repo_allowlist` excludes it."""
+    allowlist = cfg.repo_allowlist
+    if allowlist and repo.strip().lower() not in allowlist:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, f"repository not in allowlist: {repo}")
+
+
 def _resolve_token(cfg: Settings) -> str:
     if cfg.github_token is None:
         # Will already have been caught at startup, but stay defensive.
@@ -507,6 +514,9 @@ def create_proxy_app(settings: Settings) -> FastAPI:
                 extra={"reason": result.reason, "path": request.url.path},
             )
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "unauthenticated")
+        query_repo = request.query_params.get("repo")
+        if query_repo is not None:
+            _enforce_repo_allowlist(settings, query_repo)
         return body
 
     # ---- meta ----
@@ -705,7 +715,37 @@ def create_proxy_app(settings: Settings) -> FastAPI:
             raise HTTPException(400, f"invalid json: {exc}") from exc
         if not isinstance(data, dict):
             raise HTTPException(400, "json body must be an object")
+        body_repo = data.get("repo")
+        if isinstance(body_repo, str):
+            _enforce_repo_allowlist(settings, body_repo)
         return data
+
+    @app.post("/gh/v1/list_repo_labels")
+    async def list_repo_labels(request: Request) -> JSONResponse:
+        data = await _json_body(request)
+        repo = _require_str(data.get("repo"), "repo")
+        github: GitHubClient = request.app.state.github
+        try:
+            items = await github.list_repo_labels(repo)
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        return JSONResponse({"items": [_serialize(i) for i in items]})
+
+    @app.post("/gh/v1/ensure_repo_label")
+    async def ensure_repo_label(request: Request) -> JSONResponse:
+        data = await _json_body(request)
+        repo = _require_str(data.get("repo"), "repo")
+        name = _require_str(data.get("name"), "name")
+        color = _require_str(data.get("color"), "color")
+        description = data.get("description") or ""
+        if not isinstance(description, str):
+            raise HTTPException(400, "description must be a string")
+        github: GitHubClient = request.app.state.github
+        try:
+            result = await github.ensure_repo_label(repo, name=name, color=color, description=description)
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        return JSONResponse({"result": result})
 
     @app.post("/gh/v1/post_comment")
     async def post_comment(request: Request) -> JSONResponse:

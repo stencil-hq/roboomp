@@ -82,7 +82,8 @@ from robomp.git_ops import (
 from robomp.git_ops import (
     push_release as git_push_release,
 )
-from robomp.repo_config import RepoProfile, WorkspaceConfig
+from robomp.provision import toolchain_path_entries
+from robomp.repo_config import RepoProfile, ToolchainConfig, WorkspaceConfig
 
 log = logging.getLogger(__name__)
 
@@ -600,6 +601,8 @@ def _prepare_slot_runtime_env(
     slot_uid: int | None,
     *,
     workspace_config: WorkspaceConfig | None = None,
+    toolchains: ToolchainConfig | None = None,
+    toolchains_root: Path | None = None,
 ) -> dict[str, str]:
     """Compute the env overlay (TMPDIR + XDG_* + configured caches) for slot-side subprocesses.
 
@@ -613,6 +616,11 @@ def _prepare_slot_runtime_env(
     private cache lives under the workspace-private XDG cache, each shared
     cache points at its host path, and ``workspace_config.env`` is applied
     last (it only overrides TMPDIR/XDG_* when it names them explicitly).
+
+    ``toolchains`` + ``toolchains_root`` put the repo's provisioned tool
+    bins and prepend shims ahead of the base ``PATH`` (the overlay's own
+    ``PATH`` if ``workspace_config.env`` set one, else the process PATH) and
+    the append shims after it.
     """
     tmpdir = _prepare_slot_tmpdir(workspace, slot_uid)
     xdg_root = workspace.root / ".omp-xdg"
@@ -640,6 +648,14 @@ def _prepare_slot_runtime_env(
         for sc in workspace_config.shared_caches:
             env[sc.env] = sc.path
         env.update(workspace_config.env)
+    if toolchains is not None and toolchains_root is not None:
+        prepend_dirs, append_dirs = toolchain_path_entries(toolchains, toolchains_root)
+        if prepend_dirs or append_dirs:
+            base_path = env.get("PATH") or os.environ.get("PATH", "")
+            segments = [str(p) for p in prepend_dirs]
+            segments.extend(part for part in base_path.split(os.pathsep) if part)
+            segments.extend(str(p) for p in append_dirs)
+            env["PATH"] = os.pathsep.join(segments)
     return env
 
 

@@ -1586,3 +1586,71 @@ async def test_git_fetch_ref_allows_slashy_branch_name(proxy_settings: Settings,
             headers={**_signed("POST", "/gh/v1/git/fetch_ref", body), "Content-Type": "application/json"},
         )
     assert resp.status_code == 200, resp.text
+
+
+async def _post_signed(app, path: str, body: bytes) -> httpx.Response:
+    async with await _async_client(app) as client:
+        return await client.post(
+            path, content=body, headers={**_signed("POST", path, body), "Content-Type": "application/json"}
+        )
+
+
+async def test_repo_allowlist_blocks_unlisted_repo(proxy_settings: Settings) -> None:
+    calls: list[httpx.Request] = []
+
+    def gh(req: httpx.Request) -> httpx.Response:
+        calls.append(req)
+        return httpx.Response(200, json=[])
+
+    app = _build_app(proxy_settings, gh)
+    resp = await _post_signed(app, "/gh/v1/list_repo_labels", b'{"repo":"evil/other"}')
+    assert resp.status_code == 403
+    assert calls == []
+    ok = await _post_signed(app, "/gh/v1/list_repo_labels", b'{"repo":"Octo/Widget"}')
+    assert ok.status_code == 200
+
+
+async def test_repo_allowlist_blocks_unlisted_repo_query(proxy_settings: Settings) -> None:
+    app = _build_app(proxy_settings, lambda req: httpx.Response(200, json={}))
+    params = {"repo": "evil/other"}
+    async with await _async_client(app) as client:
+        resp = await client.get("/gh/v1/repo", params=params, headers=_signed("GET", "/gh/v1/repo", params=params))
+    assert resp.status_code == 403
+
+
+async def test_empty_repo_allowlist_is_permissive(tmp_path: Path) -> None:
+    cfg = _build_settings(tmp_path).model_copy(update={"repo_allowlist_raw": ""})
+    app = _build_app(cfg, lambda req: httpx.Response(200, json=[]))
+    resp = await _post_signed(app, "/gh/v1/list_repo_labels", b'{"repo":"any/repo"}')
+    assert resp.status_code == 200
+    assert resp.json() == {"items": []}
+
+
+async def test_list_repo_labels_round_trip(proxy_settings: Settings) -> None:
+    def gh(req: httpx.Request) -> httpx.Response:
+        assert req.url.path == "/repos/octo/widget/labels"
+        return httpx.Response(200, json=[{"name": "bug", "color": "D73A4A", "description": "broken"}])
+
+    app = _build_app(proxy_settings, gh)
+    resp = await _post_signed(app, "/gh/v1/list_repo_labels", b'{"repo":"octo/widget"}')
+    assert resp.status_code == 200
+    assert resp.json() == {"items": [{"name": "bug", "color": "d73a4a", "description": "broken"}]}
+
+
+async def test_ensure_repo_label_round_trip(proxy_settings: Settings) -> None:
+    writes: list[tuple[str, str, dict]] = []
+
+    def gh(req: httpx.Request) -> httpx.Response:
+        if req.method == "GET":
+            return httpx.Response(404, json={"message": "Not Found"})
+        writes.append((req.method, req.url.path, json.loads(req.content)))
+        return httpx.Response(201, json={})
+
+    app = _build_app(proxy_settings, gh)
+    body = b'{"repo":"octo/widget","name":"robomp","color":"#00FF00","description":"bot"}'
+    resp = await _post_signed(app, "/gh/v1/ensure_repo_label", body)
+    assert resp.status_code == 200
+    assert resp.json() == {"result": "created"}
+    assert writes == [
+        ("POST", "/repos/octo/widget/labels", {"name": "robomp", "color": "00ff00", "description": "bot"})
+    ]

@@ -46,6 +46,7 @@ from robomp.github_backend import GitHubBackend
 from robomp.github_client import CommentInfo, IssueInfo, PullRequestInfo, RepoInfo
 from robomp.host_tools import AbortController, ReleaseToolContext, ToolBindings, _git_identity_env
 from robomp.issue_index import duplicate_candidates
+from robomp.provision import gateway_env
 from robomp.repo_config import RepoProfile
 from robomp.sandbox import GitTransport, Workspace, _prepare_slot_runtime_env, _safe_directory_env
 
@@ -115,18 +116,23 @@ class DirectiveInfo:
 def _resolve_pragma_overrides(
     directive: DirectiveInfo | None,
     settings: Settings,
+    *,
+    model_pool: tuple[str, ...] | None = None,
 ) -> tuple[str | None, pragmas.ThinkingLevel | None]:
     """Return `(model_override, thinking_override)` for the current directive.
 
-    `None` for either means "no override, use the settings default". Aliases
-    that don't match anything in the pool / level set are dropped (caller logs
-    the discard at the callsite that has access to issue_key).
+    `None` for either means "no override, use the settings default". Model
+    aliases resolve against `model_pool` (the repo's pool; defaults to the
+    global `settings.model_pool`). Aliases that don't match anything in the
+    pool / level set are dropped (caller logs the discard at the callsite that
+    has access to issue_key).
     """
     if directive is None or not directive.pragmas:
         return None, None
     model_value = pragmas.pragma_value(directive.pragmas, "model")
     thinking_value = pragmas.pragma_value(directive.pragmas, "thinking")
-    model_override = pragmas.resolve_model_alias(model_value, settings.model_pool) if model_value else None
+    pool = settings.model_pool if model_pool is None else model_pool
+    model_override = pragmas.resolve_model_alias(model_value, pool) if model_value else None
     thinking_override = pragmas.resolve_thinking_level(thinking_value) if thinking_value else None
     return model_override, thinking_override
 
@@ -679,14 +685,24 @@ def _run_rpc_blocking(
 
     repo_profile = bindings.repo_profile
     rpc_env = _build_extra_env(settings)
+    rpc_env.update(gateway_env(settings.gateway))
     rpc_env.update(
-        _prepare_slot_runtime_env(inputs.workspace, inputs.slot_uid, workspace_config=repo_profile.workspace)
+        _prepare_slot_runtime_env(
+            inputs.workspace,
+            inputs.slot_uid,
+            workspace_config=repo_profile.workspace,
+            toolchains=repo_profile.toolchains,
+            toolchains_root=settings.toolchains_root,
+        )
     )
     rpc_env.update(_safe_directory_env(bindings.workspace.repo_dir))
     rpc_env.update(_git_identity_env(inputs.settings.resolved_author_name, inputs.settings.git_author_email))
     # Fresh worktrees lack installed dependencies; run the repo's configured
     # bootstrap (idempotently) so the agent can build and run tests.
     host_tools.bootstrap_workspace(bindings)
+    # Artifact caches that opt into `build_on_miss` are built (and captured)
+    # now, so the agent starts with warm outputs; failures are logged only.
+    host_tools.build_missing_artifact_caches(bindings, artifact_cache=inputs.artifact_cache)
     resuming = _has_prior_session(bindings.workspace.session_dir)
     extra_args: tuple[str, ...] = ("--continue",) if resuming else ()
     log.info(
@@ -699,17 +715,21 @@ def _run_rpc_blocking(
             "attempts": inputs.attempts,
         },
     )
-    model_override, thinking_override = _resolve_pragma_overrides(directive, settings)
+    repo_full = inputs.repo.full_name
+    model_override, thinking_override = _resolve_pragma_overrides(
+        directive, settings, model_pool=settings.model_pool_for_repo(repo_full)
+    )
     is_release = task_kind == "handle_release_ci"
     release_models = repo_profile.release.models
     if is_release:
         model_pool = release_models or settings.release_model_pool
         picked_model = random.choice(release_models) if release_models else settings.pick_release_model()
     else:
-        model_pool = settings.model_pool
-        picked_model = settings.pick_model()
+        model_pool = settings.model_pool_for_repo(repo_full)
+        picked_model = settings.pick_model_for_repo(repo_full)
     chosen_model = model_override or picked_model
-    chosen_thinking = thinking_override or settings.thinking_level
+    chosen_thinking = thinking_override or settings.thinking_for_repo(repo_full)
+    chosen_provider = settings.provider_for_repo(repo_full)
     log.info(
         "rpc_model_pick",
         extra={
@@ -717,6 +737,7 @@ def _run_rpc_blocking(
             "model": chosen_model,
             "pool": list(model_pool),
             "thinking": chosen_thinking,
+            "provider": chosen_provider,
             "pragma_model": model_override,
             "pragma_thinking": thinking_override,
         },
@@ -758,7 +779,7 @@ def _run_rpc_blocking(
         no_session=False,
         no_title=True,
         model=chosen_model,
-        provider=settings.provider,
+        provider=chosen_provider,
         thinking=chosen_thinking if chosen_thinking != "off" else None,
         append_system_prompt=append_system_prompt,
         custom_tools=custom_tools,

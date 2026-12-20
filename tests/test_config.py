@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from robomp import config as config_module
 from robomp.config import Settings, load_proxy_settings, load_settings, reset_settings_cache
 
 
@@ -444,6 +445,139 @@ def test_forge_url_requires_http_scheme(monkeypatch: pytest.MonkeyPatch, env: di
     monkeypatch.setenv(field, "forge.example")
     with pytest.raises(ValidationError, match="http:// or https://"):
         Settings()  # type: ignore[call-arg]
+
+
+PER_REPO = """
+[bot]
+maintainers = ["@Root"]
+reviewer_bots = ["global-bot"]
+
+[agent]
+model = "global/model"
+provider = "global-provider"
+thinking = "medium"
+
+[gateway]
+type = "omp-gateway"
+url = "https://gw.example/"
+
+[paths]
+toolchains_root = "tc"
+
+[profiles.fast.agent]
+model = "fast/a, fast/b"
+thinking = "minimal"
+
+[repos."alpha/one"]
+profile = "fast"
+maintainers = ["@Alice", "Bob[bot]"]
+reviewer_bots = ["@Codex"]
+
+[repos."alpha/one".agent]
+provider = "gateway"
+
+[repos."octo/widget"]
+enabled = false
+
+[repos."beta/two"]
+"""
+
+
+def test_per_repo_agent_and_login_overrides(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], tmp_path: Path
+) -> None:
+    monkeypatch.delenv("ROBOMP_MODEL")
+    monkeypatch.delenv("ROBOMP_THINKING")
+    monkeypatch.chdir(tmp_path)
+    cfg = load_settings(_toml(tmp_path, PER_REPO))
+    assert cfg.file_config is not None
+    assert cfg.gateway is not None and cfg.gateway.url == "https://gw.example"
+    assert cfg.toolchains_root == tmp_path / "tc"
+
+    assert cfg.maintainers_for_repo("Alpha/One") == frozenset({"alice", "bob"})
+    assert cfg.maintainers_for_repo("beta/two") == frozenset({"root"})
+    assert cfg.reviewer_bots_for_repo("alpha/one") == frozenset({"codex"})
+    assert cfg.reviewer_bots_for_repo("beta/two") == frozenset({"global-bot"})
+
+    assert cfg.model_pool_for_repo("alpha/one") == ("fast/a", "fast/b")
+    assert cfg.pick_model_for_repo("alpha/one") in {"fast/a", "fast/b"}
+    assert cfg.model_pool_for_repo("beta/two") == ("global/model",)
+    assert cfg.provider_for_repo("alpha/one") == "gateway"
+    assert cfg.provider_for_repo("beta/two") == "global-provider"
+    assert cfg.thinking_for_repo("alpha/one") == "minimal"
+    assert cfg.thinking_for_repo("beta/two") == "medium"
+
+
+def test_disabled_repo_dropped_from_allowlist(env: dict[str, str], tmp_path: Path) -> None:
+    # ROBOMP_REPO_ALLOWLIST=octo/widget, but the TOML disables it.
+    cfg = load_settings(_toml(tmp_path, PER_REPO))
+    assert cfg.repo_allowlist == frozenset({"alpha/one", "beta/two"})
+    assert not cfg.allows("octo/widget")
+
+
+def test_load_settings_auto_discovers_default_config(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], tmp_path: Path
+) -> None:
+    path = _toml(tmp_path, "[server]\nbind_port = 9998\n")
+    monkeypatch.setattr(config_module, "DEFAULT_CONFIG_PATH", path)
+    monkeypatch.delenv("ROBOMP_CONFIG")
+    monkeypatch.chdir(tmp_path)  # no `.env` here to supply ROBOMP_CONFIG
+    cfg = load_settings()
+    assert cfg.bind_port == 9998
+    assert cfg.config_file == path
+
+
+def test_blank_robomp_config_disables_auto_discovery(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], tmp_path: Path
+) -> None:
+    monkeypatch.setattr(config_module, "DEFAULT_CONFIG_PATH", _toml(tmp_path, "[server]\nbind_port = 9998\n"))
+    cfg = load_settings()
+    assert cfg.bind_port == 8080
+    assert cfg.file_config is None
+
+
+def test_load_proxy_settings_reads_robomp_toml(
+    monkeypatch: pytest.MonkeyPatch, proxy_env: dict[str, str], tmp_path: Path
+) -> None:
+    path = _toml(
+        tmp_path,
+        """
+[github]
+platform = "forgejo"
+api_url = "https://forge.example/api/v1/"
+web_url = "https://forge.example/"
+repo_allowlist = ["extra/one", "octo/off"]
+proxy_bind_port = 9191
+mode = "proxy"
+
+[repos."alpha/one"]
+
+[repos."octo/off"]
+enabled = false
+""",
+    )
+    monkeypatch.setenv("ROBOMP_GH_PROXY_HMAC_KEY", "k")
+    monkeypatch.setenv("ROBOMP_FORGE_WEB_URL", "https://web.override/")
+    monkeypatch.delenv("ROBOMP_REPO_ALLOWLIST")
+    monkeypatch.chdir(tmp_path)
+    cfg = load_proxy_settings(config_path=path)
+    assert cfg.forge_platform == "forgejo"
+    assert cfg.forge_api_url == "https://forge.example/api/v1"
+    assert cfg.forge_web_url == "https://web.override"
+    assert cfg.gh_proxy_bind_port == 9191
+    assert cfg.repo_allowlist == frozenset({"extra/one", "alpha/one"})
+    assert cfg.config_file == path
+
+
+def test_load_proxy_settings_env_allowlist_overrides_toml(
+    monkeypatch: pytest.MonkeyPatch, proxy_env: dict[str, str], tmp_path: Path
+) -> None:
+    path = _toml(tmp_path, '[github]\nrepo_allowlist = ["extra/one"]\napi_url = "https://forge.example/api"\n')
+    monkeypatch.setenv("ROBOMP_GH_PROXY_HMAC_KEY", "k")
+    monkeypatch.setenv("ROBOMP_FORGE_API_URL", "https://env.example/api")
+    cfg = load_proxy_settings(config_path=path)
+    assert cfg.repo_allowlist == frozenset({"octo/widget"})
+    assert cfg.forge_api_url == "https://env.example/api"
 
 
 def test_load_proxy_settings_reads_forge(monkeypatch: pytest.MonkeyPatch, proxy_env: dict[str, str]) -> None:

@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 
 from robomp import worker
-from robomp.config import Settings
+from robomp.config import Settings, load_settings
 from robomp.git_ops import DirtyState
 from robomp.repo_config import ArtifactCacheSpec, PrivateCacheSpec, RepoProfile, TriageConfig, WorkspaceConfig
 
@@ -281,6 +281,56 @@ async def test_run_rpc_passes_continue_when_session_jsonl_present(tmp_path: Path
     finally:
         loop.close()
     assert _FakeRpcClient.instances[0].kwargs["extra_args"] == ("--continue",)
+
+
+_REPO_AGENT_TOML = """
+[gateway]
+type = "omp-broker"
+url = "https://broker.example"
+token_env = "BROKER_TOKEN"
+
+[repos."acme/widgets".agent]
+model = "acme/special-model"
+thinking = "low"
+provider = "acme-gw"
+"""
+
+
+@pytest.mark.parametrize("pragma_model", [None, "special"])
+def test_run_rpc_applies_repo_agent_overrides_and_gateway_env(
+    tmp_path: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch, pragma_model: str | None
+) -> None:
+    monkeypatch.setenv("BROKER_TOKEN", "broker-secret")
+    config = tmp_path / "robomp.toml"
+    config.write_text(_REPO_AGENT_TOML, encoding="utf-8")
+    cfg = load_settings(config)
+    cfg.ensure_paths()
+    inputs, bindings = _make_inputs(tmp_path, cfg, session_has_jsonl=False)
+    directive = (
+        None
+        if pragma_model is None
+        else worker.DirectiveInfo(body="go", author="can1357", pragmas=(("model", pragma_model),))
+    )
+    loop = asyncio.new_event_loop()
+    try:
+        worker._run_rpc_blocking(
+            inputs,
+            task_kind="triage_issue",
+            prompt="x",
+            loop=loop,
+            bindings=bindings,  # type: ignore[arg-type]
+            directive=directive,
+        )
+    finally:
+        loop.close()
+
+    kwargs = _FakeRpcClient.instances[0].kwargs
+    # `@model special` only resolves against the repo's pool, not the global one.
+    assert kwargs["model"] == "acme/special-model"
+    assert kwargs["thinking"] == "low"
+    assert kwargs["provider"] == "acme-gw"
+    assert kwargs["env"]["OMP_AUTH_BROKER_URL"] == "https://broker.example"
+    assert kwargs["env"]["OMP_AUTH_BROKER_TOKEN"] == "broker-secret"
 
 
 @pytest.mark.asyncio
