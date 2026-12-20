@@ -243,13 +243,12 @@ class Settings(BaseSettings):
     artifact_cache_root: Path = Field(Path("/data/artifact-cache"), alias="ROBOMP_ARTIFACT_CACHE_ROOT")
     artifact_cache_gc_interval_seconds: float = Field(3600.0, alias="ROBOMP_ARTIFACT_CACHE_GC_INTERVAL_SECONDS")
 
-    # Post-run workspace cache reclamation. Every task run reinstalls
-    # node_modules (`ensure_workspace_dependencies`), so between runs the
-    # checkout's node_modules and the workspace-private bun install cache are
-    # dead weight — multiple GB per issue that would otherwise persist until
-    # the issue closes and exhaust the disk. When enabled, the worker strips
-    # them after every event and WorkerPool.start() sweeps all workspaces once
-    # at boot. Costs a dependency re-download on the next run for that issue.
+    # Post-run workspace cache reclamation. Between runs, `.omp-tmp`,
+    # `.omp-xdg/cache` (including workspace-private caches), and any dirs
+    # configured in `workspace.reclaim_dirs` can grow to multiple GB per issue.
+    # When enabled, the worker strips them after every event and
+    # `WorkerPool.start()` sweeps all workspaces once at boot; `bootstrap_workspace`
+    # re-hydrates dependencies on the next run.
     reclaim_workspace_caches: bool = Field(True, alias="ROBOMP_RECLAIM_WORKSPACE_CACHES")
 
     @classmethod
