@@ -87,10 +87,10 @@ async def run_doctor(
         gateway = settings.gateway
         if gateway is not None and gateway.url is not None:
             if http_client is not None:
-                checks.extend(await _probe_gateway(http_client, gateway, gateway.url, env))
+                checks.extend(await probe_gateway(http_client, gateway, gateway.url, env))
             else:
                 async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
-                    checks.extend(await _probe_gateway(client, gateway, gateway.url, env))
+                    checks.extend(await probe_gateway(client, gateway, gateway.url, env))
         checks.extend(await _check_forge(settings, github))
 
     return DoctorReport(checks=tuple(checks))
@@ -268,9 +268,13 @@ async def _probe(
     return CheckResult(name, "error", f"GET {url} -> {status}")
 
 
-async def _probe_gateway(
+async def probe_gateway(
     client: httpx.AsyncClient, gateway: GatewayConfig, url: str, env: Mapping[str, str]
 ) -> list[CheckResult]:
+    """Reachability (+ token, read from `env` by `token_env`) probes for the gateway at `url`.
+
+    Shared by `doctor --online` and `robomp setup`, which checks a gateway before writing it.
+    """
     headers = _gateway_headers(gateway, env)
     if gateway.type == "omp-broker":
         return [await _probe(client, "gateway:healthz", f"{url}/v1/healthz", headers=gateway.headers)]
@@ -325,4 +329,4 @@ async def _check_forge(settings: Settings, github: GitHubBackend | None) -> list
     return checks
 
 
-__all__ = ["CheckResult", "DoctorReport", "run_doctor"]
+__all__ = ["CheckResult", "DoctorReport", "probe_gateway", "run_doctor"]
