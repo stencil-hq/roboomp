@@ -198,7 +198,7 @@ extends = "builtin:python-uv"
 profile = "mine"
 maintainers = ["alice"]
 reviewer_bots = ["coderabbitai"]
-agent = { model = "anthropic/claude-sonnet-4-5", thinking = "high" }
+agent = { model = "anthropic/claude-opus-5-5", thinking = "high" }
 toolchains = { tools = { python = "3.13" } }
 
 [repos."owner/legacy"]
