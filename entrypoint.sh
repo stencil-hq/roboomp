@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # robomp container entrypoint. No per-boot pip installs — everything is baked
-# into the image; we only provision slot users and state dirs.
+# into the image; we provision slot users and state dirs here, then hand the
+# config-driven work (shared caches, `[toolchains]`, agent HOME, `[gateway]`)
+# to `python -m robomp provision`.
 #
 # Used by both the orchestrator (CMD: `python -m robomp serve`) and the
 # sibling gh-proxy (compose command: `python -m robomp.proxy serve`). The
-# proxy role never runs omp, so it skips agent-home and cache provisioning.
+# proxy role never runs omp, so it skips state-dir and agent provisioning.
 set -euo pipefail
 
 SLOT_GROUP="${ROBOMP_SLOT_GROUP:-omp}"
@@ -14,8 +16,13 @@ ARTIFACT_CACHE_ROOT="${ROBOMP_ARTIFACT_CACHE_ROOT:-/data/artifact-cache}"
 WORKSPACE_ROOT="${ROBOMP_WORKSPACE_ROOT:-/data/workspaces}"
 LOG_DIR="${ROBOMP_LOG_DIR:-/data/logs}"
 SQLITE_PATH="${ROBOMP_SQLITE_PATH:-/data/robomp.sqlite}"
-AGENT_HOME="${ROBOMP_AGENT_HOME_DIR:-/srv/agent-home}"
-AGENT_HOME_STAGE=/srv/agent-home-stage
+
+# The `./config:/config:ro` bundle: pick up its robomp.toml unless the
+# operator chose a config explicitly (an explicitly empty ROBOMP_CONFIG
+# disables discovery).
+if [ -z "${ROBOMP_CONFIG+x}" ] && [ -f /config/robomp.toml ]; then
+    export ROBOMP_CONFIG=/config/robomp.toml
+fi
 
 # Shared git metadata under $WORKSPACE_ROOT/_pool is intentionally group
 # writable by $SLOT_GROUP so interrupted work can resume on a different slot
@@ -68,61 +75,11 @@ mkdir -p "$ARTIFACT_CACHE_ROOT"
 chown root:root "$ARTIFACT_CACHE_ROOT"
 chmod 0700 "$ARTIFACT_CACHE_ROOT"
 
-# Shared tool caches (cargo registry, uv cache, ...): colon-separated
-# ROBOMP_SHARED_CACHE_DIRS plus every `workspace.shared_caches[].path` declared
-# anywhere in robomp.toml (top level, profiles, repos).
-shared_cache_dirs=()
-if [ -n "${ROBOMP_SHARED_CACHE_DIRS:-}" ]; then
-    IFS=':' read -r -a shared_cache_dirs <<<"$ROBOMP_SHARED_CACHE_DIRS"
-fi
-if [ -n "${ROBOMP_CONFIG:-}" ] && [ -f "$ROBOMP_CONFIG" ]; then
-    config_cache_dirs="$(python -c '
-import os
-from pathlib import Path
-
-from robomp.repo_config import load_file_config
-
-cfg = load_file_config(Path(os.environ["ROBOMP_CONFIG"]))
-layers = [cfg, *cfg.profiles.values(), *cfg.repos.values()]
-paths = dict.fromkeys(cache.path for layer in layers for cache in layer.workspace.shared_caches)
-print("\n".join(paths))
-')"
-    if [ -n "$config_cache_dirs" ]; then
-        mapfile -t -O "${#shared_cache_dirs[@]}" shared_cache_dirs <<<"$config_cache_dirs"
-    fi
-fi
-for cache_dir in "${shared_cache_dirs[@]}"; do
-    [ -n "$cache_dir" ] || continue
-    if [[ "$cache_dir" != /* ]]; then
-        echo "robomp: ignoring non-absolute shared cache path: $cache_dir" >&2
-        continue
-    fi
-    mkdir -p "$cache_dir"
-    share_with_slots "$cache_dir"
-done
-
-# Agent HOME: rebuilt from the read-only stage on every boot so removed host
-# files disappear too. Root-owned and world-readable; agent subprocesses run
-# with HOME=$AGENT_HOME without being able to modify it.
-rm -rf "$AGENT_HOME/.agent" "$AGENT_HOME/.omp/agent"
-mkdir -p "$AGENT_HOME/.agent" "$AGENT_HOME/.omp/agent"
-if [ -d "$AGENT_HOME_STAGE" ]; then
-    cp -a "$AGENT_HOME_STAGE/." "$AGENT_HOME/"
-fi
-chown -R root:root "$AGENT_HOME" || true
-find "$AGENT_HOME" -type d -exec chmod 0755 {} +
-find "$AGENT_HOME" -type f -exec chmod 0644 {} +
-
-# omp registers daemon project presence under ~/.omp/run at startup, nesting
-# per-project dirs (daemons/<hash>/clients) that any slot user must be able to
-# create and enter regardless of which slot first made them: setgid + group
-# $SLOT_GROUP keeps the whole tree group-writable (umask 0002 carries into
-# slot processes, so new entries stay group-writable too).
-mkdir -p "$AGENT_HOME/.omp/run"
-chgrp -R "$SLOT_GROUP" "$AGENT_HOME/.omp/run"
-chmod -R g+rwX "$AGENT_HOME/.omp/run"
-find "$AGENT_HOME/.omp/run" -type d -exec chmod g+s {} +
-chmod 2770 "$AGENT_HOME/.omp/run"
+# Config-driven provisioning: shared tool caches, `[toolchains]` (mise +
+# rustup + shims under $ROBOMP_TOOLCHAINS_ROOT), the root-owned agent HOME
+# (/srv/agent-home-stage, /config/agent, `home_files`, `[gateway]` →
+# models.yml) and the slot-writable $ROBOMP_AGENT_HOME_DIR/.omp/run.
+python -m robomp provision
 
 mkdir -p "$(dirname "$SQLITE_PATH")"
 touch "$SQLITE_PATH"

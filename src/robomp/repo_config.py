@@ -32,7 +32,7 @@ from typing import Any, Literal, TypeVar
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationInfo, field_validator, model_validator
 
 GateStage = Literal["push", "open_pr", "retag"]
-AgentThinking = Literal["off", "minimal", "low", "medium", "high", "xhigh"]
+AgentThinking = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 GatewayType = Literal["omp-gateway", "openai-compat", "anthropic-compat", "omp-broker", "models-file"]
 GatewayDiscovery = Literal["openai-models-list", "proxy", "litellm", "none"]
 

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+import yaml
 from click.testing import CliRunner
 
 from robomp import persona
@@ -73,14 +75,32 @@ def test_scaffold_config_validates_for_every_stack(tmp_path: Path, stack: str) -
     assert defaults["github_mode"] == "direct"
     assert defaults["repo_allowlist_raw"] == REPO
 
+    assert cfg.gateway is None
+
     profile = cfg.resolve_repo(REPO)
     if stack != "generic":
-        assert profile.workspace.bootstrap
+        assert cfg.profiles[stack].extends == f"builtin:{stack}"
+        assert not profile.toolchains.is_empty
         assert profile.gates_for_stage("push")
         assert profile.gates_for_stage("open_pr")
         assert profile.workspace.reclaim_dirs or profile.workspace.shared_caches or profile.workspace.private_caches
     assert profile.prompts_dirs == ()
     assert persona.validate_prompts(profile) == []
+
+
+def test_scaffold_gateway_template_enables_cleanly(tmp_path: Path) -> None:
+    _scaffold(tmp_path, stack="rust-cargo")
+    config = tmp_path / "robomp.toml"
+    text = config.read_text(encoding="utf-8")
+    assert "# [gateway]\n" in text
+
+    enabled = re.sub(r"^# (\[gateway\]|type = |url = |token_env = )", r"\1", text, flags=re.MULTILINE)
+    config.write_text(enabled, encoding="utf-8")
+
+    gateway = load_file_config(config).gateway
+    assert gateway is not None
+    assert gateway.type == "omp-gateway"
+    assert gateway.token_env == "ROBOMP_GATEWAY_TOKEN"
 
 
 @pytest.mark.parametrize("stack", STACK_PRESETS)
@@ -112,30 +132,54 @@ def test_with_prompts_fragments_reach_rendered_prompts(tmp_path: Path) -> None:
     written = _scaffold(tmp_path, with_prompts=True)
 
     fragments = tmp_path / "prompts" / "fragments"
-    assert {fragments / "triage_rules.md", fragments / "pr_review_rubric.md"} <= set(written)
+    assert {
+        fragments / "philosophy.md",
+        fragments / "triage_rules.md",
+        fragments / "pr_review_rubric.md",
+    } <= set(written)
     profile = load_file_config(tmp_path / "robomp.toml").resolve_repo(REPO)
     assert persona.validate_prompts(profile) == []
     out = persona.system_append(
         repo=_Repo(), issue=_Issue(), workspace=_Workspace(), bot_login="acme-bot", profile=profile
     )
     assert "Read `CONTRIBUTING.md`" in out
+    review = persona.system_append_pr_review(
+        repo=_Repo(), issue=_Issue(is_pull_request=True), workspace=_Workspace(), bot_login="acme-bot", profile=profile
+    )
+    for rendered in (out, review):
+        assert "Repository philosophy & things to avoid" in rendered
+        assert "Clean cutovers" in rendered
 
 
 @pytest.mark.parametrize("stack", STACK_PRESETS)
-def test_with_docker_derives_from_base_image(tmp_path: Path, stack: str) -> None:
-    written = _scaffold(tmp_path, stack=stack, with_docker=True)
+@pytest.mark.parametrize("mode", ["direct", "proxy"])
+def test_with_docker_pulls_prebuilt_image_without_dockerfile(tmp_path: Path, stack: str, mode: str) -> None:
+    written = _scaffold(tmp_path, stack=stack, mode=mode, with_docker=True, with_prompts=True)
 
-    assert {tmp_path / "Dockerfile", tmp_path / "docker-compose.yml"} <= set(written)
-    dockerfile = (tmp_path / "Dockerfile").read_text(encoding="utf-8")
-    assert "FROM robomp:latest" in dockerfile
-    compose = (tmp_path / "docker-compose.yml").read_text(encoding="utf-8")
-    assert "./robomp.toml:/etc/robomp/robomp.toml:ro" in compose
-    assert "ROBOMP_CONFIG: /etc/robomp/robomp.toml" in compose
+    assert tmp_path / "docker-compose.yml" in written
+    assert not (tmp_path / "Dockerfile").exists()
+    compose = yaml.safe_load((tmp_path / "docker-compose.yml").read_text(encoding="utf-8"))
+    services = compose["services"]
+    robomp = services["robomp"]
+    assert robomp["image"] == f"ghcr.io/can1357/robomp:{'dev' if stack == 'rust-cargo' else 'latest'}"
+    assert "build" not in robomp
+    assert "healthcheck" in robomp
+    assert {"./robomp.toml:/config/robomp.toml:ro", "./prompts:/config/prompts:ro"} <= set(robomp["volumes"])
+    for service in services.values():
+        # Only config files are mounted, never the directory holding .env.
+        assert not any(volume.split(":", 1)[0] in {".", "./"} for volume in service["volumes"])
+    if mode == "proxy":
+        proxy = services["gh-proxy"]
+        assert proxy["image"] == "ghcr.io/can1357/robomp:latest"
+        assert "healthcheck" in proxy
+        assert "./robomp.toml:/config/robomp.toml:ro" in proxy["volumes"]
+        assert robomp["depends_on"]["gh-proxy"]["condition"] == "service_healthy"
 
 
 def test_mode_proxy_isolates_token_in_gh_proxy(tmp_path: Path) -> None:
     _scaffold(tmp_path, mode="proxy", with_docker=True)
 
+    assert not (tmp_path / "Dockerfile").exists()
     github = tomllib.loads((tmp_path / "robomp.toml").read_text(encoding="utf-8"))["github"]
     assert github["mode"] == "proxy"
     assert github["proxy_url"] == "http://gh-proxy:8081"
@@ -197,7 +241,7 @@ def test_cli_refuses_to_clobber_without_force(tmp_path: Path) -> None:
     assert refused.exit_code != 0
     assert "already exists" in refused.output
     assert config.read_text(encoding="utf-8") == "# mine\n"
-    assert not (tmp_path / "Dockerfile").exists()
+    assert not (tmp_path / "docker-compose.yml").exists()
 
     forced = runner.invoke(main, _init_args(tmp_path, "--with-docker", "--force"))
     assert forced.exit_code == 0, forced.output

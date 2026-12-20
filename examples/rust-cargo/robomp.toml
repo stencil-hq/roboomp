@@ -1,63 +1,43 @@
-# Reference robomp profile for a Rust project built with Cargo. Copy the
-# [profiles.rust-cargo] block and point your own [repos."owner/repo"] entries
-# at it.
+# Reference robomp manifest for a Rust project built with Cargo. Runs on the
+# `ghcr.io/can1357/robomp:dev` image (C toolchain + native headers for crates
+# with build scripts): no Dockerfile needed.
+#
+# `builtin:rust-cargo` supplies everything stack-specific: the rustup launcher
+# (installed by `robomp provision`; the toolchain is fetched into RUSTUP_HOME on
+# first use, honouring rust-toolchain.toml), cargo registry / target / rustup
+# caches shared across agent slots, and the `cargo fmt` (amended into HEAD) /
+# `cargo clippy -D warnings` (every push / PR / retag) / `cargo test` (opening
+# a PR) gates.
 
-# Build output lives in the shared CARGO_TARGET_DIR, so nothing per-checkout
-# needs reclaiming (no `workspace.reclaim_dirs`).
+# Model gateway the agents talk to, rendered into omp's models.yml at boot.
+# `omp-gateway` speaks omp's pi-native transport; the token is forwarded to
+# agents by NAME from the container env.
+[gateway]
+type = "omp-gateway"
+url = "http://host.docker.internal:4000"
+token_env = "ROBOMP_GATEWAY_TOKEN"
 
-# Warm the registry before the agent starts. Best-effort: offline or a stale
-# lockfile must not block the session.
-[[profiles.rust-cargo.workspace.bootstrap]]
-name = "cargo-fetch"
-command = ["cargo", "fetch", "--locked"]
-when_files = ["Cargo.toml", "Cargo.lock"]
-timeout = 600
-best_effort = true
+[repos."example-org/rust-crate"]
+profile = "builtin:rust-cargo"
 
-# Registry, build artifacts and toolchains are shared across slots (cargo and
-# rustup lock them); provision these dirs group-writable in your deploy.
-[[profiles.rust-cargo.workspace.shared_caches]]
-name = "cargo"
-path = "/data/cache/cargo"
-env = "CARGO_HOME"
-
-[[profiles.rust-cargo.workspace.shared_caches]]
-name = "cargo-target"
-path = "/data/cache/cargo-target"
-env = "CARGO_TARGET_DIR"
-
-[[profiles.rust-cargo.workspace.shared_caches]]
-name = "rustup"
-path = "/data/cache/rustup"
-env = "RUSTUP_HOME"
-
-# Pre-publish gates: `cargo fmt` output is amended into HEAD, clippy guards
-# every push / PR / retag, and the test suite gates opening a PR.
-[[profiles.rust-cargo.gates]]
-name = "fmt"
-command = ["cargo", "fmt", "--all"]
-mutates = true
-on = ["push", "open_pr", "retag"]
-when_files = ["Cargo.toml"]
-timeout = 300
-
-[[profiles.rust-cargo.gates]]
-name = "clippy"
-command = ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"]
-on = ["push", "open_pr", "retag"]
-when_files = ["Cargo.toml"]
-timeout = 1800
-
-[[profiles.rust-cargo.gates]]
-name = "test"
-command = ["cargo", "test"]
-on = ["open_pr"]
-when_files = ["Cargo.toml"]
-timeout = 3600
-
-[profiles.rust-cargo.triage]
+[repos."example-org/rust-crate".triage]
 area_labels = ["core", "cli", "docs", "build", "tests"]
 platform_labels = ["platform:linux", "platform:macos", "platform:windows"]
 
-[repos."example-org/rust-crate"]
-profile = "rust-cargo"
+# Several repos sharing one policy? Name a profile once, layer your extras on
+# the preset, and point each repo at it:
+#
+# [profiles.rust]
+# extends = "builtin:rust-cargo"
+#
+# [profiles.rust.workspace]
+# env = { RUSTFLAGS = "-D warnings" }
+#
+# [profiles.rust.triage]
+# area_labels = ["core", "cli", "docs", "build", "tests"]
+#
+# [repos."example-org/rust-crate"]
+# profile = "rust"
+#
+# [repos."example-org/rust-cli"]
+# profile = "rust"

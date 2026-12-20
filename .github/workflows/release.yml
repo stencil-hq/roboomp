@@ -1,0 +1,157 @@
+name: release
+
+# Tag pushes (`v*`) publish multi-arch images to GHCR and a wheel (attached to
+# the GitHub Release); manual runs publish images tagged `sha-<commit>` plus
+# the moving `latest` / `dev` tags.
+#
+#   --target base → ghcr.io/<owner>/robomp:latest, :<tag>
+#   --target dev  → ghcr.io/<owner>/robomp:dev,    :<tag>-dev
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install Python deps
+        run: uv sync --extra dev
+
+      - name: Ruff
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      - name: Pytest
+        run: uv run pytest
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Web UI
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run check:types
+          bun run test
+          bun run build
+
+  docker:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Image name and version
+        id: meta
+        run: |
+          owner="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            version="$GITHUB_REF_NAME"
+          else
+            version="sha-${GITHUB_SHA::12}"
+          fi
+          echo "image=ghcr.io/${owner}/robomp" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push base
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: base
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:latest
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+          cache-from: type=gha,scope=robomp-base
+          cache-to: type=gha,scope=robomp-base,mode=max
+
+      - name: Build and push dev
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: dev
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:dev
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.version }}-dev
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}-dev
+          cache-from: |
+            type=gha,scope=robomp-base
+            type=gha,scope=robomp-dev
+          cache-to: type=gha,scope=robomp-dev,mode=max
+
+  wheel:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Build web console into the package
+        run: |
+          bun --cwd=web install --frozen-lockfile
+          bun --cwd=web run build
+          cp -R web/dist/. src/robomp/static/
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+
+      - name: Build wheel
+        run: uv build --wheel --out-dir dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: robomp-wheel
+          path: dist/*.whl
+          if-no-files-found: error
+
+      - name: Attach to GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.whl

@@ -6,13 +6,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+import yaml
 
 from robomp import persona
+from robomp.provision import render_models_yml
 from robomp.repo_config import RepoProfile, load_file_config
 from robomp.worker import ReleaseTaskContext
 
 EXAMPLES_DIR = Path(__file__).resolve().parents[1] / "examples"
 EXAMPLE_CONFIGS = sorted(EXAMPLES_DIR.glob("*/robomp.toml"))
+OMP_DIR = EXAMPLES_DIR / "oh-my-pi"
 OMP_REPO = "can1357/oh-my-pi"
 
 
@@ -55,7 +58,7 @@ class _Pr:
 
 
 def _omp_profile() -> RepoProfile:
-    return load_file_config(EXAMPLES_DIR / "oh-my-pi" / "robomp.toml").resolve_repo(OMP_REPO)
+    return load_file_config(OMP_DIR / "robomp.toml").resolve_repo(OMP_REPO)
 
 
 def test_reference_examples_are_shipped() -> None:
@@ -70,20 +73,139 @@ def test_example_profiles_validate(path: Path) -> None:
     for repo in repos:
         profile = cfg.resolve_repo(repo)
         assert profile.gates, f"{repo}: example profile defines no gates"
+        assert not profile.toolchains.is_empty, f"{repo}: example profile installs no toolchain"
         assert persona.validate_prompts(profile, default_branch="main") == []
 
 
+@pytest.mark.parametrize("path", EXAMPLE_CONFIGS, ids=lambda path: path.parent.name)
+def test_example_gateways_render_models_yml(path: Path) -> None:
+    cfg = load_file_config(path)
+    assert cfg.gateway is not None, f"{path} declares no [gateway]"
+
+    rendered = render_models_yml(cfg.gateway, configured_models=cfg.all_configured_models())
+
+    assert rendered is not None
+    providers = yaml.safe_load(rendered)["providers"]
+    assert providers
+    for entry in providers.values():
+        assert entry["baseUrl"] == cfg.gateway.url
+        assert entry["apiKey"] == "ROBOMP_GATEWAY_TOKEN"
+
+
+def test_oh_my_pi_gateway_renders_pi_native_models_yml() -> None:
+    cfg = load_file_config(OMP_DIR / "robomp.toml")
+    assert cfg.gateway is not None
+
+    rendered = render_models_yml(cfg.gateway, configured_models=cfg.all_configured_models())
+
+    assert rendered is not None
+    providers = yaml.safe_load(rendered)["providers"]
+    assert providers
+    assert {entry["transport"] for entry in providers.values()} == {"pi-native"}
+    assert {entry["baseUrl"] for entry in providers.values()} == {"http://host.docker.internal:4000"}
+
+
 def test_oh_my_pi_profile_resolves_gates_caches_and_release() -> None:
-    cfg = load_file_config(EXAMPLES_DIR / "oh-my-pi" / "robomp.toml")
+    cfg = load_file_config(OMP_DIR / "robomp.toml")
     profile = cfg.resolve_repo(OMP_REPO)
 
     assert [gate.name for gate in profile.gates_for_stage("push")] == ["fix", "check"]
     assert [gate.name for gate in profile.gates_for_stage("open_pr")] == ["fix", "check", "test"]
     assert [gate.name for gate in profile.gates_for_stage("retag")] == ["fix", "check"]
-    assert [cache.name for cache in profile.artifact_caches] == ["omp-natives"]
-    assert [path.resolve() for path in profile.prompts_dirs] == [(EXAMPLES_DIR / "oh-my-pi" / "prompts").resolve()]
+    assert [path.resolve() for path in profile.prompts_dirs] == [(OMP_DIR / "prompts").resolve()]
     assert profile.release.enabled
     assert not cfg.resolve_repo("someone/else").release.enabled
+
+
+def test_oh_my_pi_layers_rust_extras_on_node_bun_preset() -> None:
+    profile = _omp_profile()
+
+    # Inherited from builtin:node-bun.
+    assert "bun" in profile.toolchains.tools
+    assert profile.toolchains.append_shims == {"node": "bun"}
+    assert [step.command for step in profile.workspace.bootstrap] == [
+        ("bun", "install", "--frozen-lockfile", "--ignore-scripts")
+    ]
+    assert "node_modules" in profile.workspace.reclaim_dirs
+    assert [cache.env for cache in profile.workspace.private_caches] == ["BUN_INSTALL_CACHE_DIR"]
+    assert 'backend = "copyfile"' in profile.workspace.home_files[".bunfig.toml"]
+    # Layered by the oh-my-pi profile.
+    assert profile.toolchains.rustup
+    assert {cache.env: cache.path for cache in profile.workspace.shared_caches} == {
+        "CARGO_HOME": "/data/cache/cargo",
+        "CARGO_TARGET_DIR": "/data/cache/cargo-target",
+        "RUSTUP_HOME": "/data/cache/rustup",
+    }
+    assert profile.workspace.env["CARGO_TERM_COLOR"] == "never"
+    assert profile.workspace.env["OMP_NATIVE_CARGO_PROFILE"] == "ci"
+
+
+def test_oh_my_pi_natives_cache_builds_on_miss() -> None:
+    (natives,) = _omp_profile().artifact_caches
+
+    assert natives.name == "omp-natives"
+    assert natives.build_on_miss
+    assert natives.build_command == ("bun", "--cwd=packages/natives", "run", "build")
+    assert natives.build_timeout == 1800
+    assert natives.output_dir == "packages/natives/native"
+    assert natives.required_globs == ("pi_natives.*.node",)
+    assert set(natives.key_paths) >= {"crates", "Cargo.lock", "rust-toolchain.toml", "packages/natives"}
+
+
+def test_oh_my_pi_philosophy_reaches_triage_and_pr_review() -> None:
+    profile = _omp_profile()
+    triage = persona.system_append(
+        repo=_Repo(), issue=_Issue(), workspace=_Workspace(), bot_login="omp-bot", profile=profile
+    )
+    review = persona.system_append_pr_review(
+        repo=_Repo(), issue=_Issue(is_pull_request=True), workspace=_Workspace(), bot_login="omp-bot", profile=profile
+    )
+
+    for out in (triage, review):
+        for expected in (
+            "Repository philosophy & things to avoid",
+            "prompts/**/*.md",
+            "packages/catalog/src/compat/rules/*.kdl",
+            "bun run gen:compat",
+            "crates/builtins/src/<cmd>.rs",
+            "alternate screen",
+            "Correctness over compatibility",
+            "`Parameters<>`",
+            "source-grep tests",
+            "own words",
+        ):
+            assert expected in out, expected
+
+    neutral = persona.system_append_pr_review(
+        repo=_Repo(), issue=_Issue(is_pull_request=True), workspace=_Workspace(), bot_login="omp-bot"
+    )
+    assert "Repository philosophy & things to avoid" not in neutral
+
+
+def test_oh_my_pi_ships_no_dockerfile_and_compose_pulls_prebuilt_images() -> None:
+    assert not (OMP_DIR / "Dockerfile").exists()
+    compose = yaml.safe_load((OMP_DIR / "compose.yml").read_text(encoding="utf-8"))
+    services = compose["services"]
+    robomp, proxy = services["robomp"], services["gh-proxy"]
+
+    for service in (robomp, proxy):
+        assert "build" not in service
+        assert "healthcheck" in service
+        assert "robomp_internal" in service["networks"]
+        assert "./robomp.toml:/config/robomp.toml:ro" in service["volumes"]
+        # Config files only: the directory (with .env) is never mounted.
+        for volume in service["volumes"]:
+            source = volume.split(":", 1)[0]
+            assert source not in {".", "./"}, volume
+            if source.startswith("./"):
+                assert (OMP_DIR / source).exists(), volume
+    assert robomp["image"] == "ghcr.io/can1357/robomp:dev"
+    assert proxy["image"] == "ghcr.io/can1357/robomp:latest"
+    assert "host.docker.internal:host-gateway" in robomp["extra_hosts"]
+    assert "GITHUB_TOKEN" not in robomp["environment"]
+    assert "GITHUB_TOKEN" in proxy["environment"]
+    assert "ROBOMP_GATEWAY_TOKEN" in robomp["environment"]
+    assert compose["networks"]["robomp_internal"]["internal"] is True
 
 
 def test_oh_my_pi_system_append_carries_omp_triage_policy() -> None:
@@ -94,7 +216,7 @@ def test_oh_my_pi_system_append_carries_omp_triage_policy() -> None:
 
     for expected in (
         "`bun run fix`",
-        "`bun check`",
+        "`bun run check`",
         "`bun run test`",
         "prompts/**/*.md",
         "packages/*/CHANGELOG.md",
@@ -159,5 +281,5 @@ def test_oh_my_pi_open_pr_tool_description_names_full_gate_chain() -> None:
     description = persona.host_tool_description("gh_open_pr", profile=_omp_profile(), default_branch="main")
 
     assert "bun run fix" in description
-    assert "bun check" in description
+    assert "bun run check" in description
     assert "bun run test" in description

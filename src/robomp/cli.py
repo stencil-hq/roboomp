@@ -14,11 +14,16 @@ from typing import Any
 import click
 import uvicorn
 
-from robomp import persona
+from robomp import config as config_module
+from robomp import host_tools, persona
+from robomp.artifact_cache import ArtifactCache
 from robomp.config import Settings, load_settings
-from robomp.db import INACTIVE_EVENT_STATES, get_database
+from robomp.db import INACTIVE_EVENT_STATES, Database, get_database
+from robomp.doctor import run_doctor
 from robomp.github_backend import GitHubBackend
+from robomp.host_tools import ReleaseToolContext, ToolBindings
 from robomp.init_cmd import STACK_PRESETS, scaffold_project
+from robomp.labels_sync import sync_repo_labels
 from robomp.logging_config import configure_logging
 from robomp.manual_triage import (
     InvalidIssueRef,
@@ -28,22 +33,29 @@ from robomp.manual_triage import (
     enqueue_manual_triage,
     parse_issue_ref,
 )
-from robomp.repo_config import FileConfig, RepoProfile, load_file_config
-from robomp.sandbox import SandboxManager
+from robomp.provision import provision_all
+from robomp.repo_config import FileConfig, GatewayConfig, RepoProfile, load_file_config
+from robomp.sandbox import GitTransport, SandboxManager
 from robomp.server import _build_github_and_transport, create_app
 
 _DEFAULT_CONFIG_NAME = "robomp.toml"
 
 
 def _resolve_config_path(explicit: Path | None) -> Path | None:
-    """`--config`, then `ROBOMP_CONFIG`, then `./robomp.toml` if present."""
+    """`--config`, then `ROBOMP_CONFIG`, then `./robomp.toml`, then `/config/robomp.toml`.
+
+    `ROBOMP_CONFIG=""` disables the container default `/config/robomp.toml`.
+    """
     if explicit is not None:
         return explicit
-    env_value = os.environ.get("ROBOMP_CONFIG", "").strip()
-    if env_value:
-        return Path(env_value)
+    raw = os.environ.get("ROBOMP_CONFIG")
+    if raw is not None and raw.strip():
+        return Path(raw.strip()).expanduser()
     local = Path.cwd() / _DEFAULT_CONFIG_NAME
-    return local if local.is_file() else None
+    if local.is_file():
+        return local
+    default = config_module.DEFAULT_CONFIG_PATH
+    return default if raw is None and default.is_file() else None
 
 
 def _config_path() -> Path | None:
@@ -75,7 +87,7 @@ def _default_wait_timeout(cfg: Settings) -> float:
     "config_path",
     type=click.Path(path_type=Path, dir_okay=False),
     default=None,
-    help="Path to robomp.toml (default: $ROBOMP_CONFIG, else ./robomp.toml if present).",
+    help="Path to robomp.toml (default: $ROBOMP_CONFIG, else ./robomp.toml, else /config/robomp.toml if present).",
 )
 @click.pass_context
 def main(ctx: click.Context, config_path: Path | None) -> None:
@@ -238,6 +250,234 @@ def status() -> None:
 
 
 @main.command()
+@click.option("--skip-toolchains", is_flag=True, help="Skip mise / rustup installs and shims.")
+@click.option("--dry-run", is_flag=True, help="Report what would be provisioned without touching disk.")
+@click.option("--json", "as_json", is_flag=True, help="Emit the report as JSON.")
+def provision(skip_toolchains: bool, dry_run: bool, as_json: bool) -> None:
+    """Prepare shared caches, toolchains and the agent HOME from robomp.toml.
+
+    Runs as root in the container entrypoint before `robomp serve`.
+    """
+    cfg = _settings_or_die()
+    try:
+        report = provision_all(cfg, skip_toolchains=skip_toolchains, dry_run=dry_run)
+    except Exception as exc:
+        click.echo(f"provision failed: {exc}", err=True)
+        sys.exit(1)
+    data = report.to_dict()
+    if as_json:
+        click.echo(json.dumps(data, indent=2, sort_keys=True))
+        return
+    prefix = "would provision" if dry_run else "provisioned"
+    click.echo(f"{prefix}:")
+    click.echo(f"  shared caches: {', '.join(data['shared_caches']) or '-'}")
+    tools = ", ".join(f"{name}={path}" for name, path in sorted(data["installed_tools"].items()))
+    click.echo(f"  tools: {tools or '-'}")
+    click.echo(f"  rustup: {'yes' if data['rustup_installed'] else 'no'}")
+    click.echo(f"  shims: {', '.join(data['shims']) or '-'}")
+    click.echo(f"  gateway: {data['gateway_mode'] or '-'}  models.yml: {data['models_yml_path'] or '-'}")
+    click.echo(f"  staged home files: {len(data['staged_files'])}")
+
+
+@main.command()
+@click.option("--online", is_flag=True, help="Also probe the model gateway and the forge over the network.")
+@click.option("--json", "as_json", is_flag=True, help="Emit the report as JSON.")
+def doctor(online: bool, as_json: bool) -> None:
+    """Preflight checks: config, prompts, omp, gateway, toolchains (and, `--online`, gateway + forge).
+
+    Exits 0 when no check errors, 2 otherwise.
+    """
+    cfg = _settings_or_die()
+    report = asyncio.run(run_doctor(cfg, online=online))
+    if as_json:
+        click.echo(json.dumps(report.to_dict(), indent=2, sort_keys=True))
+    else:
+        for check in report.checks:
+            click.echo(f"[{check.status:>5}] {check.name}: {check.detail}")
+        errors = sum(check.status == "error" for check in report.checks)
+        warnings = sum(check.status == "warn" for check in report.checks)
+        click.echo("OK" if report.ok else f"{errors} error(s)", nl=False)
+        click.echo(f", {warnings} warning(s)" if warnings else "")
+    sys.exit(0 if report.ok else 2)
+
+
+@main.group("labels")
+def labels_group() -> None:
+    """Manage the labels repo profiles apply."""
+
+
+@labels_group.command("sync")
+@click.argument("repo", required=False)
+@click.option("--dry-run", is_flag=True, help="Report what would change without writing labels.")
+@click.option("--json", "as_json", is_flag=True, help="Emit the result as JSON.")
+def labels_sync(repo: str | None, dry_run: bool, as_json: bool) -> None:
+    """Create / recolor every label REPO's taxonomy uses (default: every allowlisted repo)."""
+    cfg = _settings_or_die()
+    repos = [repo.strip().lower()] if repo else sorted(cfg.repo_allowlist)
+    if not repos:
+        click.echo("no repos configured", err=True)
+        sys.exit(2)
+    github = _build_github(cfg)
+
+    async def run() -> dict[str, Any]:
+        results: dict[str, Any] = {}
+        for name in repos:
+            try:
+                rows = await sync_repo_labels(github, name, cfg.for_repo(name), dry_run=dry_run)
+            except Exception as exc:
+                results[name] = {"error": str(exc)}
+            else:
+                results[name] = {"labels": rows}
+        return results
+
+    results = asyncio.run(run())
+    failed = any("error" in result for result in results.values())
+    if as_json:
+        click.echo(json.dumps({"dry_run": dry_run, "repos": results}, indent=2, sort_keys=True))
+        sys.exit(1 if failed else 0)
+    for name, result in results.items():
+        if "error" in result:
+            click.echo(f"{name}: error: {result['error']}", err=True)
+            continue
+        rows = result["labels"]
+        counts: dict[str, int] = {}
+        for row in rows:
+            counts[row["action"]] = counts.get(row["action"], 0) + 1
+        click.echo(f"{name}: " + " ".join(f"{action}={count}" for action, count in sorted(counts.items())))
+        for row in rows:
+            if row["action"] != "unchanged":
+                click.echo(f"  {row['action']:<12} {row['name']} #{row['color']}")
+    sys.exit(1 if failed else 0)
+
+
+@main.group("cache")
+def cache_group() -> None:
+    """Manage build-artifact caches."""
+
+
+def _has_buildable_caches(profile: RepoProfile) -> bool:
+    return any(spec.build_command for spec in profile.artifact_caches)
+
+
+async def _warm_repo(
+    cfg: Settings,
+    *,
+    repo: str,
+    github: GitHubBackend,
+    transport: GitTransport,
+    sandbox: SandboxManager,
+    cache: ArtifactCache,
+    db: Database,
+) -> list[dict[str, Any]]:
+    """Check out `origin/<default>` in the repo's release worktree, bootstrap it, build missing caches."""
+    repo_info = await github.get_repo(repo)
+    workspace = await asyncio.to_thread(
+        sandbox.ensure_release_workspace,
+        repo=repo,
+        clone_url=repo_info.clone_url,
+        default_branch=repo_info.default_branch,
+        tag="_cache-warm",
+        author_name=cfg.resolved_author_name,
+        author_email=cfg.git_author_email,
+    )
+    bindings = ToolBindings(
+        db=db,
+        github=github,
+        git_transport=transport,
+        repo=repo_info,
+        issue=None,
+        workspace=workspace,
+        loop=asyncio.get_running_loop(),
+        author_name=cfg.resolved_author_name,
+        author_email=cfg.git_author_email,
+        settings=cfg,
+        repo_profile=cfg.for_repo(repo),
+        release=ReleaseToolContext(
+            repo=repo,
+            tag="_cache-warm",
+            version="",
+            key=f"{repo}#cache-warm",
+            expected_sha="",
+            default_branch=repo_info.default_branch,
+        ),
+    )
+    await asyncio.to_thread(host_tools.bootstrap_workspace, bindings)
+    return await asyncio.to_thread(
+        host_tools.build_missing_artifact_caches, bindings, artifact_cache=cache, force_build_on_miss=True
+    )
+
+
+@cache_group.command("warm")
+@click.argument("repo", required=False)
+@click.option("--json", "as_json", is_flag=True, help="Emit the result as JSON.")
+def cache_warm(repo: str | None, as_json: bool) -> None:
+    """Build every missing artifact cache for REPO (default: every repo with a cache `build_command`).
+
+    Builds from a fresh `origin/<default branch>` checkout. Exits 1 if any build failed.
+    """
+    cfg = _settings_or_die()
+    if repo:
+        target = repo.strip().lower()
+        if not _has_buildable_caches(cfg.for_repo(target)):
+            click.echo(f"{target}: no artifact cache declares a build_command", err=True)
+            sys.exit(2)
+        repos = [target]
+    else:
+        repos = [
+            name
+            for name in sorted(cfg.repo_allowlist)
+            if (profile := cfg.for_repo(name)).enabled and _has_buildable_caches(profile)
+        ]
+        if not repos:
+            click.echo("no enabled repo declares an artifact cache with a build_command", err=True)
+            sys.exit(2)
+    configure_logging(cfg.log_dir)
+    cfg.ensure_paths()
+    github, transport = _build_github_and_transport(cfg)
+    cache = ArtifactCache(cfg.artifact_cache_root)
+    sandbox = SandboxManager(
+        cfg.workspace_root,
+        transport=transport,
+        artifact_cache=cache,
+        profile_resolver=cfg.for_repo,
+        slot_group=cfg.slot_group,
+    )
+    db = get_database(cfg.sqlite_path)
+
+    async def run() -> dict[str, Any]:
+        results: dict[str, Any] = {}
+        for name in repos:
+            try:
+                caches = await _warm_repo(
+                    cfg, repo=name, github=github, transport=transport, sandbox=sandbox, cache=cache, db=db
+                )
+            except Exception as exc:
+                results[name] = {"error": str(exc)}
+            else:
+                results[name] = {"caches": caches}
+        return results
+
+    results = asyncio.run(run())
+    failed = any(
+        "error" in result or any(entry.get("status") == "failed" for entry in result["caches"])
+        for result in results.values()
+    )
+    if as_json:
+        click.echo(json.dumps({"repos": results}, indent=2, sort_keys=True))
+    else:
+        for name, result in results.items():
+            if "error" in result:
+                click.echo(f"{name}: error: {result['error']}", err=True)
+                continue
+            for entry in result["caches"]:
+                key = f" key={entry['key']}" if entry.get("key") else ""
+                click.echo(f"{name} {entry['name']}: {entry['status']}{key}")
+                if entry.get("error"):
+                    click.echo(f"  {entry['error']}", err=True)
+    sys.exit(1 if failed else 0)
+
+
+@main.command()
 @click.argument("issue_key")
 def cleanup(issue_key: str) -> None:
     """Force-remove the workspace for an issue (does not touch the remote)."""
@@ -281,7 +521,7 @@ def cleanup(issue_key: str) -> None:
     show_default=True,
     help="direct: robomp holds GITHUB_TOKEN; proxy: the token lives in gh-proxy only.",
 )
-@click.option("--with-docker", is_flag=True, help="Also write a derived Dockerfile and docker-compose.yml.")
+@click.option("--with-docker", is_flag=True, help="Also write a docker-compose.yml using the prebuilt robomp image.")
 @click.option("--with-prompts", is_flag=True, help="Also write starter prompt fragments under prompts/fragments/.")
 @click.option("--force", is_flag=True, help="Overwrite existing files.")
 def init(
@@ -320,7 +560,7 @@ def init(
     if with_docker:
         steps = (
             f"{prefix}cp .env.example .env   # fill in the secrets\n"
-            "  docker build -t robomp:latest <robomp checkout>   # base image, once\n"
+            "  docker compose pull\n"
             "  docker compose run --rm robomp robomp config check\n"
             "  docker compose up -d"
         )
@@ -345,6 +585,15 @@ def _missing_executable(command: tuple[str, ...]) -> str | None:
     return None if shutil.which(exe) is not None else exe
 
 
+def _check_gateway(gateway: GatewayConfig | None, warnings: list[str]) -> None:
+    if gateway is None:
+        return
+    if gateway.token_env is not None and not os.environ.get(gateway.token_env, "").strip():
+        warnings.append(f"gateway: token_env {gateway.token_env} is not set in this environment")
+    if gateway.models_file is not None and not gateway.models_file.is_file():
+        warnings.append(f"gateway: models_file {gateway.models_file} does not exist")
+
+
 def _check_profile(repo: str, profile: RepoProfile, warnings: list[str], errors: list[str]) -> dict[str, Any]:
     for prompts_dir in profile.prompts_dirs:
         if not prompts_dir.is_dir():
@@ -356,6 +605,7 @@ def _check_profile(repo: str, profile: RepoProfile, warnings: list[str], errors:
         if (exe := _missing_executable(gate.command)) is not None:
             warnings.append(f"{repo}: gate {gate.name!r} executable {exe!r} not found on PATH")
     return {
+        "enabled": True,
         "prompts_dirs": [str(p) for p in profile.prompts_dirs],
         "bootstrap": [step.name for step in profile.workspace.bootstrap],
         "gates": {stage: [g.name for g in profile.gates_for_stage(stage)] for stage in ("push", "open_pr", "retag")},
@@ -406,10 +656,12 @@ def config_check(as_json: bool) -> None:
         if cfg.prompts_dir is not None and not cfg.prompts_dir.is_dir():
             errors.append(f"prompts_dir {cfg.prompts_dir} does not exist")
 
+    _check_gateway(cfg.gateway if cfg is not None else file_cfg.gateway if file_cfg is not None else None, warnings)
+
     repos: set[str] = set()
     resolve: Callable[[str], RepoProfile] | None = None
     if file_cfg is not None:
-        repos |= file_cfg.configured_repos()
+        repos |= file_cfg.all_declared_repos()
         resolve = file_cfg.resolve_repo
     if cfg is not None:
         repos |= cfg.repo_allowlist
@@ -420,6 +672,9 @@ def config_check(as_json: bool) -> None:
             profile = resolve(repo)
         except Exception as exc:
             errors.append(f"{repo}: {exc}")
+            continue
+        if not profile.enabled:
+            repo_summaries[repo] = {"enabled": False}
             continue
         repo_summaries[repo] = _check_profile(repo, profile, warnings, errors)
         errors.extend(f"{repo}: {msg}" for msg in persona.validate_prompts(profile))
@@ -437,6 +692,9 @@ def config_check(as_json: bool) -> None:
         if cfg is not None:
             click.echo(f"github mode: {summary['github_mode']}  forge: {cfg.forge_platform} {cfg.forge_web_url}")
         for repo, info in repo_summaries.items():
+            if not info["enabled"]:
+                click.echo(f"{repo:<40} disabled")
+                continue
             gates = ", ".join(f"{stage}={len(names)}" for stage, names in info["gates"].items())
             click.echo(
                 f"{repo:<40} gates[{gates}] bootstrap={len(info['bootstrap'])} "

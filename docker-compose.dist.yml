@@ -1,0 +1,105 @@
+# robomp from the published images — no checkout build, no custom Dockerfile.
+#
+#   cp .env.example .env            # secrets only
+#   robomp init                     # scaffold ./config/robomp.toml (or hand-write it)
+#   docker compose -f docker-compose.dist.yml up -d
+#
+# Images (ghcr.io/can1357/robomp):
+#   :dev     base + C/C++ toolchain and -dev headers (native-build repos)
+#   :latest  minimal runtime (enough for gh-proxy, or repos without native deps)
+#   :<tag> / :<tag>-dev  pinned releases
+#
+# Two inputs, nothing else:
+#   .env       secrets (PAT, HMAC/webhook keys, LLM/gateway tokens)
+#   ./config/  robomp.toml, prompts/, agent/ — mounted read-only at /config
+#              into BOTH containers. Never put secrets in ./config.
+#
+# Language toolchains come from robomp.toml `[toolchains]`; the entrypoint
+# installs them into the /data volume on first boot.
+services:
+  # Orchestrator. `env_file:` is INTENTIONALLY ABSENT: only the keys listed
+  # below enter the container, so the gh-proxy PAT (GITHUB_TOKEN) never does.
+  # Env wins over robomp.toml (an empty value still counts as set), so only
+  # secrets and container-fixed values are passed here.
+  robomp:
+    image: ghcr.io/can1357/robomp:${ROBOMP_TAG:-dev}
+    container_name: robomp
+    hostname: robomp
+    stop_grace_period: 30s
+    restart: unless-stopped
+    environment:
+      ROBOMP_GITHUB_MODE: proxy
+      ROBOMP_GH_PROXY_URL: http://gh-proxy:8081
+      ROBOMP_GH_PROXY_HMAC_KEY: ${ROBOMP_GH_PROXY_HMAC_KEY:?ROBOMP_GH_PROXY_HMAC_KEY must be set in .env}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:?GITHUB_WEBHOOK_SECRET must be set in .env}
+      ROBOMP_REPLAY_TOKEN: ${ROBOMP_REPLAY_TOKEN:-}
+      # Model gateway / LLM provider keys: orchestrator only.
+      ROBOMP_GATEWAY_TOKEN: ${ROBOMP_GATEWAY_TOKEN:-}
+      OMP_AUTH_BROKER_TOKEN: ${OMP_AUTH_BROKER_TOKEN:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      # One unix user per slot; overrides `runtime.max_concurrency`.
+      ROBOMP_MAX_CONCURRENCY: ${ROBOMP_MAX_CONCURRENCY:-8}
+      ROBOMP_BIND_HOST: 0.0.0.0
+      ROBOMP_BIND_PORT: 8080
+    depends_on:
+      gh-proxy:
+        condition: service_healthy
+    networks:
+      - default
+      - robomp_internal
+    volumes:
+      - robomp_data:/data
+      - ./config:/config:ro
+    # Reach a `[gateway]` on the Docker host as http://host.docker.internal:<port>.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:${ROBOMP_HOST_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      # First boot may install `[toolchains]` before serving.
+      start_period: 10m
+
+  # The only container holding GITHUB_TOKEN; never sees LLM/gateway tokens.
+  # No host port: reachable only from the orchestrator on robomp_internal.
+  # Forge URLs and `repo_allowlist` come from the shared /config/robomp.toml.
+  gh-proxy:
+    image: ghcr.io/can1357/robomp:${ROBOMP_PROXY_TAG:-latest}
+    container_name: gh-proxy
+    restart: unless-stopped
+    command: ["python", "-m", "robomp.proxy", "serve"]
+    environment:
+      GITHUB_TOKEN: ${GITHUB_TOKEN:?GITHUB_TOKEN must be set in .env}
+      ROBOMP_GH_PROXY_HMAC_KEY: ${ROBOMP_GH_PROXY_HMAC_KEY:?ROBOMP_GH_PROXY_HMAC_KEY must be set in .env}
+      # Slot users must match the orchestrator's (same entrypoint).
+      ROBOMP_MAX_CONCURRENCY: ${ROBOMP_MAX_CONCURRENCY:-8}
+      ROBOMP_GH_PROXY_BIND_HOST: 0.0.0.0
+      ROBOMP_GH_PROXY_BIND_PORT: 8081
+    networks:
+      - default
+      - robomp_internal
+    volumes:
+      - robomp_data:/data
+      - ./config:/config:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8081/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+networks:
+  # Webhook ingress and egress to the forge / LLM providers.
+  default: {}
+  # Orchestrator <-> gh-proxy only: no egress, no outside ingress.
+  robomp_internal:
+    internal: true
+
+volumes:
+  robomp_data: {}

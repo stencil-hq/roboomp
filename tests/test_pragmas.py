@@ -121,10 +121,12 @@ def test_resolve_model_alias_no_match() -> None:
 
 
 def test_resolve_thinking_level_aliases() -> None:
-    # Spec from the user: xhi|xhigh|hi|high|med|medium|lo|low|none|off|no.
+    # Mirrors omp's ThinkingLevel: off|minimal|low|medium|high|xhigh|max.
     assert resolve_thinking_level("off") == "off"
     assert resolve_thinking_level("none") == "off"
     assert resolve_thinking_level("no") == "off"
+    assert resolve_thinking_level("min") == "minimal"
+    assert resolve_thinking_level("minimal") == "minimal"
     assert resolve_thinking_level("lo") == "low"
     assert resolve_thinking_level("low") == "low"
     assert resolve_thinking_level("med") == "medium"
@@ -133,6 +135,7 @@ def test_resolve_thinking_level_aliases() -> None:
     assert resolve_thinking_level("high") == "high"
     assert resolve_thinking_level("xhi") == "xhigh"
     assert resolve_thinking_level("xhigh") == "xhigh"
+    assert resolve_thinking_level("max") == "max"
 
 
 def test_resolve_thinking_level_case_insensitive() -> None:
@@ -144,4 +147,4 @@ def test_resolve_thinking_level_case_insensitive() -> None:
 def test_resolve_thinking_level_rejects_unknown() -> None:
     assert resolve_thinking_level("ultra") is None
     assert resolve_thinking_level("") is None
-    assert resolve_thinking_level("minimal") is None
+    assert resolve_thinking_level("extreme") is None

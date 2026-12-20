@@ -38,6 +38,10 @@ uv run pytest                                # unit suite
 ROBOMP_INTEGRATION=1 uv run pytest tests/test_worker_smoke.py   # needs omp on PATH
 uv run ruff check . && uv run ruff format .
 uv run robomp config check                   # validate robomp.toml
+uv run robomp provision                      # toolchains (mise), gateway models.yml, home files
+uv run robomp doctor --online                # diagnostics incl. forge + gateway reachability
+uv run robomp labels sync --dry-run          # preview taxonomy label changes
+uv run robomp cache warm                     # build missing artifact caches
 uv run robomp serve
 ```
 
@@ -75,6 +79,7 @@ HTTP inspection: `curl http://localhost:8080/{healthz,readyz,events,issues,relea
 - **Logging**: structured JSON via `logging_config.JsonFormatter`. Use `logger.info("event", extra={...})`; do not collide with `_RESERVED` keys. Configure once via `configure_logging()`.
 - **Host tools** (`host_tools.py`): every tool is built from a per-task `ToolBindings` closure and audits through `_audit()` into `tool_calls`. Audit only ever sees agent-supplied args, never internal credentials. New tools follow the same pattern: validate args → call `GitHubClient` / `SandboxManager` → return structured dict → audit.
 - **Naming**: snake_case for everything Python; module names singular nouns; test files `test_<module>.py`; test functions `test_<action>_<condition>`.
+- **Prompt slots**: standard fragments `philosophy` (injected into BOTH `system_append.md` and `system_append_pr_review.md`), `merit_gate`, `triage_rules`, `pr_review_rubric`, `release_notes`; exposed as `{{custom.<name>}}`. `persona.validate_prompts(profile)` checks them.
 - **Prompts**: bundled templates in `src/robomp/prompts/`. `persona.py` resolves `<name>` from the first operator prompt dir (repo → profile → global) else the bundle, appends every `<stem>.append.md`, deep-merges `host_tools.toml`, replaces task kinds from `todo_phases.toml`, and exposes `fragments/<name>.md` as `{{custom.<name>}}`. Repo policy (`gates`, `triage`, `pr_review`, `pr_template`) is in scope for every template.
 - **Repo policy**: never hardcode repo-specific commands, labels or toolchains; add a field to `repo_config.py` and read it from the resolved `RepoProfile`. Policy comes only from operator-owned `robomp.toml`, never from the target repo.
 
@@ -88,16 +93,24 @@ HTTP inspection: `curl http://localhost:8080/{healthz,readyz,events,issues,relea
 - `src/robomp/repo_config.py` — `robomp.toml` schema: global sections, `[profiles.*]`, `[repos.*]`, resolved `RepoProfile` (workspace, gates, artifact caches, triage, pr_review, pr_template, release, prompts).
 - `src/robomp/artifact_cache.py` — content-keyed `[[artifact_caches]]` restore/store.
 - `src/robomp/init_cmd.py` — `robomp init` scaffolder.
+- `src/robomp/builtin_profiles.py` — `builtin:python-uv`, `builtin:rust-cargo`, `builtin:node-bun`, `builtin:go` presets usable via `profile` / `extends`.
+- `src/robomp/provision.py` — `robomp provision`: `provision_all()` installs `[toolchains]` via mise into `/data/toolchains`, renders `[gateway]` into omp `models.yml`, stages `workspace.home_files`; `toolchain_path_entries()` builds PATH.
+- `src/robomp/doctor.py` — `robomp doctor [--online]` diagnostics (config, toolchains, prompts, caches; forge + gateway when online).
+- `src/robomp/labels_sync.py` — `robomp labels sync [--dry-run]`: ensures taxonomy labels via `GitHubBackend.ensure_repo_label`.
 - `src/robomp/host_tools.py` — audited forge/git tools, gate execution (`skip_checks`), release tools.
 - `src/robomp/sandbox.py` / `slot_pool.py` — worktree lifecycle, caches, bootstrap, UID slot isolation, credential redaction.
 - `src/robomp/github_backend.py` / `github_client.py` / `proxy_client.py` / `proxy_hmac.py` — forge access (direct or via gh-proxy).
 - `src/robomp/github_events.py` — routing and HMAC verification.
 - `src/robomp/db.py` — sqlite schema and DAOs.
 - `src/robomp/config.py` — `Settings` model (`ROBOMP_*` env + `robomp.toml` global sections) and `get_settings()`.
-- `src/robomp/cli.py` — Click CLI (`init`, `config check`, `serve`, `triage`, `replay`, `status`, `cleanup`).
+- `src/robomp/cli.py` — Click CLI (`init`, `config check`, `provision`, `doctor`, `labels sync`, `cache warm`, `serve`, `triage`, `replay`, `status`, `cleanup`).
 - `src/robomp/dashboard.py` — dashboard HTML shell + `__ROBOMP_CONFIG__` injection.
 - `pyproject.toml` — packaging, ruff and pytest config.
-- `Dockerfile` / `docker-compose.yml` / `entrypoint.sh` — standalone image and hardened `robomp` + `gh-proxy` deployment; target toolchains go in a derived `FROM robomp:latest` image.
+- `Dockerfile` — multi-target: `base` (robomp + prebuilt `omp` + `mise`, published as `ghcr.io/can1357/robomp:latest`) and `dev` (+ C/native headers, `:dev`). Target toolchains come from `[toolchains]`, not derived images.
+- `entrypoint.sh` — runs `robomp provision`, then the requested command.
+- `docker-compose.yml` — local-build hardened `robomp` + `gh-proxy` deployment; `docker-compose.dist.yml` — same on the published GHCR image with the shared `./config:/config:ro` mount (`/config/robomp.toml` auto-discovered) and healthchecks.
+- `.github/workflows/release.yml` — builds and pushes both image targets to GHCR.
+- `examples/` — `python-uv`, `rust-cargo`, `oh-my-pi` (zero-Dockerfile `compose.yml`, philosophy fragment).
 - `.env.example` — authoritative list of required runtime env vars.
 - `README.md` — full architecture + operational reference. Authoritative for end-to-end flow, host-tool spec, security posture, and configuration reference.
 
