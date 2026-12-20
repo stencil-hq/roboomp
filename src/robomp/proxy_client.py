@@ -268,11 +268,12 @@ class GitHubProxyClient:
         self,
         repo: str,
         *,
+        state: str = "all",
         since: str | None = None,
         page: int = 1,
         per_page: int = 100,
     ) -> list[IssueIndexEntry]:
-        params: dict[str, Any] = {"repo": repo, "page": page, "per_page": per_page}
+        params: dict[str, Any] = {"repo": repo, "state": state, "page": page, "per_page": per_page}
         if since:
             params["since"] = since
         data = await self._request("GET", "/gh/v1/issue_index_entries", params=params)
@@ -804,6 +805,7 @@ def _pr_from(data: Any) -> PullRequestInfo:
         title=str(data.get("title") or ""),
         body=str(data.get("body") or ""),
         head_sha=str(data.get("head_sha") or ""),
+        draft=bool(data.get("draft")),
     )
 
 

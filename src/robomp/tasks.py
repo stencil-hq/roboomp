@@ -7,6 +7,8 @@ import logging
 from collections.abc import Callable, Mapping
 from typing import Any, TypeVar
 
+import httpx
+
 from robomp import persona
 from robomp.config import Settings
 from robomp.db import Database, IssueRow, IssueState, issue_key
@@ -134,6 +136,16 @@ def pickup_reaction_target(
     if not isinstance(comment_id, int):
         return None
     return ("review_comment" if decision.task == "handle_review" else "issue_comment"), comment_id
+
+
+async def react_eyes(github: GitHubBackend, repo: str, subject: ReactionSubject, subject_id: int) -> None:
+    """Best-effort 👀 on a queued delivery's target (see `pickup_reaction_target`); failures are only logged."""
+    try:
+        await github.add_reaction(repo, subject=subject, subject_id=subject_id, content="eyes")
+    except (GitHubError, httpx.HTTPError) as exc:
+        log.warning(
+            "pickup reaction failed", extra={"repo": repo, "subject": subject, "id": subject_id, "err": str(exc)}
+        )
 
 
 def _directive_from_payload(payload: Mapping[str, Any]) -> DirectiveInfo | None:

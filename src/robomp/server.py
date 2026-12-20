@@ -41,7 +41,6 @@ from robomp.manual_triage import (
 )
 from robomp.proxy_client import GitHubProxyClient, ProxyGitTransport
 from robomp.queue import WorkerPool
-from robomp.repo_config import RepoProfile
 from robomp.sandbox import GitTransport, LocalGitTransport, SandboxManager
 from robomp.tasks import pickup_reaction_target
 
@@ -442,23 +441,7 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
             row = db.find_issue_by_pr(repo_full, pr_number)
             return row.key if row else None
 
-        repo_profile = cfg.for_repo(repo_full) if repo_full else RepoProfile()
-        decision = github_events.route(
-            x_github_event,
-            payload,
-            allowlist=cfg.repo_allowlist,
-            bot_login=cfg.bot_login,
-            maintainers=cfg.maintainers_for_repo(repo_full) if repo_full else cfg.maintainer_logins,
-            reviewer_bots=cfg.reviewer_bots_for_repo(repo_full) if repo_full else cfg.reviewer_bots,
-            pr_review_enabled=repo_profile.pr_review.enabled,
-            protect_repo_config=repo_profile.protects_repo_config,
-            pr_review_skip_bots=frozenset(
-                github_events._normalize_bot_login(login) for login in repo_profile.pr_review.skip_bots
-            ),
-            release_sentinel_enabled=repo_profile.release.enabled,
-            release_commit_prefix=repo_profile.release.commit_prefix,
-            resolve_issue_from_pr=_resolve,
-        )
+        decision = github_events.route_with_policy(x_github_event, payload, cfg, resolve_issue_from_pr=_resolve)
 
         # Auto-close cancellation hooks. A pending question-issue closure is
         # cancelled synchronously the moment any human signal arrives:

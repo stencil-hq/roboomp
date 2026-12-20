@@ -8,10 +8,14 @@ import logging
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from robomp.db import issue_key
 from robomp.pragmas import parse_pragmas
+from robomp.repo_config import RepoProfile
+
+if TYPE_CHECKING:
+    from robomp.config import Settings
 
 log = logging.getLogger(__name__)
 
@@ -223,6 +227,36 @@ def _pr_review_pr(
         f"pull_request.{action}",
         submitter=login,
         association=assoc,
+    )
+
+
+def route_with_policy(
+    event_type: str,
+    payload: Mapping[str, Any],
+    settings: Settings,
+    *,
+    resolve_issue_from_pr: PrIssueResolver = None,
+) -> RouteDecision:
+    """`route` under the policy `settings` resolves for the payload's repository.
+
+    The one routing entry for webhook deliveries (`server`) and the deliveries
+    `robomp backlog` synthesizes, so both skip exactly the same things.
+    """
+    repo = _repo_full_name(payload)
+    profile = settings.for_repo(repo) if repo else RepoProfile()
+    return route(
+        event_type,
+        payload,
+        allowlist=settings.repo_allowlist,
+        bot_login=settings.bot_login,
+        maintainers=settings.maintainers_for_repo(repo) if repo else settings.maintainer_logins,
+        reviewer_bots=settings.reviewer_bots_for_repo(repo) if repo else settings.reviewer_bots,
+        pr_review_enabled=profile.pr_review.enabled,
+        protect_repo_config=profile.protects_repo_config,
+        pr_review_skip_bots=frozenset(_normalize_bot_login(login) for login in profile.pr_review.skip_bots),
+        release_sentinel_enabled=profile.release.enabled,
+        release_commit_prefix=profile.release.commit_prefix,
+        resolve_issue_from_pr=resolve_issue_from_pr,
     )
 
 

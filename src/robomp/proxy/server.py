@@ -721,14 +721,17 @@ def create_proxy_app(settings: Settings) -> FastAPI:
     async def list_issue_index_entries(
         request: Request,
         repo: str,
+        state: str = "all",
         since: str | None = None,
         page: int = 1,
         per_page: int = 100,
     ) -> JSONResponse:
         await _authenticate(request)
+        if state not in ("open", "closed", "all"):
+            raise HTTPException(400, "invalid 'state'")
         github: GitHubClient = request.app.state.github
         try:
-            items = await github.list_issue_index_entries(repo, since=since, page=page, per_page=per_page)
+            items = await github.list_issue_index_entries(repo, state=state, since=since, page=page, per_page=per_page)
         except GitHubError as exc:
             return _gh_error_response(exc)
         return JSONResponse({"items": [_serialize(s) for s in items]})

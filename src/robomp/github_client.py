@@ -145,6 +145,7 @@ class PullRequestInfo:
     title: str = ""
     body: str = ""
     head_sha: str = ""
+    draft: bool = False
 
 
 @dataclass(slots=True, frozen=True)
@@ -713,6 +714,7 @@ class GitHubClient:
         self,
         repo: str,
         *,
+        state: str = "all",
         since: str | None = None,
         page: int = 1,
         per_page: int = 100,
@@ -722,8 +724,10 @@ class GitHubClient:
         `since` is GitHub's ISO `updated_at` lower bound; omit for a full
         backfill. Callers page from 1 until a short page comes back.
         """
+        if state not in ("open", "closed", "all"):
+            raise ValueError(f"invalid state: {state!r}")
         params: dict[str, Any] = {
-            "state": "all",
+            "state": state,
             "per_page": max(1, min(int(per_page), 100)),
             "page": max(1, int(page)),
             "sort": "updated",
@@ -1350,6 +1354,7 @@ def _pr_from_payload(repo: str, data: Mapping[str, Any]) -> PullRequestInfo:
         title=str(data.get("title") or ""),
         body=str(data.get("body") or ""),
         head_sha=str(head.get("sha") or "") if isinstance(head, Mapping) else "",
+        draft=bool(data.get("draft")),
     )
 
 
