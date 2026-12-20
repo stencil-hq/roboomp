@@ -1,8 +1,7 @@
-"""Status dashboard helpers: log tail + the static SPA served at `/`.
+"""Console bundle helpers: locate the SPA built into `src/robomp/static/` and render its `index.html`.
 
-The HTML/JS/CSS live under `src/robomp/static/`, produced by the Vite build in
-`web/`. This module just locates the bundle, substitutes the per-instance
-config sentinel, and exposes a small API to the FastAPI app.
+The HTML/JS/CSS are produced by the Vite build in `web/`. This module locates
+the bundle and substitutes the per-instance config sentinel.
 """
 
 from __future__ import annotations
@@ -10,11 +9,6 @@ from __future__ import annotations
 import json
 from functools import cache
 from pathlib import Path
-from typing import Any
-
-# Tail at most this many bytes from the end of the log file. Caps work for any
-# `limit`, even pathologically large ones, on a multi-MB rotating file.
-_TAIL_MAX_BYTES = 2 * 1024 * 1024
 
 # Sentinel literally embedded in the built `index.html`; replaced per-request
 # with a JSON config blob so the SPA can pick up the replay token, branding,
@@ -23,51 +17,6 @@ _CONFIG_SENTINEL = "__ROBOMP_CONFIG__"
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _INDEX_PATH = _STATIC_DIR / "index.html"
-
-
-def tail_jsonl(path: Path, *, limit: int) -> list[dict[str, Any]]:
-    """Return up to `limit` JSON log records from the tail of `path` (oldest first).
-
-    Lines that fail to parse are returned as `{"level": "RAW", "msg": <line>}`
-    so a malformed final line never blanks the whole view.
-    """
-    if limit <= 0 or not path.exists():
-        return []
-
-    try:
-        size = path.stat().st_size
-    except OSError:
-        return []
-    if size == 0:
-        return []
-
-    read_size = min(size, _TAIL_MAX_BYTES)
-    with path.open("rb") as fh:
-        fh.seek(size - read_size)
-        chunk = fh.read(read_size)
-
-    # If we started mid-line, drop the partial leading line.
-    if read_size < size:
-        nl = chunk.find(b"\n")
-        if nl == -1:
-            return []
-        chunk = chunk[nl + 1 :]
-
-    lines = chunk.splitlines()
-    out: list[dict[str, Any]] = []
-    for raw in lines[-limit:]:
-        line = raw.strip()
-        if not line:
-            continue
-        try:
-            obj = json.loads(line)
-            if isinstance(obj, dict):
-                out.append(obj)
-                continue
-        except json.JSONDecodeError:
-            pass
-        out.append({"level": "RAW", "logger": "raw", "msg": line.decode("utf-8", errors="replace")})
-    return out
 
 
 class DashboardBundleMissing(RuntimeError):
@@ -81,7 +30,7 @@ class DashboardBundleMissing(RuntimeError):
 
 
 def static_dir() -> Path:
-    """Filesystem path the FastAPI app mounts at `/static`.
+    """Filesystem path of the built bundle (`assets/` is mounted at `/assets`).
 
     Creates the directory lazily so a fresh checkout (or a runtime container
     that hasn't shipped the bundle yet) can still construct the app —
@@ -116,24 +65,23 @@ def reset_index_cache() -> None:
 
 
 def render_index(
-    replay_token: str | None,
     *,
+    auth_enabled: bool,
     brand_name: str = "roboomp",
     forge_web_url: str = "https://github.com",
     release_sentinel_enabled: bool = False,
 ) -> str:
-    """Render the dashboard HTML with the per-instance config baked in.
+    """Render the console HTML with the per-instance config baked in.
 
     The config lands inside a `<script type="application/json">` block that the
-    page parses at startup: the replay token is attached to every privileged
-    fetch (the user never sees or types it; the only credential to manage is
-    the env var on the server itself), the brand name labels the UI, the forge
-    web URL roots issue/PR/release links, and the release-sentinel flag decides
-    whether the Releases panel is shown.
+    page parses at startup. It holds no secret (anything on the host can fetch
+    the page): `authEnabled` says whether a replay token is configured, which
+    the browser exchanges for a session cookie at `/api/session`; the brand
+    name labels the UI, the forge web URL roots issue/PR/release links, and
+    the release-sentinel flag decides whether the Releases panel is shown.
     """
     config = {
-        "replayEnabled": bool(replay_token),
-        "replayToken": replay_token or "",
+        "authEnabled": auth_enabled,
         "brandName": brand_name,
         "forgeWebUrl": forge_web_url.rstrip("/"),
         "releaseSentinelEnabled": release_sentinel_enabled,
@@ -149,5 +97,4 @@ __all__ = [
     "render_index",
     "reset_index_cache",
     "static_dir",
-    "tail_jsonl",
 ]

@@ -1,6 +1,6 @@
 """Manually enqueue an issue as if a webhook arrived.
 
-Shared by the `robomp triage` CLI and the dashboard's POST /api/trigger.
+Shared by the `robomp triage` CLI and the console's POST /api/triage.
 """
 
 from __future__ import annotations

@@ -26,6 +26,8 @@ from robomp.git_ops import GitCommandError, HeadDriftError, PushResult
 from robomp.github_client import (
     CommentInfo,
     GitHubError,
+    HookInfo,
+    HookResponse,
     IssueIndexEntry,
     IssueInfo,
     IssueSummary,
@@ -35,7 +37,9 @@ from robomp.github_client import (
     ReactionInfo,
     ReactionSubject,
     ReleaseInfo,
+    RepoAccess,
     RepoInfo,
+    RepoInvitation,
     RepoLabelInfo,
     ReviewCommentInfo,
     WorkflowJobInfo,
@@ -77,6 +81,9 @@ def _decode_error(resp: httpx.Response) -> Exception:
             returncode = int(err.get("returncode") or 1)
             klass = HeadDriftError if kind == "head_drift" else GitCommandError
             return klass(list(cmd), returncode, stdout, stderr)
+    if isinstance(body, dict) and isinstance(body.get("detail"), str):
+        # The proxy's own refusals (allowlist, webhook target, auth) are FastAPI `{"detail": ...}`.
+        return GitHubError(resp.status_code, body["detail"])
     return GitHubError(resp.status_code, resp.text or "proxy error")
 
 
@@ -242,20 +249,6 @@ class GitHubProxyClient:
         )
         return [_pr_file_from(item) for item in (data.get("items") if isinstance(data, dict) else None) or []]
 
-    async def list_issues(
-        self,
-        repo: str,
-        *,
-        state: str = "open",
-        limit: int = 30,
-    ) -> list[IssueSummary]:
-        data = await self._request(
-            "GET",
-            "/gh/v1/issues",
-            params={"repo": repo, "state": state, "limit": limit},
-        )
-        return [_issue_summary_from(item) for item in (data.get("items") if isinstance(data, dict) else None) or []]
-
     async def search_issues(self, repo: str, query: str, *, limit: int = 10) -> list[IssueSummary]:
         data = await self._request(
             "GET",
@@ -302,6 +295,40 @@ class GitHubProxyClient:
     async def get_authenticated_login(self) -> str:
         data = await self._request("GET", "/gh/v1/authenticated_login")
         return str(data["login"]) if isinstance(data, dict) else ""
+
+    # ---- setup (console checks) ----
+    async def get_repo_access(self, repo: str) -> RepoAccess:
+        data = await self._request("GET", "/gh/v1/repo_access", params={"repo": repo})
+        if not isinstance(data, dict):
+            raise GitHubError(500, "proxy returned malformed repo access payload")
+        return RepoAccess(
+            full_name=str(data["full_name"]),
+            default_branch=str(data.get("default_branch") or ""),
+            private=bool(data.get("private")),
+            can_push=bool(data.get("can_push")),
+            can_admin=bool(data.get("can_admin")),
+        )
+
+    async def list_hooks(self, repo: str) -> list[HookInfo]:
+        data = await self._request("GET", "/gh/v1/hooks", params={"repo": repo})
+        return [_hook_from(item) for item in (data.get("items") if isinstance(data, dict) else None) or []]
+
+    async def list_repo_invitations(self) -> list[RepoInvitation]:
+        data = await self._request("GET", "/gh/v1/repo_invitations")
+        items = (data.get("items") if isinstance(data, dict) else None) or []
+        return [
+            RepoInvitation(id=int(item["id"]), repo=str(item.get("repo") or ""))
+            for item in items
+            if isinstance(item, dict)
+        ]
+
+    async def ensure_webhook(self, repo: str, *, url: str) -> HookInfo:
+        data = await self._request("POST", "/gh/v1/ensure_webhook", json_body={"repo": repo, "url": url})
+        return _hook_from(data)
+
+    async def accept_invitation_for_repo(self, repo: str) -> bool:
+        data = await self._request("POST", "/gh/v1/accept_invitation", json_body={"repo": repo})
+        return bool(data.get("accepted")) if isinstance(data, dict) else False
 
     # ---- writes ----
     async def post_comment(self, repo: str, number: int, body: str) -> CommentInfo:
@@ -686,6 +713,25 @@ def _issue_from(data: Any) -> IssueInfo:
         labels=tuple(str(x) for x in labels),
         is_pull_request=bool(data.get("is_pull_request", False)),
         state_reason=str(data.get("state_reason") or ""),
+    )
+
+
+def _hook_from(data: Any) -> HookInfo:
+    if not isinstance(data, dict):
+        raise GitHubError(500, "proxy returned malformed hook payload")
+    last = data.get("last_response")
+    return HookInfo(
+        id=int(data.get("id") or 0),
+        url=str(data.get("url") or ""),
+        events=tuple(str(event) for event in data.get("events") or ()),
+        active=bool(data.get("active")),
+        last_response=HookResponse(
+            code=int(last["code"]) if isinstance(last.get("code"), int) else None,
+            status=str(last.get("status") or ""),
+            message=str(last.get("message") or ""),
+        )
+        if isinstance(last, dict)
+        else None,
     )
 
 

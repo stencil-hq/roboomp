@@ -20,6 +20,16 @@ GITHUB_API = "https://api.github.com"
 ACCEPT = "application/vnd.github+json"
 API_VERSION = "2022-11-28"
 
+WEBHOOK_EVENTS: tuple[str, ...] = (
+    "issues",
+    "issue_comment",
+    "pull_request",
+    "pull_request_review",
+    "pull_request_review_comment",
+    "workflow_run",
+)
+"""The events robomp consumes; `ensure_webhook` subscribes exactly these."""
+
 REPO_CONFIG_DIRECTORY = ".omp/robo"
 """Repository path reserved for default-branch Robomp policy."""
 
@@ -110,11 +120,23 @@ class RepoAccess:
 
 
 @dataclass(slots=True, frozen=True)
+class HookResponse:
+    """The forge's record of a webhook's most recent delivery attempt."""
+
+    code: int | None
+    status: str
+    message: str
+
+
+@dataclass(slots=True, frozen=True)
 class HookInfo:
+    """A repository webhook as robomp sees it; the hook secret is never read back."""
+
     id: int
     url: str
     events: tuple[str, ...]
     active: bool
+    last_response: HookResponse | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -230,7 +252,6 @@ class IssueSummary:
     html_url: str
     # `completed` / `not_planned` / `reopened` when closed; empty otherwise.
     state_reason: str = ""
-    # Search results mix issues and PRs; list_issues always yields issues.
     is_pull_request: bool = False
 
 
@@ -313,7 +334,9 @@ class GitHubClient:
         base_url: str = GITHUB_API,
         transport: httpx.BaseTransport | None = None,
         platform: str = "github",
+        webhook_secret: str | None = None,
     ) -> None:
+        """`webhook_secret` signs the webhooks `ensure_webhook` creates; without it that call fails."""
         self._token = token
         self._base_url = base_url.strip().rstrip("/") or GITHUB_API
         self._headers = {
@@ -324,6 +347,7 @@ class GitHubClient:
         }
         self._transport = transport
         self._platform = platform
+        self._webhook_secret = webhook_secret
 
     @property
     def platform(self) -> str:
@@ -667,34 +691,6 @@ class GitHubClient:
             if len(batch) < 100:
                 return files
             page += 1
-
-    async def list_issues(
-        self,
-        repo: str,
-        *,
-        state: str = "open",
-        limit: int = 30,
-    ) -> list[IssueSummary]:
-        """List recent issues for `repo`, newest-updated first. Excludes pull requests.
-
-        `state` is one of `open`, `closed`, `all`. `limit` is capped at 100 by the
-        GitHub `per_page`; we don't paginate here — the dashboard browse view shows
-        a recent slice, not every issue ever.
-        """
-        if state not in ("open", "closed", "all"):
-            raise ValueError(f"invalid state: {state!r}")
-        per_page = max(1, min(int(limit), 100))
-        data = await self.request(
-            "GET",
-            f"/repos/{repo}/issues",
-            params={"state": state, "per_page": per_page, "sort": "updated", "direction": "desc"},
-        )
-        out: list[IssueSummary] = []
-        for item in data or []:
-            if "pull_request" in item:
-                continue  # GitHub's /issues endpoint also returns PRs; skip them.
-            out.append(_summary_from_item(repo, item))
-        return out
 
     async def search_issues(self, repo: str, query: str, *, limit: int = 10) -> list[IssueSummary]:
         """Search issues AND pull requests in `repo` using GitHub issue-search syntax.
@@ -1097,6 +1093,32 @@ class GitHubClient:
     async def accept_repo_invitation(self, invitation_id: int) -> None:
         await self.request("PATCH", f"/user/repository_invitations/{invitation_id}")
 
+    async def accept_invitation_for_repo(self, repo: str) -> bool:
+        """Accept the pending collaborator invitation to `repo`; False when there is none."""
+        wanted = repo.casefold()
+        for invitation in await self.list_repo_invitations():
+            if invitation.repo.casefold() == wanted:
+                await self.accept_repo_invitation(invitation.id)
+                return True
+        return False
+
+    async def ensure_webhook(self, repo: str, *, url: str) -> HookInfo:
+        """Point one JSON webhook on `repo` at `url` with robomp's events; an existing hook there is repaired.
+
+        Signs with the `webhook_secret` this client was built with; a 501
+        `GitHubError` when it has none.
+        """
+        if not self._webhook_secret:
+            raise GitHubError(501, "no webhook secret configured for this forge client")
+        existing = next((hook for hook in await self.list_hooks(repo) if hook.url == url), None)
+        return await self.upsert_hook(
+            repo,
+            url=url,
+            secret=self._webhook_secret,
+            events=WEBHOOK_EVENTS,
+            hook_id=None if existing is None else existing.id,
+        )
+
     async def list_hooks(self, repo: str) -> list[HookInfo]:
         """Repository webhooks (needs admin on the repo)."""
         data = await self.request("GET", f"/repos/{repo}/hooks", params={"per_page": 100})
@@ -1120,11 +1142,21 @@ class GitHubClient:
 
 def _hook_from_payload(data: Mapping[str, Any]) -> HookInfo:
     config = data.get("config") or {}
+    last = data.get("last_response")
+    last_response = None
+    if isinstance(last, Mapping) and (last.get("code") is not None or last.get("status")):
+        code = last.get("code")
+        last_response = HookResponse(
+            code=int(code) if isinstance(code, int) else None,
+            status=str(last.get("status") or ""),
+            message=str(last.get("message") or ""),
+        )
     return HookInfo(
         id=int(data.get("id") or 0),
         url=str(config.get("url") or ""),
         events=tuple(str(event) for event in data.get("events") or ()),
         active=bool(data.get("active", False)),
+        last_response=last_response,
     )
 
 
@@ -1351,6 +1383,7 @@ __all__ = [
     "GitHubClient",
     "GitHubError",
     "HookInfo",
+    "HookResponse",
     "IssueIndexEntry",
     "IssueInfo",
     "IssueSummary",
@@ -1364,6 +1397,7 @@ __all__ = [
     "RepoInvitation",
     "ReviewCommentInfo",
     "UserInfo",
+    "WEBHOOK_EVENTS",
     "WorkflowJobInfo",
     "WorkflowRunInfo",
     "index_entry_from_issue_object",

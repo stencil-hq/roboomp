@@ -59,6 +59,7 @@ services:
       # --- webhook ---
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:?GITHUB_WEBHOOK_SECRET must be set in .env}
       ROBOMP_REPLAY_TOKEN: ${ROBOMP_REPLAY_TOKEN:-}
+      ROBOMP_PUBLIC_URL: ${ROBOMP_PUBLIC_URL:-}
 
       # --- model gateway / LLM provider keys (orchestrator only; consumed by
       # omp, never forwarded to gh-proxy) ---
@@ -130,6 +131,10 @@ services:
       GITHUB_TOKEN: ${GITHUB_TOKEN:?GITHUB_TOKEN must be set in .env}
       # Shared with the orchestrator: HMAC verification key.
       ROBOMP_GH_PROXY_HMAC_KEY: ${ROBOMP_GH_PROXY_HMAC_KEY:?ROBOMP_GH_PROXY_HMAC_KEY must be set in .env}
+      # Optional: lets the console create / repair repository webhooks, only
+      # ever pointing at <ROBOMP_PUBLIC_URL>/webhook/github.
+      ROBOMP_PUBLIC_URL: ${ROBOMP_PUBLIC_URL:-}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
       # Slot users must match the orchestrator's (same entrypoint).
       ROBOMP_MAX_CONCURRENCY: ${ROBOMP_MAX_CONCURRENCY:-8}
       # The proxy reuses the workspace pool layout under /data/workspaces.

@@ -263,6 +263,7 @@ async def test_repo_build_config_uses_the_default_branch_blob(proxy_settings: Se
 def round_trip_app(proxy_settings: Settings):
     """A proxy app whose GitHub-side `app.state.github` answers every GH
     endpoint the GitHubProxyClient exercises in the round-trip test."""
+    proxy_settings = proxy_settings.model_copy(update={"public_url": "https://robomp.example"})
     app = create_proxy_app(proxy_settings)
     app.state.settings = proxy_settings
 
@@ -276,7 +277,30 @@ def round_trip_app(proxy_settings: Settings):
                     "default_branch": "main",
                     "clone_url": "https://example/octo/widget.git",
                     "private": False,
+                    "permissions": {"push": True, "admin": False},
                 },
+            )
+        if path == "/repos/octo/widget/hooks" and req.method == "GET":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 9,
+                        "active": True,
+                        "events": ["issues"],
+                        "config": {"url": "https://robomp.example/webhook/github", "secret": "********"},
+                        "last_response": {"code": 502, "status": "active", "message": "Bad Gateway"},
+                    },
+                    {"id": 10, "active": True, "events": ["push"], "config": {"url": "https://ci.example/hook"}},
+                ],
+            )
+        if path == "/user/repository_invitations" and req.method == "GET":
+            return httpx.Response(
+                200,
+                json=[
+                    {"id": 1, "repository": {"full_name": "octo/widget"}},
+                    {"id": 2, "repository": {"full_name": "evil/elsewhere"}},
+                ],
             )
         if path == "/repos/octo/widget/issues/1" and req.method == "GET":
             return httpx.Response(
@@ -289,23 +313,6 @@ def round_trip_app(proxy_settings: Settings):
                     "user": {"login": "alice"},
                     "labels": [{"name": "bug"}],
                 },
-            )
-        if path == "/repos/octo/widget/issues" and req.method == "GET":
-            return httpx.Response(
-                200,
-                json=[
-                    {
-                        "number": 1,
-                        "title": "first",
-                        "state": "open",
-                        "user": {"login": "alice"},
-                        "labels": [],
-                        "comments": 0,
-                        "updated_at": "2026-01-01T00:00:00Z",
-                        "created_at": "2026-01-01T00:00:00Z",
-                        "html_url": "https://example/1",
-                    }
-                ],
             )
         if path == "/search/issues" and req.method == "GET":
             assert req.url.params["q"].startswith("repo:octo/widget ")
@@ -454,8 +461,16 @@ async def test_round_trip_all_endpoints(round_trip_app) -> None:
     assert isinstance(issue, IssueInfo)
     assert issue.labels == ("bug",)
 
-    issues = await client.list_issues("octo/widget")
-    assert len(issues) == 1 and isinstance(issues[0], IssueSummary)
+    access = await client.get_repo_access("octo/widget")
+    assert (access.can_push, access.can_admin) == (True, False)
+
+    (hook,) = await client.list_hooks("octo/widget")
+    assert hook.url == "https://robomp.example/webhook/github"
+    assert hook.last_response is not None and hook.last_response.code == 502
+
+    # Invitations to repos outside the proxy allowlist never leave the proxy.
+    invitations = await client.list_repo_invitations()
+    assert [(inv.id, inv.repo) for inv in invitations] == [(1, "octo/widget")]
 
     found = await client.search_issues("octo/widget", "colon selector is:pr")
     assert len(found) == 1 and isinstance(found[0], IssueSummary)

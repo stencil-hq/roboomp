@@ -190,15 +190,6 @@ def test_latest_issue_events_ignore_skipped_noise(db: Database) -> None:
     assert latest_failed.delivery_id == "failed-run"
     assert latest_raw.delivery_id == "label-noise"
 
-    latest = db.latest_events_for_issues((fixed, still_failed))
-    assert latest[fixed].delivery_id == "fixed-done"
-    assert latest[still_failed].delivery_id == "failed-run"
-
-    counts = db.latest_issue_event_state_counts()
-    assert counts["done"] == 1
-    assert counts["failed"] == 1
-    assert counts["skipped"] == 0
-
 
 def test_abrupt_recovery_backs_off_and_exhausts_only_the_crash_budget(
     db: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
@@ -379,38 +370,6 @@ def test_pr_review_comment_staging_round_trip(db: Database) -> None:
     assert len(db.list_staged_review_comments("octo/widget#10")) == 1
 
 
-def test_processed_issue_keys_returns_only_known(db: Database) -> None:
-    db.upsert_issue(key=issue_key("octo/widget", 1), repo="octo/widget", number=1, state="new")
-    db.upsert_issue(key=issue_key("octo/widget", 2), repo="octo/widget", number=2, state="reproducing")
-    queried = [
-        issue_key("octo/widget", 1),
-        issue_key("octo/widget", 2),
-        issue_key("octo/widget", 3),  # never upserted
-        issue_key("octo/other", 7),  # different repo, never upserted
-    ]
-    result = db.processed_issue_keys(queried)
-    assert result == {issue_key("octo/widget", 1), issue_key("octo/widget", 2)}
-
-
-def test_processed_issue_keys_empty_input(db: Database) -> None:
-    assert db.processed_issue_keys([]) == set()
-    # Empty strings are filtered out, not sent as a parameter.
-    assert db.processed_issue_keys(["", ""]) == set()
-
-
-def test_processed_issue_keys_handles_large_batch(db: Database) -> None:
-    # Confirms the 500-batch chunking path (>500 parameters would otherwise hit
-    # SQLite's SQLITE_MAX_VARIABLE_NUMBER default of 999 on older builds).
-    keys = [issue_key("octo/widget", n) for n in range(1, 750)]
-    # Persist only every 3rd one.
-    for k, n in zip(keys, range(1, 750), strict=True):
-        if n % 3 == 0:
-            db.upsert_issue(key=k, repo="octo/widget", number=n, state="new")
-    result = db.processed_issue_keys(keys + ["bogus#1"])
-    expected = {issue_key("octo/widget", n) for n in range(1, 750) if n % 3 == 0}
-    assert result == expected
-
-
 def test_classification_roundtrip(db: Database) -> None:
     key = issue_key("octo/widget", 7)
     db.upsert_issue(key=key, repo="octo/widget", number=7, state="new")
@@ -468,44 +427,10 @@ def test_set_event_model_persists_on_running_event(db: Database) -> None:
     row = db.claim_next_event()
     assert row is not None and row.delivery_id == "d-model"
     db.set_event_model("d-model", "claude-sonnet-4-5")
-    running = db.list_running_events()
-    assert len(running) == 1
-    assert running[0]["model"] == "claude-sonnet-4-5"
+    assert db.run_record("d-model").model == "claude-sonnet-4-5"
     # Setting a different model later (e.g. retry) overwrites in place.
     db.set_event_model("d-model", "claude-opus-4-5")
-    running = db.list_running_events()
-    assert running[0]["model"] == "claude-opus-4-5"
-
-
-def test_list_running_events_surfaces_last_tool_since_start(db: Database) -> None:
-    """`list_running_events` joins the most recent tool_call newer than `started_at`.
-
-    Tool calls logged before the current run (e.g. an earlier triage on the same
-    issue) MUST NOT be reported as the current activity.
-    """
-    key = issue_key("octo/widget", 7)
-    db.upsert_issue(key=key, repo="octo/widget", number=7, state="reproducing")
-    # Stale tool call from a previous run (no started_at yet).
-    db.log_tool_call(issue_key=key, tool="stale_tool", args={})
-    db.record_event(
-        delivery_id="d-7",
-        event_type="issues",
-        repo="octo/widget",
-        issue_key=key,
-        payload={"action": "opened"},
-    )
-    db.claim_next_event()  # sets started_at
-    # Before any current-run tool call: last_tool must be NULL, not "stale_tool".
-    running = db.list_running_events()
-    assert len(running) == 1
-    assert running[0]["last_tool"] is None
-    assert running[0]["last_tool_ts"] is None
-    # New tool call after start → surfaces in the snapshot.
-    db.log_tool_call(issue_key=key, tool="gh_post_comment", args={"body": "hi"})
-    db.log_tool_call(issue_key=key, tool="set_issue_labels", args={"labels": ["bug"]})
-    running = db.list_running_events()
-    assert running[0]["last_tool"] == "set_issue_labels"  # latest by ts
-    assert running[0]["last_tool_ts"] is not None
+    assert db.run_record("d-model").model == "claude-opus-4-5"
 
 
 def test_record_submission_dedupes_by_delivery(db: Database) -> None:

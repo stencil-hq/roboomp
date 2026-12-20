@@ -12,6 +12,8 @@ webhook delivery would.
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -62,10 +64,11 @@ async def sweep_backlog(
         return row.key if row else None
 
     triaged_label = settings.for_repo(repo).triage.triaged_label
+    handled = await asyncio.to_thread(_handled_reasons, db, repo, entries, triaged_label=triaged_label)
     items: list[BacklogItem] = []
     for entry in sorted(entries, key=lambda e: e.number):
         kind: Literal["issue", "pr"] = "pr" if entry.is_pull_request else "issue"
-        skip = _already_handled(db, entry, issue_key(repo, entry.number), triaged_label=triaged_label)
+        skip = handled.get(entry.number)
         if skip is not None:
             items.append(BacklogItem(entry.number, kind, entry.title, queued=False, reason=skip))
             continue
@@ -99,17 +102,35 @@ async def sweep_backlog(
     return items
 
 
-def _already_handled(db: Database, entry: IssueIndexEntry, key: str, *, triaged_label: str | None) -> str | None:
-    """Why robomp must leave this item alone, or None when it was never handled."""
-    latest = db.latest_event_for_issue(key)
-    if latest is not None and latest.state in ("queued", "running"):
-        return "already queued"
-    if entry.is_pull_request:
-        # A review that never submitted is retried, like the `review_pr` handler does.
-        return "already reviewed" if db.has_successful_tool_call(key, "submit_pr_review") else None
-    if triaged_label is not None and triaged_label.lower() in (label.lower() for label in entry.labels):
-        return "already triaged"
-    return "already handled" if db.get_issue(key) is not None else None
+def _handled_reasons(
+    db: Database, repo: str, entries: Sequence[IssueIndexEntry], *, triaged_label: str | None
+) -> dict[int, str]:
+    """`number -> why robomp must leave it alone` for the items it already handled.
+
+    A few batched, metadata-only queries (no payloads) for the whole list;
+    callers run this in a worker thread.
+    """
+    keys = {entry.number: issue_key(repo, entry.number).lower() for entry in entries}
+    latest = db.latest_run_states(keys.values())
+    reviewed = db.successful_tool_call_keys(
+        (keys[entry.number] for entry in entries if entry.is_pull_request), "submit_pr_review"
+    )
+    known = db.issues_by_keys(keys.values())
+    triaged = triaged_label.lower() if triaged_label is not None else None
+    reasons: dict[int, str] = {}
+    for entry in entries:
+        key = keys[entry.number]
+        if latest.get(key) in ("queued", "running"):
+            reasons[entry.number] = "already queued"
+        elif entry.is_pull_request:
+            # A review that never submitted is retried, like the `review_pr` handler does.
+            if key in reviewed:
+                reasons[entry.number] = "already reviewed"
+        elif triaged is not None and triaged in (label.lower() for label in entry.labels):
+            reasons[entry.number] = "already triaged"
+        elif key in known:
+            reasons[entry.number] = "already handled"
+    return reasons
 
 
 async def _pull_request_opened_payload(github: GitHubBackend, repo: str, number: int) -> dict[str, Any]:

@@ -10,12 +10,14 @@ from robomp.sandbox import SandboxManager
 
 
 class PausedPool:
-    def __init__(self, inflight: list[str] | None = None) -> None:
+    def __init__(self) -> None:
         self.started = False
         self.stopped = False
-        self.inflight = list(inflight or [])
         # `(repo, subject, subject_id)` per `acknowledge` call: the 👀 reactions the pool was asked for.
         self.acks: list[tuple[str, str, int]] = []
+        # Deliveries with an attempt "in progress" (tests add to it), and those `cancel_event` cancelled.
+        self.active: set[str] = set()
+        self.cancelled: list[str] = []
 
     async def start(self) -> None:
         self.started = True
@@ -30,16 +32,15 @@ class PausedPool:
         self.acks.append((repo, subject, subject_id))
 
     async def cancel_event(self, delivery_id: str) -> bool:
-        return False
-
-    async def inflight_snapshot(self) -> list[str]:
-        return list(self.inflight)
+        if delivery_id not in self.active:
+            return False
+        self.cancelled.append(delivery_id)
+        return True
 
 
 class PausedPoolFactory:
-    def __init__(self, inflight: list[str] | None = None) -> None:
+    def __init__(self) -> None:
         self.pools: list[PausedPool] = []
-        self.inflight = list(inflight or [])
 
     def __call__(
         self,
@@ -49,6 +50,6 @@ class PausedPoolFactory:
         sandbox: SandboxManager,
         git_transport: ProxyGitTransport,
     ) -> PausedPool:
-        pool = PausedPool(self.inflight)
+        pool = PausedPool()
         self.pools.append(pool)
         return pool

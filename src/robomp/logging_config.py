@@ -113,8 +113,8 @@ class JsonFormatter(logging.Formatter):
 
 # ── Setup ─────────────────────────────────────────────────────────────────────
 
-# Dashboard polls these endpoints every couple seconds; mute them in access logs.
-_ACCESS_MUTE_PATHS = ("/api/status", "/api/logs", "/healthz", "/readyz")
+# The console polls these endpoints every few seconds; mute them in access logs.
+_ACCESS_MUTE_PATHS = ("/api/overview", "/api/queue", "/api/config", "/healthz", "/readyz")
 
 
 class _MuteDashboardPolling(logging.Filter):
