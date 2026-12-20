@@ -4,6 +4,7 @@ ASGI-wrapped proxy app and a hand-rolled `httpx.MockTransport`."""
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import subprocess
@@ -203,6 +204,43 @@ async def test_signed_headers_present_and_verify() -> None:
 # ============================================================================
 
 
+@pytest.mark.parametrize("has_directory", [True, False])
+async def test_repo_prompt_fragments_use_default_branch_blobs(proxy_settings: Settings, has_directory: bool) -> None:
+    app = create_proxy_app(proxy_settings)
+
+    def forge(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/octo/widget/contents/.omp/robo":
+            # A request without `ref` selects the forge's default branch.
+            assert not request.url.query
+            if not has_directory:
+                return httpx.Response(404, json={"message": "Not Found"})
+            return httpx.Response(
+                200,
+                json=[
+                    {"type": "file", "name": "pr_review_rubric.md", "sha": "a" * 40},
+                    {"type": "symlink", "name": "philosophy.md", "sha": "b" * 40},
+                    {"type": "dir", "name": "release_notes.md", "sha": "c" * 40},
+                    {"type": "file", "name": "host_tools.toml", "sha": "d" * 40},
+                ],
+            )
+        assert request.url.path == f"/repos/octo/widget/git/blobs/{'a' * 40}"
+        assert has_directory
+        return httpx.Response(
+            200,
+            json={"encoding": "base64", "content": base64.encodebytes(b"Check the diff.\n").decode("ascii")},
+        )
+
+    _attach_gh(app, forge)
+    client = GitHubProxyClient(base_url="http://proxy.test", hmac_key=_HMAC, transport=httpx.ASGITransport(app=app))
+
+    assert await client.get_repo_prompt_fragments("octo/widget") == (
+        {"pr_review_rubric": "Check the diff.\n"} if has_directory else {}
+    )
+    with pytest.raises(GitHubError) as error:
+        await client.get_repo_prompt_fragments("octo/not-allowlisted")
+    assert error.value.status == 403
+
+
 @pytest.fixture
 def round_trip_app(proxy_settings: Settings):
     """A proxy app whose GitHub-side `app.state.github` answers every GH
@@ -319,7 +357,8 @@ def round_trip_app(proxy_settings: Settings):
                 json=[
                     {
                         "filename": "src/app.py",
-                        "status": "modified",
+                        "status": "renamed",
+                        "previous_filename": "old/app.py",
                         "additions": 2,
                         "deletions": 1,
                         "patch": "@@ -8,5 +8,6 @@\n ctx\n-old\n+new\n",
@@ -417,6 +456,7 @@ async def test_round_trip_all_endpoints(round_trip_app) -> None:
     files = await client.list_pr_files("octo/widget", 2)
     assert len(files) == 1 and isinstance(files[0], PullRequestFileInfo)
     assert files[0].path == "src/app.py"
+    assert files[0].previous_path == "old/app.py"
     assert files[0].patch == "@@ -8,5 +8,6 @@\n ctx\n-old\n+new\n"
 
     submitted = await client.submit_pr_review(

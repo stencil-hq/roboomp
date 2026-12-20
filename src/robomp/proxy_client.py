@@ -176,6 +176,10 @@ class GitHubProxyClient:
         data = await self._request("GET", "/gh/v1/repo", params={"repo": repo})
         return _repo_from(data)
 
+    async def get_repo_prompt_fragments(self, repo: str) -> dict[str, str]:
+        """Read default-branch fragments through the PAT-holding proxy."""
+        return await self._request("GET", "/gh/v1/repo_prompt_fragments", params={"repo": repo})
+
     async def list_workflow_runs(self, repo: str, *, head_sha: str) -> list[WorkflowRunInfo]:
         data = await self._request(
             "GET",
@@ -776,6 +780,7 @@ def _pr_file_from(data: Any) -> PullRequestFileInfo:
         additions=int(data.get("additions") or 0),
         deletions=int(data.get("deletions") or 0),
         patch=str(data.get("patch") or ""),
+        previous_path=str(data.get("previous_path") or ""),
     )
 
 

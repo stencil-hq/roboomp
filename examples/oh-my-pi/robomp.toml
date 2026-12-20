@@ -6,10 +6,8 @@
 # (Bun via mise, the rustup launcher) at boot, and `robomp cache warm` /
 # `build_on_miss` produce the omp-natives addon.
 #
-# Everything oh-my-pi-specific lives here declaratively: toolchains, caches,
-# gates, the omp-natives artifact cache, the issue/PR label taxonomy, release
-# sentinel, and the prompt fragments under ./prompts (shared design philosophy
-# in prompts/fragments/philosophy.md reaches issue triage/fix AND PR review).
+# This manifest configures toolchains, caches, gates, labels, and the release
+# sentinel. Prompt fragments live in the target repo under .omp/robo/.
 #
 # Bot identity, credentials and the forge mode stay in env (`ROBOMP_*`) or in
 # the [bot] / [github] tables of your deployment's own robomp.toml.
@@ -38,7 +36,6 @@ enabled = false
 # Rust extras are layered on top.
 [profiles.oh-my-pi]
 extends = "builtin:node-bun"
-prompts_dir = "./prompts"
 
 # The preset's gates, restated because a list replaces the inherited one
 # wholesale: oh-my-pi's full `bun run test` suite needs a 60-minute budget.
@@ -126,6 +123,9 @@ description = "Only when provider-scoped; format `provider:<name>` (e.g. `provid
 
 [repos."can1357/oh-my-pi"]
 profile = "oh-my-pi"
+
+[repos."can1357/oh-my-pi".prompts]
+from_default_branch = true
 
 [repos."can1357/oh-my-pi".release]
 enabled = true

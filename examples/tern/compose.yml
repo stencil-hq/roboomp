@@ -1,7 +1,7 @@
 # Tern (stencil-hq/tern) deployment. The orchestrator builds ./Dockerfile (a
 # thin Mesa/Wayland/mold layer over `ghcr.io/can1357/robomp:dev`); gh-proxy
-# runs the prebuilt base image. This directory's config (robomp.toml,
-# prompts/) is mounted read-only under /config, where robomp auto-discovers
+# runs the prebuilt base image. This directory's robomp.toml is mounted
+# read-only under /config, where robomp auto-discovers
 # /config/robomp.toml. Only the config files are mounted, never the directory
 # itself: `.env` sits next to them and must not become readable inside the
 # containers (agents run arbitrary repo code).
@@ -51,7 +51,6 @@ services:
     volumes:
       - robomp_data:/data
       - ./robomp.toml:/config/robomp.toml:ro
-      - ./prompts:/config/prompts:ro
     ports:
       - "127.0.0.1:${ROBOMP_HOST_PORT:-8080}:8080"
     healthcheck:

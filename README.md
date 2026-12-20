@@ -247,6 +247,17 @@ config/
 
 **Tier 1 — additive.** `prompts/fragments/<name>.md` is exposed to every template as `{{custom.<name>}}` (inline overrides: `[prompts] fragments = { name = "…" }`). `<dir>/<template>.append.md` appends to a bundled template.
 
+To let a repository maintain its own agent prompt fragments, opt in from the deployment manifest:
+
+```toml
+[repos."owner/repo".prompts]
+from_default_branch = true
+```
+
+Robomp reads `.omp/robo/<name>.md` from the forge's default branch. PR branches, alternate PR bases, and uncommitted worktree files never supply fragments. For opted-in repos, Robomp skips PRs that change `.omp/robo/` (including renames into or out of it) and reacts 👎 instead of running an agent. Pushes to open PRs recheck this policy without scheduling a new review. Maintainers should review prompt changes themselves and protect the default branch.
+
+For agent tasks, repo fragments override copies in `prompts/fragments/`; operator `fragments` and `fragment_files` set in the manifest still take precedence. Repositories cannot supply template or tool overrides this way.
+
 Standard fragment slots:
 
 | Fragment | Injected into |
@@ -274,8 +285,8 @@ Taxonomy:
 
 - `examples/python-uv/` — extends `builtin:python-uv` (uv + ruff + pytest).
 - `examples/rust-cargo/` — extends `builtin:rust-cargo` (cargo fmt / clippy / test).
-- `examples/oh-my-pi/` — full monorepo setup on the `:dev` image: Bun + Rust natives via `[toolchains]`, artifact caches with `build_on_miss`, `philosophy` / things-to-avoid and other prompt fragments, and a zero-Dockerfile `compose.yml`.
-- `examples/tern/` — `stencil-hq/tern` native GPU UI workspace: Rust 2024 nightly via `rustup` + `just` gates (fmt / boundary / clippy / test), Bun CSS/TS lint, `uv`, Go SDK, a thin `Dockerfile` adding the Mesa headless GPU layer over `:dev`, and philosophy / review rules distilled from the maintainer's prompt history.
+- `examples/oh-my-pi/` — full monorepo setup on the `:dev` image: Bun + Rust natives via `[toolchains]`, artifact caches with `build_on_miss`, default-branch prompt fragments, and a zero-Dockerfile `compose.yml`.
+- `examples/tern/` — `stencil-hq/tern` native GPU UI workspace: Rust 2024 nightly via `rustup` + `just` gates (fmt / boundary / clippy / test), Bun CSS/TS lint, `uv`, Go SDK, default-branch prompt fragments, and a thin `Dockerfile` adding the Mesa headless GPU layer over `:dev`.
 
 Copy the example into `./config/` (or its `[profiles.*]` block into your `robomp.toml`) and point `[repos."owner/repo"]` at it.
 

@@ -458,7 +458,10 @@ class WorkerPool:
                     attempts=row.attempts,
                     slot_uid=slot_uid,
                 )
-        elif event == "pull_request" and action in ("opened", "reopened", "ready_for_review", "labeled"):
+        elif event == "pull_request" and (
+            action in ("opened", "reopened", "ready_for_review", "labeled")
+            or (action == "synchronize" and self.settings.for_repo(row.repo or "").load_repo_prompt_fragments)
+        ):
             await tasks.review_pr(
                 settings=self.settings,
                 db=self.db,

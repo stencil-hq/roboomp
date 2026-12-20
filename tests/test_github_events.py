@@ -314,7 +314,8 @@ def test_route_incoming_pr_opened_skips_listed_bot_login() -> None:
     assert decision.task == "review_pr"
 
 
-def test_route_pull_request_synchronize_stays_skipped() -> None:
+@pytest.mark.parametrize("protected", [False, True])
+def test_route_pull_request_synchronize_only_checks_protected_repos(protected: bool) -> None:
     decision = route(
         "pull_request",
         {
@@ -324,8 +325,11 @@ def test_route_pull_request_synchronize_stays_skipped() -> None:
         },
         allowlist=ALLOWLIST,
         bot_login=BOT,
+        pr_review_enabled=False,
+        protect_repo_prompt_fragments=protected,
     )
-    assert not decision.should_queue
+    assert decision.should_queue is protected
+    assert decision.submitter is None
 
 
 def test_route_incoming_pr_comment_skips() -> None:

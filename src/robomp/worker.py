@@ -489,6 +489,7 @@ def _build_prompt(
     task_kind: str,
     inputs: TaskInputs,
     *,
+    profile: RepoProfile,
     comment: CommentInfo | None,
     pr_number: int | None,
     review_payload: dict[str, Any] | None,
@@ -497,7 +498,6 @@ def _build_prompt(
     thread: tuple[ThreadMessage, ...] = (),
     resuming: bool = False,
 ) -> str:
-    profile = inputs.settings.for_repo(inputs.repo.full_name)
     if task_kind == "handle_release_ci":
         assert inputs.release is not None
         renderer = persona.followup_release if resuming else persona.kickoff_release
@@ -923,6 +923,12 @@ async def run_task(
     )
     review_mode = _is_pr_head_checkout(task_kind, inputs.workspace)
     repo_profile = inputs.settings.for_repo(inputs.repo.full_name)
+    if repo_profile.load_repo_prompt_fragments:
+        fragments = await inputs.github.get_repo_prompt_fragments(inputs.repo.full_name)
+        if fragments:
+            repo_profile = repo_profile.model_copy(
+                update={"prompt_fragments": {**fragments, **repo_profile.prompt_fragments}}
+            )
     loop = asyncio.get_running_loop()
     release_binding: ReleaseToolContext | None = None
     if inputs.release is not None:
@@ -962,6 +968,7 @@ async def run_task(
     prompt = _build_prompt(
         task_kind,
         inputs,
+        profile=repo_profile,
         comment=comment,
         pr_number=pr_number,
         review_payload=review_payload,

@@ -112,7 +112,6 @@ def test_oh_my_pi_profile_resolves_gates_caches_and_release() -> None:
     assert [gate.name for gate in profile.gates_for_stage("push")] == ["fix", "check"]
     assert [gate.name for gate in profile.gates_for_stage("open_pr")] == ["fix", "check", "test"]
     assert [gate.name for gate in profile.gates_for_stage("retag")] == ["fix", "check"]
-    assert [path.resolve() for path in profile.prompts_dirs] == [(OMP_DIR / "prompts").resolve()]
     assert profile.release.enabled
     assert not cfg.resolve_repo("someone/else").release.enabled
 
@@ -152,36 +151,6 @@ def test_oh_my_pi_natives_cache_builds_on_miss() -> None:
     assert set(natives.key_paths) >= {"crates", "Cargo.lock", "rust-toolchain.toml", "packages/natives"}
 
 
-def test_oh_my_pi_philosophy_reaches_triage_and_pr_review() -> None:
-    profile = _omp_profile()
-    triage = persona.system_append(
-        repo=_Repo(), issue=_Issue(), workspace=_Workspace(), bot_login="omp-bot", profile=profile
-    )
-    review = persona.system_append_pr_review(
-        repo=_Repo(), issue=_Issue(is_pull_request=True), workspace=_Workspace(), bot_login="omp-bot", profile=profile
-    )
-
-    for out in (triage, review):
-        for expected in (
-            "Repository philosophy & things to avoid",
-            "prompts/**/*.md",
-            "packages/catalog/src/compat/rules/*.kdl",
-            "bun run gen:compat",
-            "crates/builtins/src/<cmd>.rs",
-            "alternate screen",
-            "Correctness over compatibility",
-            "`Parameters<>`",
-            "source-grep tests",
-            "own words",
-        ):
-            assert expected in out, expected
-
-    neutral = persona.system_append_pr_review(
-        repo=_Repo(), issue=_Issue(is_pull_request=True), workspace=_Workspace(), bot_login="omp-bot"
-    )
-    assert "Repository philosophy & things to avoid" not in neutral
-
-
 def test_oh_my_pi_ships_no_dockerfile_and_compose_pulls_prebuilt_images() -> None:
     assert not (OMP_DIR / "Dockerfile").exists()
     compose = yaml.safe_load((OMP_DIR / "compose.yml").read_text(encoding="utf-8"))
@@ -218,11 +187,6 @@ def test_oh_my_pi_system_append_carries_omp_triage_policy() -> None:
         "`bun run fix`",
         "`bun run check`",
         "`bun run test`",
-        "prompts/**/*.md",
-        "packages/*/CHANGELOG.md",
-        "omp used as shipped",
-        "vendor RLHF",
-        "alternate screen",
         "provider:",
         "platform:wsl",
         "## Repro",
@@ -231,27 +195,17 @@ def test_oh_my_pi_system_append_carries_omp_triage_policy() -> None:
         assert expected in out, expected
 
     neutral = persona.system_append(repo=_Repo(), issue=_Issue(), workspace=_Workspace(), bot_login="omp-bot")
-    assert "prompts/**/*.md" not in neutral
     assert "bun run fix" not in neutral
 
 
-def test_oh_my_pi_pr_review_carries_agents_md_conventions() -> None:
+def test_oh_my_pi_pr_review_carries_rank_and_provider_labels() -> None:
     out = persona.kickoff_pr_review(repo=_Repo(), pr=_Pr(), workspace=_Workspace(), profile=_omp_profile())
 
-    for expected in (
-        "mock.module()",
-        "## [Unreleased]",
-        "Handlebars",
-        "`node:*`",
-        "ReturnType<>",
-        "cap P2",
-        "review:p0",
-        "provider:",
-    ):
-        assert expected in out, expected
+    assert "review:p0" in out
+    assert "provider:" in out
 
 
-def test_oh_my_pi_release_carries_omp_local_checks() -> None:
+def test_oh_my_pi_release_carries_commit_prefix_and_retag_gates() -> None:
     profile = _omp_profile()
     release = ReleaseTaskContext(
         tag="v17.2.8",
@@ -272,9 +226,7 @@ def test_oh_my_pi_release_carries_omp_local_checks() -> None:
     )
 
     assert "`chore: bump version to 17.2.8`" in out
-    assert "Bazel/vmon" in out
-    assert "cargo check -p <crate>" in out
-    assert "`bun check`" in out
+    assert "Pre-retag gates: `bun run fix` (auto-amended into HEAD) → `bun run check`." in out
 
 
 def test_oh_my_pi_open_pr_tool_description_names_full_gate_chain() -> None:
@@ -349,57 +301,15 @@ def test_tern_profile_inherits_rust_cargo_and_layers_workspace_gates() -> None:
     assert profile.release.tag_prefix == "v"
 
 
-def test_tern_prompts_render_philosophy_triage_review_and_release() -> None:
-    profile = _tern_profile()
-    repo = _Repo(full_name=TERN_REPO)
-    issue = _Issue(repo=TERN_REPO)
+def test_tern_triage_prompt_requires_what_changed_section() -> None:
     triage = persona.system_append(
-        repo=repo, issue=issue, workspace=_Workspace(), bot_login="tern-bot", profile=profile
-    )
-    review_system = persona.system_append_pr_review(
-        repo=repo,
-        issue=_Issue(repo=TERN_REPO, is_pull_request=True),
+        repo=_Repo(full_name=TERN_REPO),
+        issue=_Issue(repo=TERN_REPO),
         workspace=_Workspace(),
         bot_login="tern-bot",
-        profile=profile,
+        profile=_tern_profile(),
     )
-    kickoff = persona.kickoff_pr_review(
-        repo=repo,
-        pr=_Pr(head_repo="alice/tern", html_url="https://github.com/stencil-hq/tern/pull/99"),
-        workspace=_Workspace(),
-        profile=profile,
-    )
-    release = ReleaseTaskContext(
-        tag="v1.0.0",
-        version="1.0.0",
-        round=1,
-        max_rounds=profile.release.max_rounds,
-        head_sha="a" * 40,
-        default_branch="main",
-        failures_text="## CI / macos-test (failure)",
-        run_urls=(),
-    )
-    release_out = persona.system_append_release(
-        repo=repo,
-        release=release,
-        workspace=_Workspace(branch="main"),
-        release_commit_prefix=profile.release.commit_prefix,
-        profile=profile,
-    )
-
-    assert "# Repository philosophy & things to avoid" in triage
-    assert "# Repository philosophy & things to avoid" in review_system
-    assert "app/tern/CHANGELOG.md" in triage
     assert "## What changed" in triage
-    review = review_system + kickoff
-    assert "parking_lot" in review
-    assert "stencil_thread" in review
-    for prompt in (triage, review):
-        assert "Visual comparison" in prompt
-        assert "just tern-shots" in prompt
-        assert "TERN_SHOT_OUT" in prompt
-    assert "macos-test" in release_out
-    assert "just clippy" in release_out
 
 
 def test_tern_compose_and_dockerfile() -> None:
