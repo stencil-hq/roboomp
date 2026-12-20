@@ -40,6 +40,30 @@ enabled = false
 extends = "builtin:node-bun"
 prompts_dir = "./prompts"
 
+# The preset's gates, restated because a list replaces the inherited one
+# wholesale: oh-my-pi's full `bun run test` suite needs a 60-minute budget.
+[[profiles.oh-my-pi.gates]]
+name = "fix"
+command = ["bun", "run", "fix"]
+mutates = true
+on = ["push", "open_pr", "retag"]
+when_package_json_script = "fix"
+timeout = 600
+
+[[profiles.oh-my-pi.gates]]
+name = "check"
+command = ["bun", "run", "check"]
+on = ["push", "open_pr", "retag"]
+when_package_json_script = "check"
+timeout = 900
+
+[[profiles.oh-my-pi.gates]]
+name = "test"
+command = ["bun", "run", "test"]
+on = ["open_pr"]
+when_package_json_script = "test"
+timeout = 3600
+
 # Rustup launcher only: the real toolchain is fetched lazily into RUSTUP_HOME
 # on first cargo invocation, driven by oh-my-pi's `rust-toolchain.toml`.
 [profiles.oh-my-pi.toolchains]
