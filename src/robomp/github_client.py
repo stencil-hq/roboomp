@@ -677,6 +677,20 @@ class GitHubClient:
         data = await self.request("GET", f"/repos/{repo}/pulls/{number}")
         return _pr_from_payload(repo, data)
 
+    async def list_open_pull_requests(self, repo: str) -> list[PullRequestInfo]:
+        """Every open PR of `repo`, 100 per request (the backlog sweep needs draft/author/head for all of them)."""
+        prs: list[PullRequestInfo] = []
+        page = 1
+        while True:
+            data = await self.request(
+                "GET", f"/repos/{repo}/pulls", params={"state": "open", "per_page": 100, "page": page}
+            )
+            batch = [_pr_from_payload(repo, item) for item in (data or [])]
+            prs.extend(batch)
+            if len(batch) < 100:
+                return prs
+            page += 1
+
     async def list_pr_files(self, repo: str, pr_number: int) -> list[PullRequestFileInfo]:
         files: list[PullRequestFileInfo] = []
         page = 1

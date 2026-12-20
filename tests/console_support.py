@@ -19,6 +19,7 @@ from robomp.github_client import (
     HookInfo,
     IssueIndexEntry,
     IssueInfo,
+    PullRequestInfo,
     RepoAccess,
     RepoInfo,
     RepoInvitation,
@@ -165,6 +166,15 @@ class FakeForge:
         self, repo: str, *, state: str = "all", since: str | None = None, page: int = 1, per_page: int = 100
     ) -> list[IssueIndexEntry]:
         return self.entries[(page - 1) * per_page : page * per_page]
+
+    async def list_open_pull_requests(self, repo: str) -> list[PullRequestInfo]:
+        return [
+            PullRequestInfo(
+                repo, e.number, e.html_url, f"topic-{e.number}", "main", "open", author=e.author, head_repo=repo
+            )
+            for e in self.entries
+            if e.is_pull_request and e.state == "open"
+        ]
 
     async def add_reaction(self, repo: str, *, subject: str, subject_id: int, content: str) -> None:
         self.reactions.append((subject, subject_id))
