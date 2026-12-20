@@ -21,36 +21,7 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: astral-sh/setup-uv@v6
-        with:
-          python-version: "3.12"
-
-      - name: Install Python deps
-        run: uv sync --extra dev
-
-      - name: Ruff
-        run: |
-          uv run ruff check .
-          uv run ruff format --check .
-
-      - name: Pytest
-        run: uv run pytest
-
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.5
-
-      - name: Web UI
-        working-directory: web
-        run: |
-          bun install --frozen-lockfile
-          bun run check:types
-          bun run test
-          bun run build
+    uses: ./.github/workflows/ci.yml
 
   docker:
     needs: test

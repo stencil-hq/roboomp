@@ -1,0 +1,60 @@
+name: ci
+
+# Lint + tests for the Python package and the web console. Runs on pushes to
+# main and on pull requests; release.yml calls it before publishing.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          activate-environment: true
+
+      # omp-rpc is not published to PyPI; take it from the oh-my-pi monorepo.
+      - name: Install Python deps
+        run: >-
+          uv pip install
+          "omp-rpc @ git+https://github.com/can1357/oh-my-pi@main#subdirectory=sdk/python/omp-rpc"
+          -e ".[dev]"
+
+      - name: Ruff
+        run: |
+          ruff check .
+          ruff format --check .
+
+      - name: Pytest
+        run: pytest
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Web UI
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run check:types
+          bun run test
+          bun run build
