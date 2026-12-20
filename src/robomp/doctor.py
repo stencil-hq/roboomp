@@ -77,6 +77,7 @@ async def run_doctor(
     checks: list[CheckResult] = []
 
     profiles = _check_repos(settings, checks)
+    checks.extend(_check_lanes(settings))
     checks.append(await asyncio.to_thread(_check_omp, settings.omp_command, env))
     checks.extend(_check_gateway_config(settings.gateway, env))
     for repo, profile in profiles.items():
@@ -103,8 +104,8 @@ async def run_doctor(
 def _check_repos(settings: Settings, checks: list[CheckResult]) -> dict[str, RepoProfile]:
     """Append one `repo:<name>` check per declared repo; return the enabled, resolvable profiles."""
     declared: set[str] = set(settings.repo_allowlist)
-    if settings.file_config is not None:
-        declared |= settings.file_config.all_declared_repos()
+    if settings.manifests is not None:
+        declared |= settings.manifests.all_declared_repos()
     if not declared:
         checks.append(CheckResult("repos", "warn", "no repos configured (set [repos.*] or ROBOMP_REPO_ALLOWLIST)"))
     enabled: dict[str, RepoProfile] = {}
@@ -127,6 +128,20 @@ def _check_repos(settings: Settings, checks: list[CheckResult]) -> dict[str, Rep
         else:
             checks.append(CheckResult(name, "ok", f"prompts ok ({len(profile.prompts_dirs)} override dir(s))"))
     return enabled
+
+
+def _check_lanes(settings: Settings) -> list[CheckResult]:
+    """One `lane:<name>` check per manifest lane: its concurrency cap and repos."""
+    results: list[CheckResult] = []
+    for lane in settings.lanes():
+        capacity = f"{lane.capacity}/{settings.max_concurrency}" if lane.capacity is not None else "shared"
+        if lane.repos:
+            results.append(
+                CheckResult(f"lane:{lane.name}", "ok", f"capacity={capacity} repos={', '.join(sorted(lane.repos))}")
+            )
+        else:
+            results.append(CheckResult(f"lane:{lane.name}", "warn", f"capacity={capacity} serves no enabled repos"))
+    return results
 
 
 def _check_omp(command: str, env: Mapping[str, str]) -> CheckResult:

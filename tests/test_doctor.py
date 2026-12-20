@@ -9,7 +9,7 @@ import pytest
 from click.testing import CliRunner
 
 from robomp import config as config_module
-from robomp.cli import _resolve_config_path, main
+from robomp.cli import _resolve_config_paths, main
 from robomp.config import Settings, load_settings
 from robomp.doctor import DoctorReport, run_doctor
 from robomp.github_client import RepoInfo
@@ -300,6 +300,59 @@ def test_cli_config_path_falls_back_to_container_default(monkeypatch: pytest.Mon
     monkeypatch.setattr(config_module, "DEFAULT_CONFIG_PATH", default)
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("ROBOMP_CONFIG", raising=False)
-    assert _resolve_config_path(None) == default
+    assert _resolve_config_paths(()) == (default,)
     monkeypatch.setenv("ROBOMP_CONFIG", "")
-    assert _resolve_config_path(None) is None
+    assert _resolve_config_paths(()) == ()
+
+
+def test_cli_config_paths_discover_manifest_subdirs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    root = tmp_path / "config"
+    tern = _write_config(_mkdir(root / "tern"), '[repos."stencil-hq/tern"]\n')
+    omp = _write_config(_mkdir(root / "omp"), '[repos."can1357/oh-my-pi"]\n')
+    monkeypatch.setattr(config_module, "DEFAULT_CONFIG_PATH", root / "robomp.toml")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("ROBOMP_CONFIG", raising=False)
+    assert _resolve_config_paths(()) == (omp, tern)
+    monkeypatch.setenv("ROBOMP_CONFIG", f"{tern}{os.pathsep}{omp}")
+    assert _resolve_config_paths(()) == (tern, omp)
+    assert _resolve_config_paths((Path(f"{omp}{os.pathsep}{tern}"),)) == (omp, tern)
+
+
+def _mkdir(path: Path) -> Path:
+    path.mkdir(parents=True)
+    return path
+
+
+async def test_doctor_reports_one_line_per_lane(
+    env: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    omp = _write_config(_mkdir(tmp_path / "omp"), '[runtime]\nmax_concurrency = 3\n[repos."can1357/oh-my-pi"]\n')
+    tern = _write_config(_mkdir(tmp_path / "tern"), 'name = "tern-app"\n[repos."stencil-hq/tern"]\n')
+    monkeypatch.setenv("ROBOMP_TOOLCHAINS_ROOT", str(tmp_path / "toolchains"))
+    monkeypatch.setenv("ROBOMP_MAX_CONCURRENCY", "6")
+    report = await run_doctor(load_settings(omp, tern), environ=_environ(tmp_path))
+    checks = _by_name(report)
+    assert checks["lane:omp"] == ("ok", "capacity=3/6 repos=can1357/oh-my-pi")
+    assert checks["lane:tern-app"] == ("ok", "capacity=shared repos=stencil-hq/tern")
+
+
+def test_cli_config_check_reports_each_manifest(
+    env: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    omp = _write_config(_mkdir(tmp_path / "omp"), '[runtime]\nmax_concurrency = 2\n[repos."can1357/oh-my-pi"]\n')
+    tern = _write_config(_mkdir(tmp_path / "tern"), '[repos."stencil-hq/tern"]\n')
+    monkeypatch.setenv("ROBOMP_REPO_ALLOWLIST", "")
+    runner = CliRunner()
+    result = runner.invoke(main, ["--config", str(omp), "--config", str(tern), "config", "check", "--json"])
+    assert result.exit_code == 0, result.output
+    summary = json.loads(result.stdout)
+    assert summary["manifests"] == [
+        {"path": str(omp), "lane": "omp", "capacity": 2, "repos": ["can1357/oh-my-pi"]},
+        {"path": str(tern), "lane": "tern", "capacity": None, "repos": ["stencil-hq/tern"]},
+    ]
+    assert set(summary["repos"]) == {"can1357/oh-my-pi", "stencil-hq/tern"}
+
+    clash = _write_config(_mkdir(tmp_path / "clash"), '[repos."stencil-hq/tern"]\n')
+    broken = runner.invoke(main, ["--config", f"{tern}{os.pathsep}{clash}", "config", "check"])
+    assert broken.exit_code == 2
+    assert "'stencil-hq/tern' is declared in both manifests" in broken.output

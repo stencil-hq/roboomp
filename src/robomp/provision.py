@@ -13,8 +13,9 @@ everything agent processes later rely on:
    `toolchain_path_entries` turns a `ToolchainConfig` back into PATH entries
    for the sandbox.
 3. **Agent HOME**: `.agent` / `.omp/agent` rebuilt from
-   `/srv/agent-home-stage`, then `<config_dir>/agent` (same home-relative
-   layout), then `workspace.home_files`, then `[gateway]` → `models.yml`.
+   `/srv/agent-home-stage`, then each manifest's `<config_dir>/agent` (same
+   home-relative layout), then `workspace.home_files`, then `[gateway]` →
+   `models.yml`.
 
 Only stdlib + `robomp.repo_config` are imported at runtime so the sandbox and
 worker can import the PATH/env helpers without cycles.
@@ -41,7 +42,7 @@ from robomp.repo_config import GatewayConfig, ToolchainConfig
 
 if TYPE_CHECKING:
     from robomp.config import Settings
-    from robomp.repo_config import FileConfig
+    from robomp.repo_config import ManifestSet
 
 log = logging.getLogger(__name__)
 
@@ -326,11 +327,11 @@ def _own_by_root(agent_home: Path) -> None:
 
 
 def _provision_shared_caches(
-    settings: Settings, file_config: FileConfig | None, environ: Mapping[str, str], *, dry_run: bool
+    settings: Settings, manifests: ManifestSet | None, environ: Mapping[str, str], *, dry_run: bool
 ) -> tuple[str, ...]:
     raw = [entry for entry in environ.get("ROBOMP_SHARED_CACHE_DIRS", "").split(":") if entry]
-    if file_config is not None:
-        raw.extend(file_config.all_shared_cache_paths())
+    if manifests is not None:
+        raw.extend(manifests.all_shared_cache_paths())
     caches: list[str] = []
     for entry in dict.fromkeys(raw):
         if not os.path.isabs(entry):
@@ -478,15 +479,15 @@ def _home_file_path(agent_home: Path, relpath: str) -> Path:
     return dest
 
 
-def _configured_models(settings: Settings, file_config: FileConfig | None) -> tuple[str, ...]:
-    models = list(file_config.all_configured_models()) if file_config is not None else []
+def _configured_models(settings: Settings, manifests: ManifestSet | None) -> tuple[str, ...]:
+    models = list(manifests.all_configured_models()) if manifests is not None else []
     models.extend(settings.model_pool)
     models.extend(settings.release_model_pool)
     return tuple(dict.fromkeys(models))
 
 
 def _provision_agent_home(
-    settings: Settings, file_config: FileConfig | None, agent_home: Path, *, dry_run: bool
+    settings: Settings, manifests: ManifestSet | None, agent_home: Path, *, dry_run: bool
 ) -> tuple[str | None, tuple[str, ...]]:
     if not dry_run:
         for rel in (".agent", ".omp/agent"):
@@ -495,14 +496,14 @@ def _provision_agent_home(
 
     staged: list[str] = []
     sources = [AGENT_HOME_STAGE]
-    if file_config is not None and file_config.config_dir is not None:
-        sources.append(file_config.config_dir / "agent")
+    if manifests is not None:
+        sources.extend(config_dir / "agent" for config_dir in manifests.config_dirs)
     for source in sources:
         if source.is_dir():
             staged.extend(_copy_tree(source, agent_home, dry_run=dry_run))
 
-    if file_config is not None:
-        for relpath, content in sorted(file_config.all_home_files().items()):
+    if manifests is not None:
+        for relpath, content in sorted(manifests.all_home_files().items()):
             dest = _home_file_path(agent_home, relpath)
             staged.append(PurePosixPath(relpath).as_posix())
             if not dry_run:
@@ -512,7 +513,7 @@ def _provision_agent_home(
     models_yml_path: str | None = None
     gateway = settings.gateway
     if gateway is not None:
-        rendered = render_models_yml(gateway, configured_models=_configured_models(settings, file_config))
+        rendered = render_models_yml(gateway, configured_models=_configured_models(settings, manifests))
         if rendered is not None:
             models_yml = agent_home / ".omp" / "agent" / "models.yml"
             models_yml_path = str(models_yml)
@@ -548,24 +549,24 @@ def provision_all(
     running installers.
     """
     env = os.environ if environ is None else environ
-    file_config = settings.file_config
+    manifests = settings.manifests
     gateway = settings.gateway
 
-    shared_caches = _provision_shared_caches(settings, file_config, env, dry_run=dry_run)
+    shared_caches = _provision_shared_caches(settings, manifests, env, dry_run=dry_run)
 
     installed: dict[str, str] = {}
     rustup_installed = False
     shims: tuple[str, ...] = ()
-    if not skip_toolchains and file_config is not None:
+    if not skip_toolchains and manifests is not None:
         installed, rustup_installed, shims = _provision_toolchains(
-            file_config.all_toolchain_configs(), settings.toolchains_root, env, dry_run=dry_run
+            manifests.all_toolchain_configs(), settings.toolchains_root, env, dry_run=dry_run
         )
 
     models_yml_path: str | None = None
     staged: tuple[str, ...] = ()
     agent_home = _resolve_agent_home(settings)
     if agent_home is not None:
-        models_yml_path, staged = _provision_agent_home(settings, file_config, agent_home, dry_run=dry_run)
+        models_yml_path, staged = _provision_agent_home(settings, manifests, agent_home, dry_run=dry_run)
 
     return ProvisionReport(
         shared_caches=shared_caches,

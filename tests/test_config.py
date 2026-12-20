@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -244,7 +245,8 @@ model = "toml/model"
     assert cfg.max_concurrency == 3
     assert cfg.task_timeout_seconds == 42
     assert cfg.model == env["ROBOMP_MODEL"]
-    assert cfg.config_file == path
+    assert cfg.config_files == (path,)
+    assert [(lane.capacity, lane.repos) for lane in cfg.lanes()] == [(None, frozenset())]
 
 
 def test_load_settings_reads_robomp_config_env(
@@ -490,7 +492,7 @@ def test_per_repo_agent_and_login_overrides(
     monkeypatch.delenv("ROBOMP_THINKING")
     monkeypatch.chdir(tmp_path)
     cfg = load_settings(_toml(tmp_path, PER_REPO))
-    assert cfg.file_config is not None
+    assert cfg.manifests is not None
     assert cfg.gateway is not None and cfg.gateway.url == "https://gw.example"
     assert cfg.toolchains_root == tmp_path / "tc"
 
@@ -524,7 +526,7 @@ def test_load_settings_auto_discovers_default_config(
     monkeypatch.chdir(tmp_path)  # no `.env` here to supply ROBOMP_CONFIG
     cfg = load_settings()
     assert cfg.bind_port == 9998
-    assert cfg.config_file == path
+    assert cfg.config_files == (path,)
 
 
 def test_blank_robomp_config_disables_auto_discovery(
@@ -533,7 +535,8 @@ def test_blank_robomp_config_disables_auto_discovery(
     monkeypatch.setattr(config_module, "DEFAULT_CONFIG_PATH", _toml(tmp_path, "[server]\nbind_port = 9998\n"))
     cfg = load_settings()
     assert cfg.bind_port == 8080
-    assert cfg.file_config is None
+    assert cfg.manifests is None
+    assert cfg.lanes() == ()
 
 
 def test_load_proxy_settings_reads_robomp_toml(
@@ -560,13 +563,13 @@ enabled = false
     monkeypatch.setenv("ROBOMP_FORGE_WEB_URL", "https://web.override/")
     monkeypatch.delenv("ROBOMP_REPO_ALLOWLIST")
     monkeypatch.chdir(tmp_path)
-    cfg = load_proxy_settings(config_path=path)
+    cfg = load_proxy_settings(path)
     assert cfg.forge_platform == "forgejo"
     assert cfg.forge_api_url == "https://forge.example/api/v1"
     assert cfg.forge_web_url == "https://web.override"
     assert cfg.gh_proxy_bind_port == 9191
     assert cfg.repo_allowlist == frozenset({"extra/one", "alpha/one"})
-    assert cfg.config_file == path
+    assert cfg.config_files == (path,)
 
 
 def test_load_proxy_settings_env_allowlist_overrides_toml(
@@ -575,7 +578,7 @@ def test_load_proxy_settings_env_allowlist_overrides_toml(
     path = _toml(tmp_path, '[github]\nrepo_allowlist = ["extra/one"]\napi_url = "https://forge.example/api"\n')
     monkeypatch.setenv("ROBOMP_GH_PROXY_HMAC_KEY", "k")
     monkeypatch.setenv("ROBOMP_FORGE_API_URL", "https://env.example/api")
-    cfg = load_proxy_settings(config_path=path)
+    cfg = load_proxy_settings(path)
     assert cfg.repo_allowlist == frozenset({"octo/widget"})
     assert cfg.forge_api_url == "https://env.example/api"
 
@@ -590,3 +593,160 @@ def test_load_proxy_settings_reads_forge(monkeypatch: pytest.MonkeyPatch, proxy_
     assert cfg.forge_api_url == "https://forge.example/api/v1"
     assert cfg.forge_web_url == "https://forge.example"
     assert cfg.for_repo("octo/widget").release.enabled is False
+
+
+_OMP_MANIFEST = """
+[agent]
+model = "omp/a, omp/b"
+thinking = "xhigh"
+omp_command = "omp-shared"
+
+[bot]
+maintainers = ["Alice"]
+reviewer_bots = "codex"
+
+[runtime]
+max_concurrency = 3
+task_timeout_seconds = 77
+
+[server]
+bind_port = 9100
+
+[repos."can1357/oh-my-pi"]
+"""
+
+_TERN_MANIFEST = """
+name = "tern"
+
+[agent]
+model = "tern/x"
+provider = "tern-gw"
+
+[bot]
+maintainers = "bob"
+
+[runtime]
+max_concurrency = 2
+
+[server]
+bind_port = 9100
+
+[github]
+repo_allowlist = ["stencil-hq/tern-sdk"]
+
+[repos."stencil-hq/tern"]
+
+[repos."stencil-hq/tern".agent]
+thinking = "low"
+"""
+
+
+def _manifests(tmp_path: Path, omp: str = _OMP_MANIFEST, tern: str = _TERN_MANIFEST) -> tuple[Path, Path]:
+    paths = []
+    for directory, text in (("omp", omp), ("tern-dir", tern)):
+        (tmp_path / directory).mkdir(exist_ok=True)
+        paths.append(_toml(tmp_path / directory, text))
+    return paths[0], paths[1]
+
+
+def test_two_manifests_scope_agent_logins_and_lanes(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], tmp_path: Path
+) -> None:
+    monkeypatch.setenv("ROBOMP_MAX_CONCURRENCY", "6")
+    monkeypatch.delenv("ROBOMP_REPO_ALLOWLIST")
+    cfg = load_settings(*_manifests(tmp_path))
+
+    lanes = {lane.name: lane for lane in cfg.lanes()}
+    assert set(lanes) == {"omp", "tern"}
+    assert lanes["omp"].capacity == 3 and lanes["omp"].repos == frozenset({"can1357/oh-my-pi"})
+    assert lanes["tern"].capacity == 2
+    assert lanes["tern"].repos == frozenset({"stencil-hq/tern", "stencil-hq/tern-sdk"})
+    assert cfg.lane_for_repo("Stencil-HQ/Tern-SDK") == lanes["tern"]
+    assert cfg.lane_for_repo("octo/unowned") is None
+    assert cfg.lane_for_repo(None) is None
+
+    # Shared globals feed Settings; scoped ones stay per manifest.
+    assert cfg.bind_port == 9100
+    assert cfg.omp_command == "omp-shared"
+    assert cfg.task_timeout_seconds == 77
+    assert cfg.max_concurrency == 6
+    assert cfg.model == env["ROBOMP_MODEL"]
+    assert cfg.repo_allowlist == frozenset({"can1357/oh-my-pi", "stencil-hq/tern", "stencil-hq/tern-sdk"})
+
+    assert cfg.model_pool_for_repo("can1357/oh-my-pi") == ("omp/a", "omp/b")
+    assert cfg.thinking_for_repo("can1357/oh-my-pi") == "xhigh"
+    assert cfg.provider_for_repo("can1357/oh-my-pi") is None
+    assert cfg.maintainers_for_repo("can1357/oh-my-pi") == frozenset({"alice"})
+    assert cfg.reviewer_bots_for_repo("can1357/oh-my-pi") == frozenset({"codex"})
+
+    assert cfg.model_pool_for_repo("stencil-hq/tern") == ("tern/x",)
+    assert cfg.provider_for_repo("stencil-hq/tern") == "tern-gw"
+    assert cfg.thinking_for_repo("stencil-hq/tern") == "low"  # repo table beats manifest [agent]
+    assert cfg.thinking_for_repo("stencil-hq/tern-sdk") == env["ROBOMP_THINKING"]
+    assert cfg.maintainers_for_repo("stencil-hq/tern-sdk") == frozenset({"bob"})
+    assert cfg.reviewer_bots_for_repo("stencil-hq/tern") == frozenset()
+
+
+def test_lane_capacities_must_fit_slot_pool(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], tmp_path: Path
+) -> None:
+    monkeypatch.setenv("ROBOMP_MAX_CONCURRENCY", "4")
+    with pytest.raises(ValidationError, match=r"sum to 5, above the slot pool size ROBOMP_MAX_CONCURRENCY=4"):
+        load_settings(*_manifests(tmp_path))
+
+
+def test_single_manifest_max_concurrency_stays_global(env: dict[str, str], tmp_path: Path) -> None:
+    (tmp_path / "omp").mkdir()
+    cfg = load_settings(_toml(tmp_path / "omp", _OMP_MANIFEST))
+    assert cfg.max_concurrency == 3
+    assert cfg.maintainer_logins == frozenset({"alice"})
+    assert cfg.reviewer_bots == frozenset({"codex"})
+    (lane,) = cfg.lanes()
+    assert (lane.name, lane.capacity) == ("omp", None)
+
+
+def test_robomp_config_env_lists_manifests(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], tmp_path: Path
+) -> None:
+    omp, tern = _manifests(tmp_path)
+    monkeypatch.setenv("ROBOMP_MAX_CONCURRENCY", "5")
+    monkeypatch.setenv("ROBOMP_CONFIG", f"{tern}{os.pathsep}{omp}")
+    cfg = load_settings()
+    assert cfg.config_files == (tern, omp)
+    assert [lane.name for lane in cfg.lanes()] == ["tern", "omp"]
+
+
+def test_discovers_manifest_subdirs_of_default_root(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], tmp_path: Path
+) -> None:
+    omp, tern = _manifests(tmp_path)
+    monkeypatch.setattr(config_module, "DEFAULT_CONFIG_PATH", tmp_path / "robomp.toml")
+    monkeypatch.setenv("ROBOMP_MAX_CONCURRENCY", "5")
+    monkeypatch.delenv("ROBOMP_CONFIG")
+    monkeypatch.chdir(tmp_path)  # no `.env` here to supply ROBOMP_CONFIG
+    cfg = load_settings()
+    assert cfg.config_files == (omp, tern)
+    assert {lane.name for lane in cfg.lanes()} == {"omp", "tern"}
+
+    # A top-level manifest takes precedence over the per-directory ones.
+    top = _toml(tmp_path, "[server]\nbind_port = 9997\n")
+    assert load_settings().config_files == (top,)
+
+
+def test_load_proxy_settings_unions_manifest_allowlists(
+    monkeypatch: pytest.MonkeyPatch, proxy_env: dict[str, str], tmp_path: Path
+) -> None:
+    forge = '[github]\nplatform = "forgejo"\napi_url = "https://forge.example/api"\nweb_url = "https://forge.example"\n'
+    omp, tern = _manifests(
+        tmp_path,
+        omp=forge + '[repos."can1357/oh-my-pi"]\n[repos."can1357/old"]\nenabled = false\n',
+        tern=forge.replace("[github]\n", '[github]\nrepo_allowlist = ["stencil-hq/tern-sdk"]\n')
+        + '[repos."stencil-hq/tern"]\n',
+    )
+    monkeypatch.setenv("ROBOMP_GH_PROXY_HMAC_KEY", "k")
+    monkeypatch.delenv("ROBOMP_REPO_ALLOWLIST")
+    cfg = load_proxy_settings(omp, tern)
+    assert cfg.repo_allowlist == frozenset({"can1357/oh-my-pi", "stencil-hq/tern", "stencil-hq/tern-sdk"})
+    assert cfg.forge_platform == "forgejo"
+    assert cfg.forge_api_url == "https://forge.example/api"
+    assert cfg.config_files == (omp, tern)

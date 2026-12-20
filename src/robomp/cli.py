@@ -34,38 +34,38 @@ from robomp.manual_triage import (
     parse_issue_ref,
 )
 from robomp.provision import provision_all
-from robomp.repo_config import FileConfig, GatewayConfig, RepoProfile, load_file_config
+from robomp.repo_config import FileConfig, GatewayConfig, ManifestSet, RepoProfile, load_file_config
 from robomp.sandbox import GitTransport, SandboxManager
 from robomp.server import _build_github_and_transport, create_app
 
 _DEFAULT_CONFIG_NAME = "robomp.toml"
 
 
-def _resolve_config_path(explicit: Path | None) -> Path | None:
-    """`--config`, then `ROBOMP_CONFIG`, then `./robomp.toml`, then `/config/robomp.toml`.
+def _resolve_config_paths(explicit: tuple[Path, ...]) -> tuple[Path, ...]:
+    """`--config` (repeatable, each may be an `os.pathsep` list), then `ROBOMP_CONFIG`,
+    then `./robomp.toml`, then `/config/robomp.toml`, then `/config/*/robomp.toml`.
 
-    `ROBOMP_CONFIG=""` disables the container default `/config/robomp.toml`.
+    `ROBOMP_CONFIG=""` disables the container defaults under `/config`.
     """
-    if explicit is not None:
-        return explicit
+    if explicit:
+        return tuple(path for entry in explicit for path in config_module.split_config_paths(str(entry)))
     raw = os.environ.get("ROBOMP_CONFIG")
     if raw is not None and raw.strip():
-        return Path(raw.strip()).expanduser()
+        return config_module.split_config_paths(raw)
     local = Path.cwd() / _DEFAULT_CONFIG_NAME
     if local.is_file():
-        return local
-    default = config_module.DEFAULT_CONFIG_PATH
-    return default if raw is None and default.is_file() else None
+        return (local,)
+    return config_module.default_config_paths() if raw is None else ()
 
 
-def _config_path() -> Path | None:
+def _config_paths() -> tuple[Path, ...]:
     obj = click.get_current_context().find_root().obj
-    return obj.get("config_path") if isinstance(obj, dict) else None
+    return obj.get("config_paths", ()) if isinstance(obj, dict) else ()
 
 
 def _settings_or_die() -> Settings:
     try:
-        return load_settings(_config_path())
+        return load_settings(*_config_paths())
     except Exception as exc:
         click.echo(f"configuration error: {exc}", err=True)
         sys.exit(2)
@@ -84,16 +84,19 @@ def _default_wait_timeout(cfg: Settings) -> float:
 @click.group()
 @click.option(
     "--config",
-    "config_path",
+    "config_paths",
     type=click.Path(path_type=Path, dir_okay=False),
-    default=None,
-    help="Path to robomp.toml (default: $ROBOMP_CONFIG, else ./robomp.toml, else /config/robomp.toml if present).",
+    multiple=True,
+    help=(
+        "robomp.toml manifest; repeat (or join with the path separator) to serve several manifests "
+        "(default: $ROBOMP_CONFIG, else ./robomp.toml, else /config/robomp.toml, else /config/*/robomp.toml)."
+    ),
 )
 @click.pass_context
-def main(ctx: click.Context, config_path: Path | None) -> None:
+def main(ctx: click.Context, config_paths: tuple[Path, ...]) -> None:
     """roboomp control surface."""
     ctx.ensure_object(dict)
-    ctx.obj["config_path"] = _resolve_config_path(config_path)
+    ctx.obj["config_paths"] = _resolve_config_paths(config_paths)
 
 
 @main.command()
@@ -623,23 +626,39 @@ def config_check(as_json: bool) -> None:
     Exits 0 when valid, 2 on errors. Missing gate/bootstrap executables are
     warnings only: they may exist inside the agent sandbox image.
     """
-    config_path = _config_path()
+    config_paths = _config_paths()
     errors: list[str] = []
     warnings: list[str] = []
-    file_cfg: FileConfig | None = None
+    file_cfgs: list[FileConfig] = []
+    manifests: ManifestSet | None = None
     cfg: Settings | None = None
 
-    if config_path is not None:
+    for config_path in config_paths:
         try:
-            file_cfg = load_file_config(config_path)
+            file_cfgs.append(load_file_config(config_path))
         except Exception as exc:
             errors.append(f"{config_path}: {exc}")
+    if file_cfgs and len(file_cfgs) == len(config_paths):
+        try:
+            manifests = ManifestSet(file_cfgs)
+        except Exception as exc:
+            errors.append(f"manifests: {exc}")
     try:
-        cfg = load_settings(config_path)
+        cfg = load_settings(*config_paths)
     except Exception as exc:
         errors.append(f"settings: {exc}")
 
-    summary: dict[str, Any] = {"config_path": str(config_path) if config_path is not None else None}
+    summary: dict[str, Any] = {"config_paths": [str(path) for path in config_paths]}
+    if manifests is not None:
+        summary["manifests"] = [
+            {
+                "path": str(manifest.source_path),
+                "lane": lane.name,
+                "capacity": lane.capacity,
+                "repos": sorted(lane.repos),
+            }
+            for manifest, lane in zip(manifests.manifests, manifests.lanes(), strict=True)
+        ]
     if cfg is not None:
         try:
             github_mode: str | None = cfg.resolved_github_mode
@@ -656,13 +675,13 @@ def config_check(as_json: bool) -> None:
         if cfg.prompts_dir is not None and not cfg.prompts_dir.is_dir():
             errors.append(f"prompts_dir {cfg.prompts_dir} does not exist")
 
-    _check_gateway(cfg.gateway if cfg is not None else file_cfg.gateway if file_cfg is not None else None, warnings)
+    _check_gateway(cfg.gateway if cfg is not None else manifests.gateway if manifests is not None else None, warnings)
 
     repos: set[str] = set()
     resolve: Callable[[str], RepoProfile] | None = None
-    if file_cfg is not None:
-        repos |= file_cfg.all_declared_repos()
-        resolve = file_cfg.resolve_repo
+    if manifests is not None:
+        repos |= manifests.all_declared_repos()
+        resolve = manifests.resolve_repo
     if cfg is not None:
         repos |= cfg.repo_allowlist
         resolve = cfg.for_repo  # runtime path: what `serve` will actually use
@@ -688,7 +707,13 @@ def config_check(as_json: bool) -> None:
     if as_json:
         click.echo(json.dumps(summary, indent=2, sort_keys=True))
     else:
-        click.echo(f"config: {summary['config_path'] or '(none; env only)'}")
+        click.echo(f"config: {', '.join(summary['config_paths']) or '(none; env only)'}")
+        for manifest_info in summary.get("manifests", ()):
+            capacity = manifest_info["capacity"] if manifest_info["capacity"] is not None else "shared"
+            click.echo(
+                f"lane {manifest_info['lane']}: capacity={capacity} "
+                f"repos={', '.join(manifest_info['repos']) or '(none)'}  ({manifest_info['path']})"
+            )
         if cfg is not None:
             click.echo(f"github mode: {summary['github_mode']}  forge: {cfg.forge_platform} {cfg.forge_web_url}")
         for repo, info in repo_summaries.items():

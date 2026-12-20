@@ -55,6 +55,9 @@ class WorkerPool:
             self._semaphore = asyncio.Semaphore(settings.max_concurrency)
         self._inflight: set[str] = set()
         self._inflight_lock = asyncio.Lock()
+        # Per-lane in-flight counts (lane name -> count) and the lane each claimed event holds.
+        self._lane_inflight: dict[str, int] = {}
+        self._event_lane: dict[str, str] = {}
         # Cancellation: workers register a stop hook via the contextvar helpers
         # in this module; the API surface fires them on demand. Plain dict/set
         # are GIL-safe for single-key ops, which is all we do.
@@ -198,6 +201,8 @@ class WorkerPool:
         log.info("dispatch loop online")
         try:
             while not self._stop.is_set():
+                # Clear before claiming so a wake() racing the claim is not lost.
+                self._wakeup.clear()
                 row = await self._claim_next_unique()
                 if self._stop.is_set():
                     if row is not None:
@@ -205,7 +210,6 @@ class WorkerPool:
                         await self._release(row)
                     break
                 if row is None:
-                    self._wakeup.clear()
                     try:
                         await asyncio.wait_for(self._wakeup.wait(), timeout=10.0)
                     except TimeoutError:
@@ -225,7 +229,7 @@ class WorkerPool:
         # The DB layer doesn't filter by issue_key; we peek then guard with a set.
         async with self._inflight_lock:
             # Naive but fine for v1 (small queue).
-            row = await asyncio.to_thread(self.db.claim_next_event)
+            row = await asyncio.to_thread(self.db.claim_next_event, exclude_repos=self._full_lane_repos())
             if row is None:
                 return None
             key = row.issue_key or row.delivery_id
@@ -236,12 +240,33 @@ class WorkerPool:
                 await asyncio.sleep(0.5)
                 return None
             self._inflight.add(key)
+            lane = self.settings.lane_for_repo(row.repo)
+            if lane is not None:
+                self._lane_inflight[lane.name] = self._lane_inflight.get(lane.name, 0) + 1
+                self._event_lane[row.delivery_id] = lane.name
         return row
+
+    def _full_lane_repos(self) -> frozenset[str]:
+        """Repos of every lane whose in-flight count has reached its capacity."""
+        repos: set[str] = set()
+        for lane in self.settings.lanes():
+            if lane.capacity is not None and self._lane_inflight.get(lane.name, 0) >= lane.capacity:
+                repos.update(lane.repos)
+        return frozenset(repos)
 
     async def _release(self, row: EventRow) -> None:
         key = row.issue_key or row.delivery_id
         async with self._inflight_lock:
             self._inflight.discard(key)
+            lane_name = self._event_lane.pop(row.delivery_id, None)
+            if lane_name is not None:
+                remaining = self._lane_inflight.get(lane_name, 0) - 1
+                if remaining > 0:
+                    self._lane_inflight[lane_name] = remaining
+                else:
+                    self._lane_inflight.pop(lane_name, None)
+        # Freed issue/lane capacity may unblock queued events.
+        self._wakeup.set()
 
     def _arm_cancel(self, delivery_id: str, hook: Callable[[], None]) -> None:
         """Worker-side: install the cancel hook.

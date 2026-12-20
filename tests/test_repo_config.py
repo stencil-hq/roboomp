@@ -13,10 +13,12 @@ from robomp.repo_config import (
     FileConfig,
     GateSpec,
     GatewayConfig,
+    ManifestSet,
     RepoProfile,
     ToolchainConfig,
     WorkspaceConfig,
     load_file_config,
+    load_manifests,
 )
 
 
@@ -568,3 +570,95 @@ def test_artifact_cache_build_on_miss_requires_command() -> None:
         build_on_miss=True,
     )
     assert spec.build_timeout == 1800.0
+
+
+def _manifest(tmp_path: Path, directory: str, text: str) -> FileConfig:
+    (tmp_path / directory).mkdir(exist_ok=True)
+    return load_file_config(_write(tmp_path / directory, text))
+
+
+def test_lane_name_from_name_key_or_directory(tmp_path: Path) -> None:
+    assert _manifest(tmp_path, "omp", "").lane_name == "omp"
+    assert _manifest(tmp_path, "x", 'name = "tern"\n').lane_name == "tern"
+    assert FileConfig().lane_name == "default"
+
+
+def test_manifest_set_aggregates_and_routes_repos(tmp_path: Path) -> None:
+    omp = _manifest(
+        tmp_path,
+        "omp",
+        '[agent]\nmodel = "omp/m"\n[workspace]\nshared_caches = [{ name = "uv", env = "UV_CACHE_DIR", path = "/c/uv" }]\n'
+        '[repos."can1357/oh-my-pi"]\nprofile = "builtin:rust-cargo"\n',
+    )
+    tern = _manifest(
+        tmp_path,
+        "tern",
+        '[agent]\nmodel = "tern/m"\n[workspace.home_files]\n".npmrc" = "x"\n[repos."stencil-hq/tern"]\n',
+    )
+    manifests = load_manifests([omp.source_path, tern.source_path])  # type: ignore[list-item]
+    assert manifests.config_dirs == (tmp_path / "omp", tmp_path / "tern")
+    assert manifests.configured_repos() == frozenset({"can1357/oh-my-pi", "stencil-hq/tern"})
+    assert manifests.owner("Stencil-HQ/Tern") is manifests.manifests[1]
+    assert manifests.owner("octo/unknown") is None
+    assert manifests.all_configured_models() == ("omp/m", "tern/m")
+    assert manifests.all_home_files() == {".npmrc": "x"}
+    assert "/c/uv" in manifests.all_shared_cache_paths()
+    assert len(manifests.all_toolchain_configs()) == 1  # rust toolchains from the omp repo only
+    assert manifests.resolve_repo("can1357/oh-my-pi").agent.model == "omp/m"
+    assert manifests.resolve_repo("stencil-hq/tern").agent.model == "tern/m"
+    assert manifests.resolve_repo("octo/unknown").agent.model == "omp/m"  # first manifest's defaults
+    # `[agent]` / `[bot]` stay global (not scoped into profiles) with a single manifest.
+    assert ManifestSet([omp]).resolve_repo("can1357/oh-my-pi").agent.model is None
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "message"),
+    [
+        ('[repos."octo/a"]\n', '[repos."Octo/A"]\n', r"repo 'octo/a' is declared in both manifests"),
+        ('[repos."octo/a"]\n', '[github]\nrepo_allowlist = ["octo/a"]\n', r"repo 'octo/a' is declared in both"),
+        ("[server]\nbind_port = 1\n", "[server]\nbind_port = 2\n", r"different values for \[server\]\.bind_port"),
+        ('[agent]\nomp_command = "a"\n', '[agent]\nomp_command = "b"\n', r"\[agent\]\.omp_command"),
+        (
+            '[gateway]\ntype = "omp-gateway"\nurl = "https://a"\n',
+            '[gateway]\ntype = "omp-gateway"\nurl = "https://b"\n',
+            r"configure different \[gateway\]",
+        ),
+        (
+            '[workspace.home_files]\n".npmrc" = "a"\n',
+            '[workspace.home_files]\n".npmrc" = "b"\n',
+            r"different content for workspace\.home_files '\.npmrc'",
+        ),
+        ("[runtime]\nmax_concurrency = 0\n", "", r"max_concurrency must be >= 1"),
+    ],
+)
+def test_manifest_set_rejects_conflicts(tmp_path: Path, first: str, second: str, message: str) -> None:
+    paths = [_write(_mkdir(tmp_path / "one"), first), _write(_mkdir(tmp_path / "two"), second)]
+    with pytest.raises(ValueError, match=message) as excinfo:
+        load_manifests(paths)
+    assert "'one'" in str(excinfo.value) and str(paths[0]) in str(excinfo.value)
+
+
+def test_manifest_set_rejects_duplicate_lane_names(tmp_path: Path) -> None:
+    paths = [_write(_mkdir(tmp_path / "one"), 'name = "lane"\n'), _write(_mkdir(tmp_path / "two"), 'name = "lane"\n')]
+    with pytest.raises(ValueError, match=r"share lane name 'lane'"):
+        load_manifests(paths)
+
+
+def test_manifest_set_allows_matching_shared_globals(tmp_path: Path) -> None:
+    shared = '[server]\nbind_port = 9\n[gateway]\ntype = "omp-gateway"\nurl = "https://gw"\n'
+    manifests = load_manifests(
+        [
+            _write(_mkdir(tmp_path / "one"), shared + '[runtime]\nmax_concurrency = 1\n[agent]\nmodel = "a"\n'),
+            _write(_mkdir(tmp_path / "two"), shared + '[runtime]\nmax_concurrency = 2\n[agent]\nmodel = "b"\n'),
+        ]
+    )
+    assert manifests.flat_env_defaults()["bind_port"] == 9
+    assert "model" not in manifests.flat_env_defaults()
+    assert "max_concurrency" not in manifests.flat_env_defaults()
+    assert manifests.gateway is not None and manifests.gateway.url == "https://gw"
+    assert [(lane.name, lane.capacity) for lane in manifests.lanes()] == [("one", 1), ("two", 2)]
+
+
+def _mkdir(path: Path) -> Path:
+    path.mkdir(parents=True)
+    return path

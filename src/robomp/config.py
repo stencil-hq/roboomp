@@ -4,46 +4,52 @@ Precedence (highest first): explicit init kwargs > process env > `.env` >
 `robomp.toml` global tables > field defaults. `load_settings()` is the
 entrypoint that reads `robomp.toml`; a bare `Settings()` is env-only.
 
-`robomp.toml` is located via an explicit path, else `ROBOMP_CONFIG` (env /
-`.env`; set it blank to disable discovery), else `/config/robomp.toml` when
-that file exists.
+The `robomp.toml` manifests are located via explicit paths, else
+`ROBOMP_CONFIG` (env / `.env`; an `os.pathsep`-separated list, blank disables
+discovery), else `/config/robomp.toml` when that file exists, else every
+`/config/*/robomp.toml` (sorted). Several manifests form one `ManifestSet`
+served by this deployment, one dispatch lane each.
 """
 
 from __future__ import annotations
 
+import os
 import random
 from collections.abc import Iterable
 from contextvars import ContextVar
 from functools import cache
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import Field, PrivateAttr, SecretStr, field_validator, model_validator
 from pydantic.fields import FieldInfo
-from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, PydanticBaseSettingsSource, SettingsConfigDict
 
 from robomp.repo_config import (
     ArtifactCacheSpec,
     FileConfig,
     GatewayConfig,
+    Lane,
+    ManifestSet,
     PolicyOverrides,
     PrReviewConfig,
     ReleaseConfig,
     RepoProfile,
-    load_file_config,
+    load_manifests,
 )
 
 ThinkingLevel = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 GitHubMode = Literal["auto", "proxy", "direct"]
 ForgePlatform = Literal["github", "forgejo"]
 
-# `robomp.toml` being applied by the in-flight `load_settings()` call; read by
-# `_TomlDefaultsSource` (sources are built per instantiation with no hook to
-# pass state through `Settings()`).
-_LOADING_FILE_CONFIG: ContextVar[FileConfig | None] = ContextVar("robomp_loading_file_config", default=None)
-_EMPTY_FILE_CONFIG = FileConfig()
+# Manifests being applied by the in-flight `load_settings()` call; read by
+# `_TomlDefaultsSource` and attached by `Settings` (sources are built per
+# instantiation with no hook to pass state through `Settings()`).
+_LOADING_MANIFESTS: ContextVar[ManifestSet | None] = ContextVar("robomp_loading_manifests", default=None)
+_EMPTY_MANIFESTS = ManifestSet((FileConfig(),))
 
-# Auto-discovered `robomp.toml` when neither a path nor `ROBOMP_CONFIG` is given.
+# Auto-discovered `robomp.toml` when neither a path nor `ROBOMP_CONFIG` is
+# given; when absent, every `<its dir>/*/<its name>` is discovered instead.
 DEFAULT_CONFIG_PATH = Path("/config/robomp.toml")
 
 # `robomp.toml` keys (as `Settings` field names) the gh-proxy process honours.
@@ -87,6 +93,31 @@ def _parse_model_pool(value: str | None) -> tuple[str, ...]:
     return tuple(piece.strip() for piece in (value or "").split(",") if piece.strip())
 
 
+def split_config_paths(value: str) -> tuple[Path, ...]:
+    """`os.pathsep`-separated manifest list -> paths (blank entries dropped)."""
+    return tuple(Path(piece.strip()).expanduser() for piece in value.split(os.pathsep) if piece.strip())
+
+
+def default_config_paths() -> tuple[Path, ...]:
+    """`DEFAULT_CONFIG_PATH` when it is a file, else every `<its dir>/*/<its name>`, sorted."""
+    if DEFAULT_CONFIG_PATH.is_file():
+        return (DEFAULT_CONFIG_PATH,)
+    root = DEFAULT_CONFIG_PATH.parent
+    if not root.is_dir():
+        return ()
+    return tuple(sorted(path for path in root.glob(f"*/{DEFAULT_CONFIG_PATH.name}") if path.is_file()))
+
+
+def _coerce_config_paths(value: object) -> object:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        return split_config_paths(value)
+    if isinstance(value, Path):
+        return (value,)
+    return value
+
+
 def _normalize_forge_url(value: str) -> str:
     cleaned = value.strip().rstrip("/")
     if not cleaned.startswith(("http://", "https://")):
@@ -109,13 +140,13 @@ class _TomlDefaultsSource(PydanticBaseSettingsSource):
         return None, field_name, False
 
     def __call__(self) -> dict[str, Any]:
-        file_config = _LOADING_FILE_CONFIG.get()
-        if file_config is None:
+        manifests = _LOADING_MANIFESTS.get()
+        if manifests is None:
             return {}
         fields = self.settings_cls.model_fields
         return {
             (fields[name].alias or name): value
-            for name, value in file_config.flat_env_defaults().items()
+            for name, value in manifests.flat_env_defaults().items()
             if self._only is None or name in self._only
         }
 
@@ -134,12 +165,12 @@ class Settings(BaseSettings):
         case_sensitive=False,
     )
 
-    # Parsed `robomp.toml`, attached by `load_settings()`. None for env-only
-    # deployments and `model_construct` instances.
-    _file_config: FileConfig | None = PrivateAttr(default=None)
+    # Parsed `robomp.toml` manifests, attached while `load_settings()` builds
+    # the instance. None for env-only deployments.
+    _manifests: ManifestSet | None = PrivateAttr(default=None)
 
-    # Path of the `robomp.toml` in effect (informational once loaded).
-    config_file: Path | None = Field(None, alias="ROBOMP_CONFIG")
+    # Paths of the `robomp.toml` manifests in effect (informational once loaded).
+    config_files: Annotated[tuple[Path, ...], NoDecode] = Field((), alias="ROBOMP_CONFIG")
 
     # GitHub / forge access. `auto` picks gh-proxy when ROBOMP_GH_PROXY_URL is
     # set and direct PAT otherwise; `proxy` / `direct` pin the mode and reject
@@ -318,10 +349,32 @@ class Settings(BaseSettings):
     ) -> tuple[PydanticBaseSettingsSource, ...]:
         return (init_settings, env_settings, dotenv_settings, file_secret_settings, _TomlDefaultsSource(settings_cls))
 
-    @field_validator("config_file", "prompts_dir", "agent_home_dir", mode="before")
+    @field_validator("config_files", mode="before")
+    @classmethod
+    def _split_config_files(cls, value: object) -> object:
+        return _coerce_config_paths(value)
+
+    @field_validator("prompts_dir", "agent_home_dir", mode="before")
     @classmethod
     def _blank_path_unset(cls, value: object) -> object:
         return _blank_to_none(value)
+
+    @model_validator(mode="after")
+    def _attach_manifests(self) -> Settings:
+        """Attach the manifests being loaded and check lane capacities fit the slot pool."""
+        manifests = _LOADING_MANIFESTS.get()
+        if manifests is None:
+            return self
+        self._manifests = manifests
+        capped = [(lane.name, lane.capacity) for lane in manifests.lanes() if lane.capacity is not None]
+        total = sum(capacity for _, capacity in capped)
+        if total > self.max_concurrency:
+            detail = ", ".join(f"{name}={capacity}" for name, capacity in capped)
+            raise ValueError(
+                f"lane capacities ({detail}) sum to {total}, above the slot pool size "
+                f"ROBOMP_MAX_CONCURRENCY={self.max_concurrency}"
+            )
+        return self
 
     @field_validator("forge_api_url", "forge_web_url", mode="after")
     @classmethod
@@ -453,21 +506,32 @@ class Settings(BaseSettings):
         """`ROBOMP_REPO_ALLOWLIST` plus every enabled `[repos]` key of `robomp.toml`;
         repos declared with `enabled = false` are excluded."""
         items = {piece.strip().lower() for piece in self.repo_allowlist_raw.split(",")}
-        if self._file_config is not None:
-            enabled = self._file_config.configured_repos()
+        if self._manifests is not None:
+            enabled = self._manifests.configured_repos()
             items |= enabled
-            items -= self._file_config.all_declared_repos() - enabled
+            items -= self._manifests.all_declared_repos() - enabled
         return frozenset(item for item in items if item)
 
     @property
-    def file_config(self) -> FileConfig | None:
-        """Parsed `robomp.toml` (None for env-only deployments)."""
-        return self._file_config
+    def manifests(self) -> ManifestSet | None:
+        """Parsed `robomp.toml` manifests (None for env-only deployments)."""
+        return self._manifests
+
+    def lanes(self) -> tuple[Lane, ...]:
+        """One dispatch lane per manifest (empty for env-only deployments)."""
+        return () if self._manifests is None else self._manifests.lanes()
+
+    def lane_for_repo(self, repo: str | None) -> Lane | None:
+        """The lane owning `repo`; None for unowned repos (they share the global pool)."""
+        if repo is None:
+            return None
+        key = repo.strip().lower()
+        return next((lane for lane in self.lanes() if key in lane.repos), None)
 
     @property
     def gateway(self) -> GatewayConfig | None:
-        """`[gateway]` of `robomp.toml`, if configured."""
-        return None if self._file_config is None else self._file_config.gateway
+        """`[gateway]` of the manifests, if configured."""
+        return None if self._manifests is None else self._manifests.gateway
 
     def maintainers_for_repo(self, repo: str) -> frozenset[str]:
         """Profile / repo `maintainers` override, else the global maintainer logins."""
@@ -505,8 +569,8 @@ class Settings(BaseSettings):
         defaults but below the repo's own table and its profile.
         `ROBOMP_PROMPTS_DIR` is the lowest-precedence prompts dir.
         """
-        file_config = self._file_config or _EMPTY_FILE_CONFIG
-        profile = file_config.resolve_repo(repo, env_overrides=self._env_policy_overrides())
+        manifests = self._manifests or _EMPTY_MANIFESTS
+        profile = manifests.resolve_repo(repo, env_overrides=self._env_policy_overrides())
         if self.prompts_dir is not None and self.prompts_dir not in profile.prompts_dirs:
             profile = profile.model_copy(update={"prompts_dirs": (*profile.prompts_dirs, self.prompts_dir)})
         return profile
@@ -514,14 +578,14 @@ class Settings(BaseSettings):
     def all_artifact_cache_specs(self) -> tuple[ArtifactCacheSpec, ...]:
         """Every configured artifact cache, unique by name (first declaration wins).
 
-        Order: top-level `robomp.toml` defaults, then profiles, then each
+        Order: per manifest, its top-level defaults then profiles; then each
         allowlisted repo's resolved policy.
         """
         specs: dict[str, ArtifactCacheSpec] = {}
         layers: list[tuple[ArtifactCacheSpec, ...]] = []
-        if self._file_config is not None:
-            layers.append(self._file_config.resolve_repo("_default").artifact_caches)
-            layers.extend(profile.artifact_caches or () for profile in self._file_config.profiles.values())
+        for manifest in () if self._manifests is None else self._manifests.manifests:
+            layers.append(manifest.resolve_repo("_default").artifact_caches)
+            layers.extend(profile.artifact_caches or () for profile in manifest.profiles.values())
         layers.extend(self.for_repo(repo).artifact_caches for repo in sorted(self.repo_allowlist))
         for caches in layers:
             for spec in caches:
@@ -535,7 +599,7 @@ class Settings(BaseSettings):
         with it, only fields set explicitly (env / `.env` / init) are, so
         unset env defaults never mask TOML values.
         """
-        bridge_all = self._file_config is None
+        bridge_all = self._manifests is None
         explicit = self.model_fields_set
 
         def wants(name: str) -> bool:
@@ -641,7 +705,7 @@ class Settings(BaseSettings):
 
 
 class _ConfigLocator(BaseSettings):
-    """Reads only `ROBOMP_CONFIG` (env / `.env`) to find `robomp.toml`."""
+    """Reads only `ROBOMP_CONFIG` (env / `.env`) to find the `robomp.toml` manifests."""
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -650,39 +714,37 @@ class _ConfigLocator(BaseSettings):
         case_sensitive=False,
     )
 
-    config_file: Path | None = Field(None, alias="ROBOMP_CONFIG")
+    config_files: Annotated[tuple[Path, ...], NoDecode] = Field((), alias="ROBOMP_CONFIG")
 
-    @field_validator("config_file", mode="before")
+    @field_validator("config_files", mode="before")
     @classmethod
-    def _blank_unset(cls, value: object) -> object:
-        return _blank_to_none(value)
+    def _split(cls, value: object) -> object:
+        return _coerce_config_paths(value)
 
 
-def _discover_config_path(config_path: Path | None) -> Path | None:
-    """`config_path`, else `ROBOMP_CONFIG` (env / `.env`; blank disables
-    discovery), else `DEFAULT_CONFIG_PATH` when it is a file."""
-    if config_path is not None:
-        return Path(config_path).expanduser()
+def _discover_config_paths(config_paths: tuple[Path, ...]) -> tuple[Path, ...]:
+    """`config_paths`, else `ROBOMP_CONFIG` (env / `.env`; blank disables
+    discovery), else `default_config_paths()`."""
+    if config_paths:
+        return tuple(Path(path).expanduser() for path in config_paths)
     locator = _ConfigLocator()
-    if "config_file" in locator.model_fields_set:
-        return None if locator.config_file is None else locator.config_file.expanduser()
-    return DEFAULT_CONFIG_PATH if DEFAULT_CONFIG_PATH.is_file() else None
+    if "config_files" in locator.model_fields_set:
+        return locator.config_files
+    return default_config_paths()
 
 
-def load_settings(config_path: Path | None = None) -> Settings:
-    """Build `Settings`, layering the discovered `robomp.toml` underneath env /
-    `.env` and attaching the parsed file."""
-    path = _discover_config_path(config_path)
-    if path is None:
+def load_settings(*config_paths: Path) -> Settings:
+    """Build `Settings`, layering the discovered `robomp.toml` manifests underneath
+    env / `.env` and attaching them."""
+    paths = _discover_config_paths(config_paths)
+    if not paths:
         return Settings()  # type: ignore[call-arg]
-    file_config = load_file_config(path)
-    token = _LOADING_FILE_CONFIG.set(file_config)
+    token = _LOADING_MANIFESTS.set(load_manifests(paths))
     try:
         settings = Settings()  # type: ignore[call-arg]
     finally:
-        _LOADING_FILE_CONFIG.reset(token)
-    settings._file_config = file_config
-    settings.config_file = path
+        _LOADING_MANIFESTS.reset(token)
+    settings.config_files = paths
     return settings
 
 
@@ -761,7 +823,7 @@ class _ProxyEnvLoader(BaseSettings):
         return value
 
 
-def load_proxy_settings(config_path: Path | None = None) -> Settings:
+def load_proxy_settings(*config_paths: Path) -> Settings:
     """Build a `Settings` instance suitable for the gh-proxy process.
 
     Only the env vars the proxy actually consumes are required; the
@@ -770,18 +832,19 @@ def load_proxy_settings(config_path: Path | None = None) -> Settings:
     `Settings()` cross-field validator (which presumes orchestrator
     semantics) by routing through `model_construct`.
 
-    The shared `robomp.toml` (discovered like `load_settings`) supplies the
-    `[github]` forge / proxy keys and the repo allowlist underneath env.
+    The shared `robomp.toml` manifests (discovered like `load_settings`)
+    supply the `[github]` forge / proxy keys and the union of their repo
+    allowlists underneath env.
     """
-    path = _discover_config_path(config_path)
-    file_config = None if path is None else load_file_config(path)
-    token = _LOADING_FILE_CONFIG.set(file_config)
+    paths = _discover_config_paths(config_paths)
+    manifests = load_manifests(paths) if paths else None
+    token = _LOADING_MANIFESTS.set(manifests)
     try:
         loader = _ProxyEnvLoader()  # type: ignore[call-arg]
     finally:
-        _LOADING_FILE_CONFIG.reset(token)
+        _LOADING_MANIFESTS.reset(token)
     settings = Settings.model_construct(
-        config_file=path,
+        config_files=paths,
         repo_allowlist_raw=loader.repo_allowlist_raw,
         github_token=loader.github_token,
         github_webhook_secret=SecretStr(""),
@@ -799,5 +862,5 @@ def load_proxy_settings(config_path: Path | None = None) -> Settings:
         forge_api_url=loader.forge_api_url,
         forge_web_url=loader.forge_web_url,
     )
-    settings._file_config = file_config
+    settings._manifests = manifests
     return settings
