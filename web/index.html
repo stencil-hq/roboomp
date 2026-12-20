@@ -3,18 +3,17 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="color-scheme" content="light dark" />
-    <meta name="theme-color" content="#07090c" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#000000" />
     <title>roboomp</title>
     <link
       rel="icon"
-      href="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><circle cx='32' cy='32' r='28' fill='%23ed4abf'/><circle cx='32' cy='32' r='12' fill='%23ffffff'/></svg>"
+      href="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='%23ffb224'/><stop offset='1' stop-color='%23ff5d3a'/></linearGradient></defs><circle cx='12' cy='12' r='9.25' fill='none' stroke='url(%23g)' stroke-width='2.5'/><circle cx='12' cy='12' r='4' fill='url(%23g)'/><circle cx='19.2' cy='5.2' r='2.2' fill='%23ff5d3a'/></svg>"
     />
   </head>
   <body>
     <div id="app"></div>
     <script id="robomp-config" type="application/json">__ROBOMP_CONFIG__</script>
-    <script>(function(){try{var s=localStorage.getItem("omp-robomp-theme");var sys=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";var t=(s==="light"||s==="dark")?s:sys;document.documentElement.dataset.theme=t;document.documentElement.style.colorScheme=t;}catch(e){}})();</script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

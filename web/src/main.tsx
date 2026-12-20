@@ -1,16 +1,10 @@
 import { render } from "solid-js/web";
-
-import { App } from "./App";
-import { CONFIG } from "./config";
-import "./styles/index.css";
+import { INJECTED } from "./api/config";
+import { App } from "./app/App";
+import "./ui/styles.css";
 
 const root = document.getElementById("app");
-if (!root) {
-  throw new Error("roboomp dashboard: #app mount node missing");
-}
+if (!root) throw new Error("roboomp console: #app mount node missing");
 
-if (CONFIG.brandName) {
-  document.title = CONFIG.brandName;
-}
-
+document.title = INJECTED.brandName;
 render(() => <App />, root);

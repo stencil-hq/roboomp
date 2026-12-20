@@ -1,0 +1,336 @@
+/* Foundation: fonts, page defaults, focus, selection, typography utilities and
+   the shared material (gradient hairline, spotlight glow, glass, arrival,
+   sticky sub-bar). Page defaults use :where() so component rules win. */
+
+@font-face {
+  font-display: swap;
+  font-family: "Geist";
+  font-style: normal;
+  font-weight: 100 900;
+  src: url("geist/fonts/geist-sans/Geist-Variable.woff2") format("woff2");
+}
+
+@font-face {
+  font-display: swap;
+  font-family: "Geist Mono";
+  font-style: normal;
+  font-weight: 100 900;
+  src: url("geist/fonts/geist-mono/GeistMono-Variable.woff2") format("woff2");
+}
+
+:where(*, *::before, *::after) {
+  box-sizing: border-box;
+}
+
+:where(html) {
+  background: var(--rb-bg);
+  color-scheme: dark;
+  scrollbar-color: #26262a transparent;
+}
+
+:where(body) {
+  -moz-osx-font-smoothing: grayscale;
+  -webkit-font-smoothing: antialiased;
+  background: var(--rb-bg);
+  color: var(--rb-text-secondary);
+  font-family: var(--rb-font-sans);
+  font-size: var(--rb-text-ui);
+  font-weight: 400;
+  letter-spacing: -0.003em;
+  line-height: 1.5;
+  margin: 0;
+}
+
+:where(a) {
+  color: inherit;
+  text-decoration: none;
+}
+
+:where(button, input, select, textarea) {
+  font: inherit;
+  letter-spacing: inherit;
+}
+
+:where(h1, h2, h3, h4, p) {
+  margin: 0;
+}
+
+::selection {
+  background: var(--rb-app-a-35);
+  color: #ffffff;
+}
+
+/* One accent ring + halo for every `.rb-*` control; components with a resting
+   ring merge it into their own box-shadow. */
+[class*="rb-"]:focus-visible {
+  box-shadow: var(--rb-focus-ring);
+  outline: none;
+}
+
+/* ─── Typography ─── */
+
+.rb-micro {
+  color: var(--rb-text-tertiary);
+  font-size: 12.5px;
+  font-weight: 500;
+  letter-spacing: 0;
+  line-height: 1.4;
+}
+
+.rb-eyebrow {
+  align-items: center;
+  color: var(--rb-text-tertiary);
+  display: inline-flex;
+  font-family: var(--rb-font-mono);
+  font-size: 12.5px;
+  font-weight: 500;
+  gap: 8px;
+  letter-spacing: 0;
+  line-height: 1.4;
+  text-transform: lowercase;
+}
+
+.rb-machine {
+  font-family: var(--rb-font-mono);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 400;
+  letter-spacing: 0;
+  line-height: 20px;
+}
+
+.rb-title-lg,
+.rb-title-xl,
+.rb-title-2xl {
+  color: var(--rb-text-primary);
+  font-weight: 600;
+  margin: 0;
+}
+
+.rb-title-lg {
+  font-size: 15px;
+  letter-spacing: -0.012em;
+  line-height: 1.3;
+}
+
+.rb-title-xl {
+  font-size: 28px;
+  letter-spacing: var(--rb-tracking-xl);
+  line-height: 1.15;
+}
+
+.rb-title-2xl {
+  font-size: 34px;
+  letter-spacing: var(--rb-tracking-2xl);
+  line-height: 1.1;
+}
+
+.rb-lede {
+  color: var(--rb-text-secondary);
+  font-size: 17px;
+  letter-spacing: -0.01em;
+  line-height: 1.55;
+  text-wrap: pretty;
+}
+
+.rb-gradient-text {
+  -webkit-background-clip: text;
+  background-clip: text;
+  background-image: var(--rb-app-gradient);
+  color: transparent;
+}
+
+.rb-inline-code {
+  background: rgba(255, 255, 255, 0.06);
+  border-radius: 5px;
+  box-shadow: inset 0 0 0 1px var(--rb-border-subtle);
+  color: var(--rb-text-primary);
+  font-family: var(--rb-font-mono);
+  font-size: 0.875em;
+  padding: 2px 6px;
+}
+
+.rb-link {
+  color: var(--rb-text-primary);
+  text-decoration: underline;
+  text-decoration-color: var(--rb-border-heavy);
+  text-underline-offset: 3px;
+  transition: text-decoration-color var(--rb-dur-hover) var(--rb-ease);
+}
+
+.rb-link:hover {
+  text-decoration-color: var(--rb-app-a);
+}
+
+.rb-truncate {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rb-sr-only {
+  border: 0;
+  clip: rect(0 0 0 0);
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  padding: 0;
+  position: absolute;
+  white-space: nowrap;
+  width: 1px;
+}
+
+.rb-press {
+  transition: transform var(--rb-dur-press) var(--rb-ease-out);
+}
+
+.rb-press:active {
+  transform: scale(0.97);
+}
+
+/* ─── Material ─── */
+
+/* Gradient hairline: 1px top-lit white border on ::after through an XOR mask,
+   plus a 240px app-tinted highlight under the pointer (spotlight.ts). */
+.rb-gb {
+  position: relative;
+}
+
+.rb-gb::after {
+  --rb-mx: inherit;
+  --rb-my: inherit;
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  background:
+    radial-gradient(240px circle at var(--rb-mx, -999px) var(--rb-my, -999px), color-mix(in oklab, var(--rb-app-a) 75%, transparent), transparent 70%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.15), rgba(255, 255, 255, 0.055) 36%, rgba(255, 255, 255, 0.07));
+  border-radius: inherit;
+  content: "";
+  inset: 0;
+  mask:
+    linear-gradient(#000 0 0) content-box exclude,
+    linear-gradient(#000 0 0);
+  padding: 1px;
+  pointer-events: none;
+  position: absolute;
+  z-index: 3;
+}
+
+/* Soft 420px pointer glow on hover. */
+.rb-spot {
+  isolation: isolate;
+  position: relative;
+}
+
+.rb-spot::before {
+  --rb-mx: inherit;
+  --rb-my: inherit;
+  background: radial-gradient(420px circle at var(--rb-mx, -999px) var(--rb-my, -999px), color-mix(in oklab, var(--rb-app-a) 9%, transparent), transparent 45%);
+  border-radius: inherit;
+  content: "";
+  inset: 0;
+  opacity: 0;
+  pointer-events: none;
+  position: absolute;
+  transition: opacity 0.35s var(--rb-ease);
+  z-index: -1;
+}
+
+.rb-spot:hover::before {
+  opacity: 1;
+}
+
+.rb-glass {
+  -webkit-backdrop-filter: var(--rb-blur);
+  backdrop-filter: var(--rb-blur);
+  background: var(--rb-glass);
+}
+
+/* Arrival: `--i` orders the cascade (static `.rb-stagger-N`, or a computed
+   `style={{ "--i": index }}` on list rows). */
+.rb-rise {
+  animation: rb-rise 0.7s var(--rb-ease-out) both;
+  animation-delay: calc(var(--i, 0) * var(--rb-stagger) + 40ms);
+}
+
+.rb-stagger-0 { --i: 0; }
+.rb-stagger-1 { --i: 1; }
+.rb-stagger-2 { --i: 2; }
+.rb-stagger-3 { --i: 3; }
+.rb-stagger-4 { --i: 4; }
+.rb-stagger-5 { --i: 5; }
+.rb-stagger-6 { --i: 6; }
+.rb-stagger-7 { --i: 7; }
+.rb-stagger-8 { --i: 8; }
+
+@keyframes rb-rise {
+  from {
+    filter: blur(4px);
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    filter: none;
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.rb-stop-a {
+  stop-color: var(--rb-app-a);
+}
+
+.rb-stop-b {
+  stop-color: var(--rb-app-b);
+}
+
+/* Sticky frosted sub-bar docking under the topbar. Must sit in the panel's
+   flow: no `overflow: auto | hidden` ancestor (`clip` is fine). */
+.rb-sticky-bar {
+  -webkit-backdrop-filter: blur(16px) saturate(180%);
+  backdrop-filter: blur(16px) saturate(180%);
+  background: rgba(10, 10, 10, 0.72);
+  border-bottom: 1px solid var(--rb-border-subtle);
+  padding: 0 24px;
+  position: sticky;
+  top: var(--rb-topbar-h);
+  z-index: 30;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rb-rise {
+    animation: none;
+  }
+
+  .rb-spot::before,
+  .rb-press,
+  .rb-link {
+    transition: none;
+  }
+
+  .rb-press:active {
+    transform: none;
+  }
+}
+
+/* ─── Icons ─── */
+
+.rb-icon {
+  fill: none;
+  flex: none;
+  height: 16px;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.6;
+  width: 16px;
+}
+
+.rb-icon--s12 { height: 12px; width: 12px; }
+.rb-icon--s14 { height: 14px; width: 14px; }
+.rb-icon--s18 { height: 18px; width: 18px; }
+.rb-icon--s20 { height: 20px; width: 20px; }
+.rb-icon--s24 { height: 24px; width: 24px; }

@@ -1,0 +1,186 @@
+/* Backlog sweep flow (shared by the Queue modal and the repo Backlog tab). */
+
+.bk {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+
+.bk-bar {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  justify-content: space-between;
+}
+
+.bk-lede {
+  color: var(--rb-text-secondary);
+  flex: 1 1 320px;
+  font-size: var(--rb-text-sm);
+  line-height: 1.5;
+  margin: 0;
+  max-width: 68ch;
+}
+
+.bk-repo {
+  color: var(--rb-text-primary);
+}
+
+.bk-busy {
+  align-items: center;
+  color: var(--rb-text-secondary);
+  display: flex;
+  flex-wrap: wrap;
+  font-size: var(--rb-text-sm);
+  gap: 10px;
+}
+
+.bk-busy-hint {
+  margin-left: auto;
+}
+
+.bk-table {
+  border-radius: var(--rb-radius-card);
+  box-shadow: inset 0 0 0 1px var(--rb-border-subtle);
+  min-width: 0;
+}
+
+.bk-groups {
+  border-bottom: 1px solid var(--rb-border-subtle);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 12px;
+}
+
+.bk-group-chip {
+  align-items: center;
+  background: rgba(255, 255, 255, 0.03);
+  border: 0;
+  border-radius: var(--rb-radius-pill);
+  box-shadow: inset 0 0 0 1px var(--rb-border-default);
+  color: var(--rb-text-secondary);
+  cursor: pointer;
+  display: inline-flex;
+  font: inherit;
+  font-size: 12.5px;
+  gap: 8px;
+  height: 26px;
+  max-width: 100%;
+  padding: 0 10px;
+  transition:
+    background-color var(--rb-dur-hover) var(--rb-ease),
+    color var(--rb-dur-hover) var(--rb-ease);
+}
+
+.bk-group-chip:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--rb-text-primary);
+}
+
+.bk-group-chip[aria-pressed="true"] {
+  background: rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 0 0 1px var(--rb-border-strong);
+  color: var(--rb-text-primary);
+}
+
+.bk-group-chip--queue[aria-pressed="true"] {
+  background: var(--rb-app-a-10);
+  box-shadow: inset 0 0 0 1px var(--rb-app-a-35);
+}
+
+.bk-group-chip-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bk-group-chip .rb-mono {
+  color: var(--rb-text-tertiary);
+  font-size: 12px;
+}
+
+.bk-group th {
+  background-color: rgba(255, 255, 255, 0.02);
+  height: 34px;
+  padding: 0 8px;
+}
+
+.bk-group-toggle {
+  align-items: center;
+  background: none;
+  border: 0;
+  border-radius: var(--rb-radius-chip);
+  color: var(--rb-text-secondary);
+  cursor: pointer;
+  display: inline-flex;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  gap: 6px;
+  height: 26px;
+  padding: 0 6px;
+}
+
+.bk-group-toggle:hover {
+  color: var(--rb-text-primary);
+}
+
+.bk-group-toggle .rb-table-group-count {
+  margin-left: 2px;
+}
+
+.bk-kind {
+  align-items: center;
+  color: var(--rb-text-secondary);
+  display: inline-flex;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.bk-title-cell {
+  max-width: 0;
+  width: 60%;
+}
+
+.bk-title {
+  color: var(--rb-text-primary);
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bk-outcome {
+  align-items: center;
+  display: inline-flex;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.bk-reason {
+  font-size: 12.5px;
+}
+
+.bk-actions {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  justify-content: flex-end;
+}
+
+.bk-actions--confirm {
+  background: var(--rb-app-a-10);
+  border-radius: var(--rb-radius-card);
+  box-shadow: inset 0 0 0 1px var(--rb-app-a-20);
+  padding: 10px 12px;
+}
+
+.bk-actions-note {
+  color: var(--rb-text-secondary);
+  flex: 1 1 240px;
+  font-size: var(--rb-text-sm);
+}

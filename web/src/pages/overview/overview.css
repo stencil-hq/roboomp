@@ -1,0 +1,204 @@
+/* Overview page. Scoped with an `ov-` prefix. */
+
+.ov-chart-empty {
+  font-size: 13px;
+  padding: 32px 0;
+  text-align: center;
+}
+
+/* ─── Running now ─── */
+
+.ov-running {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.ov-run {
+  align-items: start;
+  border-top: 1px solid var(--rb-border-subtle);
+  display: grid;
+  gap: 12px;
+  grid-template-columns: 8px minmax(0, 1fr) auto;
+  padding: 12px 16px;
+  transition: background-color 0.12s var(--rb-ease);
+}
+
+.ov-run:hover {
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.ov-run-dot {
+  margin-top: 6px;
+}
+
+.ov-run-main {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ov-run-head {
+  min-width: 0;
+}
+
+.ov-run-tail {
+  align-items: center;
+  border-radius: var(--rb-radius-chip);
+  color: var(--rb-text-tertiary);
+  display: flex;
+  font-family: var(--rb-font-mono);
+  font-size: 12px;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ov-run-tail:hover {
+  color: var(--rb-text-secondary);
+}
+
+.ov-run-tail > .rb-icon {
+  color: var(--rb-signal);
+  flex: none;
+}
+
+.ov-run-tail--error {
+  color: var(--rb-danger-800);
+}
+
+.ov-run-meta {
+  align-items: center;
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+}
+
+.ov-run-model {
+  color: var(--rb-text-tertiary);
+  font-size: 12px;
+  max-width: 18ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ov-run-elapsed {
+  color: var(--rb-text-primary);
+  font-size: 12.5px;
+  min-width: 6ch;
+  text-align: right;
+}
+
+@media (max-width: 640px) {
+  .ov-run {
+    grid-template-columns: 8px minmax(0, 1fr);
+  }
+
+  .ov-run-meta {
+    grid-column: 2;
+    justify-content: flex-start;
+  }
+}
+
+/* ─── Lanes ─── */
+
+.ov-lanes {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.ov-lane {
+  border-top: 1px solid var(--rb-border-subtle);
+  display: grid;
+  gap: 8px;
+  padding: 12px 16px 14px;
+}
+
+.ov-lane-head {
+  align-items: baseline;
+  display: flex;
+  font-size: 12.5px;
+  gap: 12px;
+  justify-content: space-between;
+}
+
+.ov-lane-name {
+  color: var(--rb-text-primary);
+  font-size: 13px;
+}
+
+.ov-lane-repos {
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Slot cells: square marks, live (purple) while busy. */
+.ov-slots {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ov-slot {
+  background-image: conic-gradient(rgba(255, 255, 255, 0.09) 90deg, transparent 90deg 180deg, rgba(255, 255, 255, 0.09) 180deg 270deg, transparent 270deg);
+  background-size: 2px 2px;
+  box-shadow: inset 0 0 0 1px var(--rb-border-default);
+  display: block;
+  height: 14px;
+  width: 14px;
+}
+
+.ov-slot--busy {
+  background: var(--rb-signal);
+  box-shadow: 0 0 10px -2px color-mix(in oklab, var(--rb-signal) 60%, transparent);
+}
+
+/* ─── Tables ─── */
+
+.ov-cell-target .rb-target-title {
+  max-width: 30ch;
+}
+
+.ov-error {
+  color: var(--rb-danger-800);
+  display: block;
+  font-size: 12px;
+  max-width: 38ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ov-handled {
+  align-items: flex-end;
+  display: inline-flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 56px;
+}
+
+.ov-handled > .rb-bar-cell {
+  height: 4px;
+}
+
+.ov-live-num {
+  color: var(--rb-signal-900);
+}
+
+.ov-fail-num {
+  color: var(--rb-danger-800);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ov-run {
+    transition: none;
+  }
+}
+
+.ov-chart {
+  padding: 0 16px 14px;
+}

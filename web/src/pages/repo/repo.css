@@ -1,0 +1,406 @@
+/* Repo detail page. Scoped with an `rd-` prefix. */
+
+.rd-title {
+  letter-spacing: -0.03em;
+  word-break: break-all;
+}
+
+.rd-lede {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 18px;
+}
+
+.rd-lede .rb-mono {
+  color: var(--rb-text-primary);
+  font-size: 12.5px;
+}
+
+.rd-fail {
+  color: var(--rb-danger-800);
+}
+
+.rd-bar {
+  align-items: center;
+  display: flex;
+  gap: 12px;
+  min-height: 48px;
+}
+
+.rd-bar ~ .rb-page {
+  --rb-table-sticky-top: calc(var(--rb-topbar-h) + 48px);
+}
+
+.rd-nowrap {
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+
+/* ─── Panels ─── */
+
+.rd-panel {
+  display: grid;
+  gap: 14px;
+}
+
+.rd-panel-head {
+  align-items: flex-end;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  justify-content: space-between;
+}
+
+.rd-panel-title {
+  color: var(--rb-text-primary);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.012em;
+  margin: 0;
+}
+
+.rd-panel-sub {
+  color: var(--rb-text-secondary);
+  font-size: 13px;
+  margin: 4px 0 0;
+  max-width: 76ch;
+}
+
+.rd-card-note {
+  padding: 0 16px 12px;
+}
+
+.rd-cell-target .rb-target-title {
+  max-width: 48ch;
+}
+
+.rd-actions {
+  justify-content: flex-end;
+}
+
+.rd-error {
+  color: var(--rb-danger-800);
+  display: block;
+  font-size: 12px;
+  max-width: 40ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rd-empty-p {
+  margin: 0 auto 12px;
+  max-width: 62ch;
+}
+
+.rd-empty-code {
+  margin: 0 auto;
+  max-width: 420px;
+  text-align: left;
+}
+
+/* ─── Items ─── */
+
+.rd-toolbar {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.rd-search {
+  flex: 1 1 220px;
+  max-width: 320px;
+}
+
+.rd-toolbar-meta {
+  font-size: 12.5px;
+  margin-left: auto;
+}
+
+.rd-num {
+  color: var(--rb-text-secondary);
+  font-family: var(--rb-font-mono);
+  font-size: 13px;
+}
+
+.rd-num:hover {
+  color: var(--rb-text-primary);
+  text-decoration: underline;
+  text-decoration-color: var(--rb-border-heavy);
+  text-underline-offset: 3px;
+}
+
+.rd-kind {
+  padding-left: 0;
+  padding-right: 0;
+  width: 20px;
+}
+
+.rd-kind > span {
+  color: var(--rb-success-900);
+  display: inline-flex;
+}
+
+.rd-kind > .rd-kind--pr {
+  color: var(--rb-text-secondary);
+}
+
+.rd-kind > .rd-kind--closed {
+  color: var(--rb-text-disabled);
+}
+
+.rd-title-cell {
+  max-width: 0;
+  width: 100%;
+}
+
+.rd-title-line {
+  align-items: center;
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+}
+
+.rd-item-title {
+  color: var(--rb-text-primary);
+  flex: 0 1 auto;
+  min-width: 8ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rd-label {
+  font-size: 11.5px;
+  height: 20px;
+  max-width: 18ch;
+  overflow: hidden;
+  padding: 0 6px;
+  text-overflow: ellipsis;
+}
+
+.rd-author {
+  color: var(--rb-text-secondary);
+  max-width: 16ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rd-run {
+  border-radius: var(--rb-radius-chip);
+  white-space: nowrap;
+}
+
+.rd-run:hover {
+  text-decoration: underline;
+  text-decoration-color: var(--rb-border-heavy);
+  text-underline-offset: 3px;
+}
+
+@media (max-width: 900px) {
+  .rd-items th:nth-child(4),
+  .rd-items td:nth-child(4) {
+    display: none;
+  }
+
+  .rd-label {
+    display: none;
+  }
+
+  .rd-toolbar-meta {
+    margin-left: 0;
+    width: 100%;
+  }
+}
+
+/* ─── Config ─── */
+
+.rd-manifest {
+  align-items: center;
+  display: grid;
+  gap: 10px 16px;
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.rd-manifest-main {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.rd-manifest-path {
+  color: var(--rb-text-primary);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.rd-manifest-note {
+  font-size: 12.5px;
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
+.rd-config-grid {
+  align-items: start;
+  display: grid;
+  gap: 20px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+@media (max-width: 1100px) {
+  .rd-config-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.rd-section-body {
+  display: grid;
+  gap: 14px;
+  padding: 0 16px 16px;
+}
+
+.rd-section-pad {
+  border-top: 1px solid var(--rb-border-subtle);
+  padding: 14px 16px 16px;
+}
+
+.rd-subhead {
+  border-top: 1px solid var(--rb-border-subtle);
+  margin: 0;
+  padding: 12px 16px 8px;
+}
+
+.rd-kv {
+  display: grid;
+  gap: 12px 20px;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  margin: 0;
+}
+
+.rd-kv--wide {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.rd-kv > div {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.rd-kv--wide > div {
+  align-items: baseline;
+  grid-template-columns: 160px minmax(0, 1fr);
+}
+
+.rd-kv dt {
+  color: var(--rb-text-tertiary);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.rd-kv dd {
+  color: var(--rb-text-primary);
+  font-family: var(--rb-font-mono);
+  font-size: 13px;
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 640px) {
+  .rd-kv--wide > div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.rd-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.rd-inherited {
+  color: var(--rb-text-tertiary);
+  font-family: var(--rb-font-sans);
+  font-style: italic;
+}
+
+.rd-none {
+  font-size: 13px;
+  margin: 0;
+  padding: 4px 16px 14px;
+}
+
+.rd-def {
+  align-items: center;
+  display: inline-flex;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.rd-cmd-cell {
+  max-width: 420px;
+}
+
+.rd-cmd {
+  color: var(--rb-text-primary);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.rd-when {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+}
+
+.rd-cond {
+  font-family: var(--rb-font-mono);
+  font-size: 12px;
+}
+
+.rd-layers {
+  counter-reset: layer;
+  display: grid;
+  gap: 0;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.rd-layers > li {
+  align-items: baseline;
+  border-left: 1px solid var(--rb-border-default);
+  counter-increment: layer;
+  display: flex;
+  flex-wrap: wrap;
+  font-size: 13px;
+  gap: 4px 12px;
+  padding: 6px 0 6px 28px;
+  position: relative;
+}
+
+.rd-layers > li::before {
+  background: var(--rb-surface-2);
+  border-radius: var(--rb-radius-pill);
+  box-shadow: inset 0 0 0 1px var(--rb-border-strong);
+  color: var(--rb-text-secondary);
+  content: counter(layer);
+  font-family: var(--rb-font-mono);
+  font-size: 11px;
+  height: 18px;
+  left: -10px;
+  line-height: 18px;
+  position: absolute;
+  text-align: center;
+  top: 6px;
+  width: 19px;
+}
+
+.rd-layers > li > .rb-mono {
+  color: var(--rb-text-primary);
+}

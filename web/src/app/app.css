@@ -1,0 +1,396 @@
+/* App chrome around the design system: topbar brand, live indicator, page
+   frame and header, key/value grids, placeholder pages. Pages build on these. */
+
+/* ─── Topbar ─── */
+
+.rb-brand {
+  align-items: center;
+  border-radius: var(--rb-radius-control);
+  color: var(--rb-text-primary);
+  display: inline-flex;
+  flex: none;
+  font-size: 14px;
+  font-weight: 600;
+  gap: 8px;
+  height: 32px;
+  letter-spacing: -0.012em;
+  padding: 0 6px;
+}
+
+.rb-brand-mark {
+  height: 18px;
+  width: 18px;
+}
+
+.rb-crumb {
+  color: var(--rb-text-secondary);
+  font-size: 14px;
+  font-weight: 500;
+  max-width: 28ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rb-topbar-tools {
+  align-items: center;
+  display: flex;
+  gap: 6px;
+}
+
+.rb-live {
+  align-items: center;
+  border-radius: var(--rb-radius-pill);
+  color: var(--rb-text-tertiary);
+  display: inline-flex;
+  font-size: 12.5px;
+  font-weight: 500;
+  gap: 8px;
+  height: 28px;
+  margin: 0 4px 0 8px;
+  padding: 0 4px;
+  white-space: nowrap;
+}
+
+.rb-live[data-state="live"] {
+  color: var(--rb-signal-900);
+}
+
+.rb-live[data-state="reconnecting"] {
+  color: var(--rb-warning-800);
+}
+
+@media (max-width: 640px) {
+  .rb-live-word,
+  .rb-crumb,
+  .rb-topbar-slash--crumb {
+    display: none;
+  }
+}
+
+/* ─── Sidebar footer ─── */
+
+.rb-side-meta {
+  display: grid;
+  gap: 4px;
+}
+
+.rb-side-meta-row {
+  align-items: baseline;
+  display: flex;
+  gap: 8px;
+  justify-content: space-between;
+}
+
+.rb-side-meta-row > b {
+  font-family: var(--rb-font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+}
+
+/* ─── Page frame ─── */
+
+.rb-page {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  padding: 28px 32px 48px;
+}
+
+.rb-page-hero {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  padding: 28px 32px 24px;
+}
+
+@media (max-width: 900px) {
+  .rb-page,
+  .rb-page-hero {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+}
+
+.rb-ph {
+  align-items: flex-end;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px 24px;
+  justify-content: space-between;
+}
+
+.rb-ph-main {
+  min-width: 0;
+}
+
+.rb-ph-title {
+  align-items: center;
+  color: var(--rb-text-primary);
+  display: flex;
+  flex-wrap: wrap;
+  font-size: 28px;
+  font-weight: 600;
+  gap: 10px;
+  letter-spacing: -0.035em;
+  line-height: 1.15;
+  margin: 6px 0 0;
+}
+
+.rb-ph-sub {
+  color: var(--rb-text-secondary);
+  font-size: var(--rb-text-ui);
+  margin: 6px 0 0;
+  max-width: 76ch;
+}
+
+.rb-ph-actions {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.rb-sep {
+  color: var(--rb-text-disabled);
+  margin: 0 6px;
+}
+
+.rb-grid-2 {
+  display: grid;
+  gap: 20px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.rb-grid-main {
+  align-items: start;
+  display: grid;
+  gap: 20px;
+  grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+}
+
+@media (max-width: 1180px) {
+  .rb-grid-2,
+  .rb-grid-main {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.rb-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.rb-row {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.rb-hair {
+  background: var(--rb-border-subtle);
+  height: 1px;
+}
+
+/* Key/value metadata grid: `.rb-micro` keys over machine values. */
+.rb-kv {
+  display: grid;
+  gap: 14px 24px;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  margin: 0;
+}
+
+.rb-kv > div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rb-kv dt {
+  color: var(--rb-text-tertiary);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.rb-kv dd {
+  color: var(--rb-text-primary);
+  font-family: var(--rb-font-mono);
+  font-size: 13px;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Inline run target: mono repo#n + human title. */
+.rb-target {
+  align-items: baseline;
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rb-target-key {
+  color: var(--rb-text-primary);
+  flex: none;
+  font-family: var(--rb-font-mono);
+  font-size: 13px;
+}
+
+a.rb-target-key:hover {
+  text-decoration: underline;
+  text-decoration-color: var(--rb-border-heavy);
+  text-underline-offset: 3px;
+}
+
+.rb-target-title {
+  color: var(--rb-text-secondary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rb-muted {
+  color: var(--rb-text-tertiary);
+}
+
+.rb-mono {
+  font-family: var(--rb-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.rb-placeholder {
+  max-width: 640px;
+}
+
+.rb-load-more {
+  display: flex;
+  justify-content: center;
+  padding: 12px;
+}
+
+.rb-triage-form {
+  display: grid;
+  gap: 14px;
+}
+
+/* ─── Auth gate ─── */
+
+/* Chrome-only frame (no sidebar): the topbar brand and one inset panel with
+   the unlock card or the disabled notice centered in it. */
+.rb-gate {
+  background: var(--rb-bg);
+  display: flex;
+  flex-direction: column;
+  min-height: 100dvh;
+  position: relative;
+}
+
+.rb-gate-top {
+  align-items: center;
+  display: flex;
+  gap: 2px;
+  height: var(--rb-topbar-h);
+  padding: 0 14px 0 16px;
+  position: relative;
+  z-index: 1;
+}
+
+.rb-gate-panel {
+  align-items: center;
+  background: linear-gradient(180deg, rgba(13, 13, 14, 0.84), #0a0a0a 560px);
+  border-radius: var(--rb-radius-panel);
+  box-shadow: 0 40px 120px -40px rgba(0, 0, 0, 0.9);
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  justify-content: center;
+  margin: 0 8px 8px;
+  padding: 48px 16px;
+  position: relative;
+  z-index: 1;
+}
+
+.rb-gate-panel::after {
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.2), rgba(255, 255, 255, 0.08) 120px, rgba(255, 255, 255, 0.06));
+  border-radius: inherit;
+  content: "";
+  inset: 0;
+  mask:
+    linear-gradient(#000 0 0) content-box exclude,
+    linear-gradient(#000 0 0);
+  padding: 1px;
+  pointer-events: none;
+  position: absolute;
+}
+
+.rb-gate-card {
+  display: grid;
+  gap: 16px;
+  width: min(400px, 100%);
+}
+
+.rb-gate-card.rb-card {
+  padding: 28px;
+}
+
+.rb-gate-wide {
+  width: min(560px, 100%);
+}
+
+.rb-gate-form {
+  display: grid;
+  gap: 18px;
+}
+
+.rb-gate-icon {
+  justify-self: start;
+}
+
+.rb-gate-head {
+  display: grid;
+  gap: 6px;
+}
+
+.rb-gate-title {
+  color: var(--rb-text-primary);
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: var(--rb-tracking-lg);
+  line-height: 1.2;
+}
+
+.rb-gate-sub {
+  color: var(--rb-text-secondary);
+  font-size: 14px;
+}
+
+.rb-gate-sub b {
+  color: var(--rb-text-primary);
+  font-weight: 500;
+}
+
+.rb-gate-submit {
+  width: 100%;
+}
+
+.rb-gate-help {
+  border-top: 1px solid var(--rb-border-subtle);
+  color: var(--rb-text-tertiary);
+  font-size: 12.5px;
+  line-height: 1.55;
+  padding-top: 14px;
+}
+
+.rb-gate-checking {
+  font-size: 13px;
+}

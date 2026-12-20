@@ -5,21 +5,22 @@
   "author": "Stencil Labs, Inc.",
   "license": "MIT",
   "type": "module",
-  "description": "Flat SolidJS operations console bundled by Vite and served by roboomp's FastAPI app.",
+  "description": "roboomp operator console: SolidJS + Vite, Geist Glass design system, served by roboomp's FastAPI app.",
   "scripts": {
     "dev": "vite",
+    "dev:mock": "bun --watch mock/server.ts",
     "build": "vite build",
     "preview": "vite preview",
     "check:types": "tsc --noEmit",
-    "test": "bun test"
+    "test": "bun test src"
   },
   "dependencies": {
+    "@solidjs/router": "^0.15",
+    "geist": "^1.10.0",
     "solid-js": "^1.9.20"
   },
   "devDependencies": {
-    "@tailwindcss/vite": "^4.3.5",
     "@types/bun": "^1.4.5",
-    "tailwindcss": "^4.3.5",
     "typescript": "^5.8.3",
     "vite": "^8.3.8",
     "vite-plugin-solid": "^2.11.17"
