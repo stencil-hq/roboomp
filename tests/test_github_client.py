@@ -201,8 +201,7 @@ def test_list_open_pull_requests_pages_until_short_and_keeps_draft() -> None:
         assert request.url.params.get("state") == "open"
         page = request.url.params.get("page")
         pages.append(page)
-        first = page == "1"
-        numbers = range(1, 101) if first else (101,)
+        numbers = {"1": range(1, 101), "2": (101,)}.get(page, (999,))
         return httpx.Response(
             200,
             json=[
@@ -213,8 +212,9 @@ def test_list_open_pull_requests_pages_until_short_and_keeps_draft() -> None:
 
     client = GitHubClient("tok", transport=httpx.MockTransport(handler))
     prs = _run_async(client.list_open_pull_requests("octo/widget"))
-    assert pages == ["1", "2"]
-    assert [p.number for p in prs[-2:]] == [100, 101]
+    # Page 1 alone, then a concurrent batch; nothing past the first short page is kept.
+    assert pages[0] == "1"
+    assert [p.number for p in prs] == [*range(1, 101), 101]
     assert [p.draft for p in prs[-2:]] == [False, True]
 
 

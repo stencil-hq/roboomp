@@ -6,10 +6,10 @@ import asyncio
 import base64
 import logging
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Any, Literal, get_args
+from typing import Any, Literal, TypeVar, get_args
 from urllib.parse import quote
 
 import httpx
@@ -44,6 +44,30 @@ IMAGE_EXTENSIONS: Mapping[str, str] = {
     ".webp": "image/webp",
 }
 """Image file extension (lowercase) → content type `upload_image` publishes it as."""
+
+
+_T = TypeVar("_T")
+
+
+async def collect_pages(
+    fetch: Callable[[int], Awaitable[Sequence[_T]]], *, per_page: int, concurrency: int = 4
+) -> list[_T]:
+    """Every item of a page-numbered listing, in order.
+
+    Page 1 comes alone (most listings are one page); after a full page the rest
+    are fetched `concurrency` at a time and stitched in order. The listing ends
+    at the first short page; pages fetched past it are discarded.
+    """
+    items = list(await fetch(1))
+    if len(items) < per_page:
+        return items
+    first = 2
+    while True:
+        for page in await asyncio.gather(*(fetch(n) for n in range(first, first + concurrency))):
+            items.extend(page)
+            if len(page) < per_page:
+                return items
+        first += concurrency
 
 
 class GitHubError(RuntimeError):
@@ -678,18 +702,15 @@ class GitHubClient:
         return _pr_from_payload(repo, data)
 
     async def list_open_pull_requests(self, repo: str) -> list[PullRequestInfo]:
-        """Every open PR of `repo`, 100 per request (the backlog sweep needs draft/author/head for all of them)."""
-        prs: list[PullRequestInfo] = []
-        page = 1
-        while True:
+        """Every open PR of `repo` (the backlog sweep needs draft/author/head for all of them)."""
+
+        async def page(number: int) -> list[PullRequestInfo]:
             data = await self.request(
-                "GET", f"/repos/{repo}/pulls", params={"state": "open", "per_page": 100, "page": page}
+                "GET", f"/repos/{repo}/pulls", params={"state": "open", "per_page": 100, "page": number}
             )
-            batch = [_pr_from_payload(repo, item) for item in (data or [])]
-            prs.extend(batch)
-            if len(batch) < 100:
-                return prs
-            page += 1
+            return [_pr_from_payload(repo, item) for item in (data or [])]
+
+        return await collect_pages(page, per_page=100)
 
     async def list_pr_files(self, repo: str, pr_number: int) -> list[PullRequestFileInfo]:
         files: list[PullRequestFileInfo] = []
