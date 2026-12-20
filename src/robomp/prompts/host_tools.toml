@@ -5,11 +5,10 @@ description = "Fetch the inbound PR premise and changed-file list for review. Re
 description = "Classify and rank an incoming PR, apply triaged/review labels, and persist the rank. Review-mode only."
 
 [classify_pr.parameters]
-rank = "Required review verdict label: one of `review:p0..p3`."
-type = "Exactly one PR type: feat, fix, docs, refactor, perf, test, chore, ci, or build."
-area = "Zero or more functional labels. Unknown values are dropped silently; omit when none apply."
-provider = "Only when provider-scoped; format `provider:<name>`. Omit otherwise."
-rationale = "One sentence explaining what the PR changes and why it earns this rank."
+rank = "Required review verdict label: one of {{pr_review.rank_labels}}."
+type = "Exactly one PR type: {{pr_review.type_labels}}."
+area = "Zero or more area labels: {{pr_review.area_labels}}. Unknown values are dropped silently; omit when none apply."
+rationale = "One sentence explaining what the PR changes and justifying its classification{{#if pr_review.has_ranks}} and rank{{/if}}."
 
 [pr_review_comment]
 description = "Stage one inline PR review comment in sqlite. Does not call GitHub until submit_pr_review. Review-mode only."
@@ -45,12 +44,12 @@ fixed_in = "SHA of the default-branch commit that already fixed this when no iss
 body = "One or two sentences for the reporter: why it is the same problem and where it stands (release carrying the fix, or the tracking issue). The `Duplicate of`/`Fixed in` line and the reopen note are added for you."
 
 [gh_push_branch]
-description = "Push the workspace branch to origin. Pre-publish gate (when the repo defines them): `bun run fix` → amend any formatter diff into your HEAD commit → `bun check`. On `bun check` failure, fix the cause and retry. Pre-existing breakage on `main` against the same paths NOT caused by your diff → retry with `skip_checks=true` and document the bypass in the follow-up comment. Dirty-tree gate runs unconditionally. Commit messages carrying shell-literal `\\n` escapes are rewritten to real newlines before the push."
+description = "Push the workspace branch to origin. {{#if gates.has_push}}Pre-publish gate: {{gates.push}}. On gate failure, fix the cause and retry. Pre-existing breakage on `{{default_branch}}` against the same paths NOT caused by your diff → retry with `skip_checks=true` and document the bypass in the follow-up comment.{{else}}No repo-specific pre-publish gates configured.{{/if}} Dirty-tree gate runs unconditionally. Commit messages carrying shell-literal `\\n` escapes are rewritten to real newlines before the push."
 
 [gh_push_branch.parameters]
 branch = "Optional branch override; defaults to the workspace branch."
 base = "Optional base branch the pre-push gates diff against (default: repo default). Pass the same `base` you will give `gh_open_pr`."
-skip_checks = "Bypass `bun run fix` + `bun check`. Use ONLY after verifying (e.g. `git diff origin/<default>..HEAD` against the failing paths) the failure exists on `main` and is NOT caused by your diff. Dirty-tree gate still runs — commit everything first."
+skip_checks = "Bypass the configured pre-publish gates{{#if gates.has_push}} ({{gates.push}}){{/if}}. Use ONLY after verifying (e.g. `git diff origin/{{default_branch}}..HEAD` against the failing paths) the failure exists on `{{default_branch}}` and is NOT caused by your diff. Dirty-tree gate still runs — commit everything first."
 
 [release_ci_status]
 description = "Refresh every GitHub Actions run for the release tag's expected commit and list non-green jobs with failed steps. Release tasks only."
@@ -63,19 +62,19 @@ job_id = "GitHub Actions job id from the failure dossier or `release_ci_status`.
 tail_lines = "Lines from the end of the log, 1-1000. Default 200."
 
 [release_retag]
-description = "Terminal release action: run the pre-publish gates, verify release invariants, then atomically push the default branch and move the release tag to the new HEAD. End the turn after success; the next CI verdict resumes the session."
+description = "Terminal release action: {{#if gates.has_retag}}Pre-publish gate: {{gates.retag}}. {{/if}}Verify release invariants, then atomically push `{{default_branch}}` and move the release tag to the new HEAD. End the turn after success; the next CI verdict resumes the session."
 
 [release_retag.parameters]
 summary = "One sentence naming the root-cause fix and local verification completed this round."
-skip_checks = "Bypass `bun run fix` + `bun check` only for verified pre-existing breakage unrelated to this fix. Clean-tree, identity, subject, SHA, and remote-tag gates always run."
+skip_checks = "Bypass the configured pre-retag gates{{#if gates.has_retag}} ({{gates.retag}}){{/if}} only for verified pre-existing breakage on `{{default_branch}}` unrelated to this fix. Clean-tree, identity, subject, SHA, and remote-tag gates always run."
 
 [gh_open_pr]
-description = "Open a PR from the workspace branch using the four-section body template. Pre-publish gate: `bun run fix` → amend formatter diff into HEAD → `bun check` → `bun run test`. No PR is created unless the full suite passes; on failure, fix and retry. Pre-existing `main` breakage NOT caused by your diff → `skip_checks=true` and document the bypass in the PR's `## Verification` section."
+description = "Open a PR from the workspace branch against `{{default_branch}}`. {{#if gates.has_open_pr}}Pre-publish gate: {{gates.open_pr}}. No PR is created unless every gate passes; on failure, fix and retry. Pre-existing `{{default_branch}}` breakage NOT caused by your diff → `skip_checks=true` and document the bypass in the PR body.{{else}}No repo-specific pre-publish gates configured.{{/if}}"
 
 [gh_open_pr.parameters]
-body = "Markdown body. MUST contain the four template sections in order: `## Repro`, `## Cause`, `## Fix`, `## Verification`."
-base = "Optional base branch override (default: repo default)."
-skip_checks = "Bypass `bun run fix` + `bun check` + `bun run test`. Use ONLY after verifying the failure exists on `main` and is NOT caused by your diff. When set, document in `## Verification` (e.g. ``Skipped pre-publish gate: `bun run test` fails on `main` due to <link>``). Dirty-tree gate still runs."
+body = "Markdown body.{{#if pr_template.has_required_sections}} MUST contain sections, in order: {{pr_template.required_sections}}.{{/if}}{{#if pr_template.require_closing_keyword}} MUST include a closing keyword for the originating issue (e.g. `Fixes #N`).{{/if}}"
+base = "Optional base branch override (default: `{{default_branch}}`)."
+skip_checks = "Bypass the configured pre-publish gates{{#if gates.has_open_pr}} ({{gates.open_pr}}){{/if}}. Use ONLY after verifying the failure exists on `{{default_branch}}` and is NOT caused by your diff. When set, document it in the PR body (e.g. ``Skipped pre-publish gate: `<command>` fails on `{{default_branch}}` due to <link>``). Dirty-tree gate still runs."
 
 [gh_request_review]
 description = "Request reviewers and/or add assignees on the open PR."
@@ -128,17 +127,16 @@ description = "First triage step. Classify the issue, apply labels on GitHub, pi
 
 [classify_issue.parameters]
 primary = "Exactly one primary classification."
-priority = "REQUIRED when `primary=='bug'`; one of `prio:p0..p3`. Omit the field for any other primary — orchestrator silently drops stray values."
-functional = "Zero or more functional labels. Unknown values dropped silently; omit the field when none apply."
-provider = "Only when provider-scoped; format `provider:<name>`. Omit otherwise."
-platform = "Only when platform materially affects reproduction; one of `platform:linux|macos|windows|wsl`. Omit otherwise."
+priority = "REQUIRED when `primary=='bug'`; one of {{triage.priority_labels}}. Omit the field for any other primary — orchestrator silently drops stray values."
+area = "Zero or more area labels: {{triage.area_labels}}. Unknown values dropped silently; omit the field when none apply."
+platform = "Only when platform materially affects reproduction; one of {{triage.platform_labels}}. Omit otherwise."
 rationale = "One sentence explaining the classification."
-branch_slug = "Kebab-case slug, 1-50 chars `[a-z0-9-]`, no leading/trailing/double hyphen. Replaces the auto-generated slug in the working branch name. Provide for `bug`/`documentation`. Omit for non-PR workflows (`question`, `enhancement`, `proposal`, `wontfix`, `invalid`, `duplicate`)."
+branch_slug = "Kebab-case slug, 1-50 chars `[a-z0-9-]`, no leading/trailing/double hyphen. Replaces the auto-generated slug in the working branch name. Provide for PR workflows ({{triage.auto_pr_types}}). Omit for every other primary."
 
 [classify_issue.next_steps]
 bug = "reproduce → diagnose → fix → PR"
 wontfix = "post one gh_post_comment explaining the design rationale or upstream cause and what evidence would change the assessment; no repro, no PR; the maintainer decides whether to close"
-documentation = "fix the docs and open a PR using the four-section template"
+documentation = "fix the docs and open a PR following the PR body template in the system prompt"
 question = "answer in a single gh_post_comment; no PR, no repro"
 enhancement = "post one thoughtful gh_post_comment on feasibility/scope; no PR"
 proposal = "post one thoughtful gh_post_comment on feasibility/scope; no PR"

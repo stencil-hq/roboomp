@@ -3,9 +3,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
 
 from robomp import persona
 from robomp.github_client import IssueIndexEntry
+from robomp.repo_config import (
+    CustomLabelDimension,
+    GateSpec,
+    PrReviewConfig,
+    PrTemplateConfig,
+    RepoProfile,
+    TriageConfig,
+)
 from robomp.worker import DirectiveInfo, ReleaseTaskContext, ThreadMessage
 
 
@@ -299,3 +310,332 @@ def test_kickoff_lists_duplicate_candidates_with_state() -> None:
     # Unknown (index not built) must not read as "no duplicates exist".
     unknown = persona.kickoff(repo=_Repo(), issue=_Issue(), workspace=_Workspace(), candidates=None)
     assert "gh_search_issues" in unknown.split("Closest matches", 1)[1].split("---", 1)[0]
+
+
+# ---------------------------------------------------------------------------
+# Template engine
+# ---------------------------------------------------------------------------
+
+
+def test_render_if_else_and_nested_blocks() -> None:
+    template = "{{#if a}}A{{#if b}}+B{{else}}-B{{/if}}{{else}}no A{{/if}}"
+    assert persona.render(template, {"a": True, "b": "yes"}) == "A+B"
+    assert persona.render(template, {"a": True, "b": "  "}) == "A-B"
+    assert persona.render(template, {"b": True}) == "no A"
+    assert persona.render("{{#if x.y}}{{x.y}}{{/if}}", {"x": {"y": ("p", "q")}}) == "p, q"
+
+
+def test_render_standalone_empty_block_leaves_no_extra_blank_lines() -> None:
+    template = "intro\n\n{{#if a}}\nA para\n{{/if}}\n\n{{#if b}}\nB para\n{{/if}}\n\noutro\n"
+    assert persona.render(template, {}) == "intro\n\noutro\n"
+    assert persona.render(template, {"a": 1}) == "intro\n\nA para\n\noutro\n"
+    assert persona.render("- one\n{{#if a}}\n- two\n{{else}}\n- other\n{{/if}}\n- three", {}) == (
+        "- one\n- other\n- three"
+    )
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{{#if a}}never closed",
+        "closed {{/if}} without opening",
+        "stray {{else}}",
+        "{{#if a}}x{{else}}y{{else}}z{{/if}}",
+        "{{#if}}missing path{{/if}}",
+        "{{#each items}}{{/each}}",
+    ],
+)
+def test_render_rejects_malformed_blocks(template: str) -> None:
+    with pytest.raises(ValueError):
+        persona.render(template, {"a": True})
+
+
+def test_extract_placeholders_includes_conditions() -> None:
+    assert persona.extract_placeholders("{{#if gates.has_push}}{{gates.push}}{{else}}{{ repo.full_name }}{{/if}}") == {
+        "gates.has_push",
+        "gates.push",
+        "repo.full_name",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Layered resolution
+# ---------------------------------------------------------------------------
+
+
+def _write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _layer_dirs(tmp_path: Path) -> tuple[Path, Path, Path]:
+    repo_dir, profile_dir, global_dir = (tmp_path / name for name in ("repo", "profile", "global"))
+    for directory in (repo_dir, profile_dir, global_dir):
+        directory.mkdir()
+    return repo_dir, profile_dir, global_dir
+
+
+def test_prompts_dirs_precedence_repo_over_profile_over_global_over_bundled(tmp_path: Path) -> None:
+    repo_dir, profile_dir, global_dir = _layer_dirs(tmp_path)
+    bundled = persona.finalized_issue_comment()
+    dirs = (repo_dir, profile_dir, global_dir)
+    assert persona.finalized_issue_comment(profile=RepoProfile(prompts_dirs=dirs)) == bundled
+
+    _write(global_dir / "finalized_issue_comment.md", "global text\n")
+    assert persona.finalized_issue_comment(profile=RepoProfile(prompts_dirs=dirs)) == "global text"
+    _write(profile_dir / "finalized_issue_comment.md", "profile text\n")
+    assert persona.finalized_issue_comment(profile=RepoProfile(prompts_dirs=dirs)) == "profile text"
+    _write(repo_dir / "finalized_issue_comment.md", "repo text on {{default_branch}}\n")
+    assert persona.finalized_issue_comment(profile=RepoProfile(prompts_dirs=dirs)) == "repo text on main"
+    # Other templates keep resolving to the bundled copy.
+    assert persona.finalized_pr_comment(profile=RepoProfile(prompts_dirs=dirs)) == persona.finalized_pr_comment()
+
+
+def test_append_fragments_stack_lowest_to_highest_precedence(tmp_path: Path) -> None:
+    repo_dir, _, global_dir = _layer_dirs(tmp_path)
+    _write(global_dir / "finalized_issue_comment.append.md", "global extra\n")
+    _write(repo_dir / "finalized_issue_comment.append.md", "repo extra for {{default_branch}}\n")
+    out = persona.finalized_issue_comment(profile=RepoProfile(prompts_dirs=(repo_dir, global_dir)))
+    assert out == f"{persona.finalized_issue_comment()}\n\nglobal extra\n\nrepo extra for main"
+
+
+def test_fragments_load_from_dirs_and_inline_overrides_win(tmp_path: Path) -> None:
+    repo_dir, _, global_dir = _layer_dirs(tmp_path)
+    _write(global_dir / "fragments" / "triage_rules.md", "global rules\n")
+    _write(global_dir / "fragments" / "merit_gate.md", "global merit on {{default_branch}}\n")
+    _write(repo_dir / "fragments" / "triage_rules.md", "repo rules\n")
+    profile = RepoProfile(
+        prompts_dirs=(repo_dir, global_dir),
+        prompt_fragments={"release_notes": "inline notes", "extra": "{{#if gates.has_any}}gated{{else}}ungated{{/if}}"},
+    )
+    custom = persona._profile_scope(profile, default_branch="trunk")["custom"]
+    assert custom["triage_rules"] == "repo rules"
+    assert custom["merit_gate"] == "global merit on trunk"
+    assert custom["release_notes"] == "inline notes"
+    assert custom["pr_review_rubric"] == ""
+    assert custom["extra"] == "ungated"
+
+    overridden = RepoProfile(prompts_dirs=(repo_dir, global_dir), prompt_fragments={"triage_rules": "inline rules"})
+    assert persona._profile_scope(overridden)["custom"]["triage_rules"] == "inline rules"
+
+
+def test_fragments_render_into_prompts_with_call_scope(tmp_path: Path) -> None:
+    repo_dir, _, _ = _layer_dirs(tmp_path)
+    _write(
+        repo_dir / "completion_reminder.md",
+        "Reminder for #{{issue.number}}.\n\n{{#if custom.triage_rules}}\n{{custom.triage_rules}}\n{{/if}}\n\nEnd.\n",
+    )
+    with_rules = RepoProfile(prompts_dirs=(repo_dir,), prompt_fragments={"triage_rules": "Rule for #{{issue.number}}"})
+    out = persona.completion_reminder(repo=_Repo(), issue=_Issue(), workspace=_Workspace(), profile=with_rules)
+    assert out == "Reminder for #1080.\n\nRule for #1080\n\nEnd.\n"
+    without = persona.completion_reminder(
+        repo=_Repo(), issue=_Issue(), workspace=_Workspace(), profile=RepoProfile(prompts_dirs=(repo_dir,))
+    )
+    assert without == "Reminder for #1080.\n\nEnd.\n"
+
+
+def test_host_tools_toml_overlay_deep_merges_one_tool(tmp_path: Path) -> None:
+    repo_dir, _, _ = _layer_dirs(tmp_path)
+    _write(repo_dir / "host_tools.toml", '[gh_open_pr]\ndescription = "Custom PR opener for {{default_branch}}."\n')
+    profile = RepoProfile(prompts_dirs=(repo_dir,))
+    assert persona.host_tool_description("gh_open_pr", profile=profile, default_branch="dev") == (
+        "Custom PR opener for dev."
+    )
+    # Parameters of the overridden tool and every other tool stay bundled.
+    bundled = persona._load_toml("host_tools.toml")
+    merged = persona._load_toml("host_tools.toml", profile=profile)
+    assert merged["gh_open_pr"]["parameters"] == bundled["gh_open_pr"]["parameters"]
+    assert {name: entry for name, entry in merged.items() if name != "gh_open_pr"} == {
+        name: entry for name, entry in bundled.items() if name != "gh_open_pr"
+    }
+    for tool_name in bundled:
+        if tool_name != "gh_open_pr":
+            assert persona.host_tool_description(tool_name, profile=profile) == persona.host_tool_description(tool_name)
+
+
+def test_host_tools_toml_layers_merge_global_then_repo(tmp_path: Path) -> None:
+    repo_dir, _, global_dir = _layer_dirs(tmp_path)
+    _write(
+        global_dir / "host_tools.toml",
+        '[gh_open_pr]\ndescription = "global"\n[gh_open_pr.parameters]\nbase = "global base"\n',
+    )
+    _write(repo_dir / "host_tools.toml", '[gh_open_pr.parameters]\nbase = "repo base"\n')
+    profile = RepoProfile(prompts_dirs=(repo_dir, global_dir))
+    assert persona.host_tool_description("gh_open_pr", profile=profile) == "global"
+    assert persona.host_tool_parameter_description("gh_open_pr", "base", profile=profile) == "repo base"
+    assert persona.host_tool_parameter_description(
+        "gh_open_pr", "body", profile=profile
+    ) == persona.host_tool_parameter_description("gh_open_pr", "body")
+
+
+def test_todo_phases_overlay_replaces_one_task_kind(tmp_path: Path) -> None:
+    repo_dir, _, _ = _layer_dirs(tmp_path)
+    _write(repo_dir / "todo_phases.toml", '[[review_pr]]\nname = "Only"\ntasks = ["Do the one thing"]\n')
+    profile = RepoProfile(prompts_dirs=(repo_dir,))
+    assert persona.seed_phases("review_pr", profile=profile) == [{"name": "Only", "tasks": ["Do the one thing"]}]
+    assert persona.seed_phases("triage_issue", profile=profile) == persona.seed_phases("triage_issue")
+    assert persona.seed_phases("handle_release_ci", profile=profile) == persona.seed_phases("handle_release_ci")
+
+
+# ---------------------------------------------------------------------------
+# Profile scope
+# ---------------------------------------------------------------------------
+
+
+def _custom_profile(**overrides: object) -> RepoProfile:
+    fields: dict[str, object] = {
+        "gates": (
+            GateSpec(name="fmt", command=("ruff", "format", "."), mutates=True),
+            GateSpec(name="lint", command=("ruff", "check", "."), on=("push", "open_pr")),
+            GateSpec(name="test", command=("pytest", "-q"), on=("open_pr",)),
+        ),
+        "triage": TriageConfig(
+            primary_types=("bug", "question"),
+            auto_pr_types=("bug",),
+            priority_labels=("p1", "p2"),
+            area_labels=("area:cli", "area:core"),
+            custom_dimensions={
+                "component": CustomLabelDimension(prefix="comp:", description="Affected component."),
+            },
+        ),
+        "pr_review": PrReviewConfig(rank_labels=(), type_labels=("fix", "feat")),
+        "pr_template": PrTemplateConfig(required_sections=("## Summary", "## Fix"), require_closing_keyword=True),
+    }
+    fields.update(overrides)
+    return RepoProfile(**fields)
+
+
+def test_profile_scope_formats_gates_and_label_taxonomy() -> None:
+    scope = persona._profile_scope(_custom_profile(), default_branch="trunk", issue_number=42)
+    gates = scope["gates"]
+    assert gates["push"] == "`ruff format .` (auto-amended into HEAD) → `ruff check .`"
+    assert gates["open_pr"] == "`ruff format .` (auto-amended into HEAD) → `ruff check .` → `pytest -q`"
+    assert gates["retag"] == "`ruff format .` (auto-amended into HEAD)"
+    assert gates["mutating_commands"] == "`ruff format .`"
+    assert gates["has_push"] and gates["has_any"] and gates["has_mutating"]
+
+    triage = scope["triage"]
+    assert triage["primary_types"] == "`bug`, `question`"
+    assert triage["auto_pr_types"] == "`bug`"
+    assert triage["has_labels_doc"]
+    doc = triage["labels_doc"]
+    assert "`priority`" in doc and "`p1`, `p2`" in doc
+    assert "`area`" in doc and "`area:cli`" in doc
+    assert "`platform`" not in doc
+    assert "`component`: Affected component." in doc and "`comp:`" in doc
+
+    review = scope["pr_review"]
+    assert not review["has_ranks"] and review["has_types"] and review["has_areas"]
+    assert review["area_labels"] == "`area:cli`, `area:core`"
+    categories = review["categories_doc"]
+    assert "`rank`" not in categories
+    assert "`type`" in categories and "`fix`, `feat`" in categories
+    assert "`component`" in categories
+    assert "`rationale`" in categories
+
+    template = scope["pr_template"]
+    assert template["required_sections"] == "`## Summary`, `## Fix`"
+    assert template["body_template"].startswith("## Summary\n<details>\n\n## Fix\n<")
+    assert template["body_template"].endswith("\n\nFixes #42")
+    assert scope["default_branch"] == "trunk"
+
+
+def test_profile_scope_neutral_profile_has_empty_optional_docs() -> None:
+    profile = RepoProfile(
+        triage=TriageConfig(priority_labels=()),
+        pr_template=PrTemplateConfig(required_sections=(), require_closing_keyword=False),
+    )
+    scope = persona._profile_scope(profile)
+    assert scope["gates"]["push"] == ""
+    assert not scope["gates"]["has_any"]
+    assert scope["triage"]["labels_doc"] == ""
+    assert not scope["triage"]["has_labels_doc"]
+    assert scope["pr_template"]["body_template"] == ""
+    assert persona._profile_scope(None)["pr_template"]["body_template"].endswith("Fixes #<N>")
+
+
+def test_profile_scope_renders_into_host_tool_descriptions(tmp_path: Path) -> None:
+    repo_dir, _, _ = _layer_dirs(tmp_path)
+    _write(
+        repo_dir / "host_tools.toml",
+        "[gh_push_branch]\n"
+        'description = "Push to {{default_branch}}.{{#if gates.has_push}} Gates: {{gates.push}}.'
+        '{{else}} No gates.{{/if}}"\n'
+        "[gh_open_pr.parameters]\n"
+        'body = "Body skeleton:\\n{{pr_template.body_template}}"\n',
+    )
+    gated = _custom_profile(prompts_dirs=(repo_dir,))
+    assert persona.host_tool_description("gh_push_branch", profile=gated, default_branch="trunk") == (
+        "Push to trunk. Gates: `ruff format .` (auto-amended into HEAD) → `ruff check .`."
+    )
+    ungated = RepoProfile(prompts_dirs=(repo_dir,))
+    assert persona.host_tool_description("gh_push_branch", profile=ungated) == "Push to main. No gates."
+    body = persona.host_tool_parameter_description("gh_open_pr", "body", profile=gated)
+    assert body.startswith("Body skeleton:\n## Summary\n<details>")
+    assert body.endswith("Fixes #<N>")
+
+
+def test_profile_scope_renders_into_prompts(tmp_path: Path) -> None:
+    repo_dir, _, _ = _layer_dirs(tmp_path)
+    _write(
+        repo_dir / "system_append.md",
+        "Types: {{triage.primary_types}}\n{{triage.labels_doc}}\n---\n{{pr_template.body_template}}\n",
+    )
+    _write(repo_dir / "kickoff_pr_review.md", "{{pr_review.categories_doc}}\n")
+    profile = _custom_profile(prompts_dirs=(repo_dir,))
+    out = persona.system_append(repo=_Repo(), issue=_Issue(), workspace=_Workspace(), bot_login="bot", profile=profile)
+    assert out.startswith("Types: `bug`, `question`\n- `priority`")
+    assert out.endswith("Fixes #1080\n")
+    review = persona.kickoff_pr_review(repo=_Repo(), pr=_Pr(), workspace=_Workspace(), profile=profile)
+    assert "- `type`: exactly one of `fix`, `feat`" in review
+
+
+# ---------------------------------------------------------------------------
+# Validation
+# ---------------------------------------------------------------------------
+
+
+def test_validate_prompts_accepts_default_and_custom_profiles(tmp_path: Path) -> None:
+    assert persona.validate_prompts(RepoProfile()) == []
+    repo_dir, _, global_dir = _layer_dirs(tmp_path)
+    _write(repo_dir / "completion_reminder.append.md", "{{#if gates.has_push}}Run {{gates.push}}.{{/if}}\n")
+    _write(
+        global_dir / "fragments" / "triage_rules.md", "{{#if triage.has_labels_doc}}\n{{triage.labels_doc}}\n{{/if}}\n"
+    )
+    _write(repo_dir / "host_tools.toml", '[gh_open_pr]\ndescription = "Open against {{default_branch}}."\n')
+    profile = _custom_profile(
+        prompts_dirs=(repo_dir, global_dir),
+        prompt_fragments={"merit_gate": "{{#if custom}}never{{/if}}Merit for #{{issue.number}}"},
+    )
+    assert persona.validate_prompts(profile, default_branch="trunk") == []
+
+
+def test_validate_prompts_reports_malformed_templates_and_fragments(tmp_path: Path) -> None:
+    repo_dir, _, _ = _layer_dirs(tmp_path)
+    _write(repo_dir / "kickoff_issue.md", "{{#if gates.has_push}}unclosed\n")
+    _write(repo_dir / "fragments" / "triage_rules.md", "{{/if}}\n")
+    _write(repo_dir / "host_tools.toml", '[gh_open_pr]\ndescription = "{{#if x}}a{{else}}b{{else}}c{{/if}}"\n')
+    _write(repo_dir / "resume_triage.md", "{{issue.nubmer}}\n")
+    profile = RepoProfile(prompts_dirs=(repo_dir,), prompt_fragments={"merit_gate": "{{#if a}}"})
+    errors = persona.validate_prompts(profile)
+    assert any(error.startswith("kickoff_issue.md:") and "unclosed" in error for error in errors)
+    assert any("triage_rules.md" in error and "stray" in error for error in errors)
+    assert any("host_tools.toml['gh_open_pr'].description" in error for error in errors)
+    assert any("prompt fragment 'merit_gate'" in error for error in errors)
+    assert any("resume_triage.md" in error and "{{issue.nubmer}}" in error for error in errors)
+
+
+def test_validate_prompts_reports_primary_type_without_next_step() -> None:
+    profile = RepoProfile(triage=TriageConfig(primary_types=("bug", "security")))
+    errors = persona.validate_prompts(profile)
+    assert any("next_steps" in error and "'security'" in error for error in errors)
+
+
+def test_validate_prompts_reports_invalid_toml(tmp_path: Path) -> None:
+    repo_dir, _, _ = _layer_dirs(tmp_path)
+    _write(repo_dir / "todo_phases.toml", "[[review_pr]\n")
+    _write(repo_dir / "host_tools.toml", '[gh_open_pr]\ndescription = ""\n')
+    errors = persona.validate_prompts(RepoProfile(prompts_dirs=(repo_dir,)))
+    assert any(error.startswith("todo_phases.toml:") and "invalid TOML" in error for error in errors)
+    assert any("host_tools.toml['gh_open_pr'].description must be a non-empty string" in error for error in errors)

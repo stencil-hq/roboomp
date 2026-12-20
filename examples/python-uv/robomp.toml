@@ -1,0 +1,56 @@
+# Reference robomp profile for a Python project managed with uv, formatted
+# and linted with ruff, and tested with pytest. Copy the [profiles.python-uv]
+# block and point your own [repos."owner/repo"] entries at it. Priority, PR
+# review rank/type labels and the PR template use robomp's defaults.
+
+[profiles.python-uv.workspace]
+# `uv sync` recreates the virtualenv; reclaim it when a workspace is released.
+reclaim_dirs = [".venv"]
+reclaim_max_depth = 4
+
+# Install the locked environment (dev group included) before the agent starts.
+# `--frozen` never rewrites uv.lock, so the agent sees a clean tree. Best-effort:
+# a PR with a stale lockfile must not block the session.
+[[profiles.python-uv.workspace.bootstrap]]
+name = "uv-sync"
+command = ["uv", "sync", "--frozen"]
+when_files = ["pyproject.toml", "uv.lock"]
+timeout = 600
+best_effort = true
+
+# uv's cache is per-workspace so slot users never fight over its permissions.
+[[profiles.python-uv.workspace.private_caches]]
+name = "uv"
+relpath = "uv"
+env = "UV_CACHE_DIR"
+
+# Pre-publish gates: `ruff format .` output is amended into HEAD, `ruff check .`
+# guards every push / PR / retag, and the pytest suite gates opening a PR.
+[[profiles.python-uv.gates]]
+name = "format"
+command = ["uv", "run", "--frozen", "ruff", "format", "."]
+mutates = true
+on = ["push", "open_pr", "retag"]
+when_files = ["pyproject.toml"]
+timeout = 300
+
+[[profiles.python-uv.gates]]
+name = "lint"
+command = ["uv", "run", "--frozen", "ruff", "check", "."]
+on = ["push", "open_pr", "retag"]
+when_files = ["pyproject.toml"]
+timeout = 300
+
+[[profiles.python-uv.gates]]
+name = "test"
+command = ["uv", "run", "--frozen", "pytest"]
+on = ["open_pr"]
+when_files = ["pyproject.toml"]
+timeout = 1800
+
+[profiles.python-uv.triage]
+area_labels = ["api", "cli", "docs", "packaging", "tests"]
+platform_labels = ["platform:linux", "platform:macos", "platform:windows"]
+
+[repos."example-org/python-service"]
+profile = "python-uv"

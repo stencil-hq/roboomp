@@ -1,0 +1,120 @@
+# Reference robomp profile for oh-my-pi (https://github.com/can1357/oh-my-pi):
+# a Bun monorepo with Rust native crates. Captures every oh-my-pi policy that
+# robomp core no longer hardcodes: Bun bootstrap, `bun run fix` / `bun check` /
+# `bun run test` gates, the omp-natives artifact cache, the issue/PR label
+# taxonomy, release sentinel, and the prompt fragments under ./prompts.
+#
+# Bot identity, credentials and the forge mode stay in env (`ROBOMP_*`) or in
+# the [bot] / [github] tables of your deployment's own robomp.toml.
+
+# Release sentinel stays off for any repo not opted in below.
+[release]
+enabled = false
+
+[profiles.oh-my-pi]
+prompts_dir = "./prompts"
+
+[profiles.oh-my-pi.workspace]
+# The clone pool reuses checkouts; `node_modules` trees are rebuilt by the
+# bootstrap step, so reclaim them when a workspace is released.
+reclaim_dirs = ["node_modules"]
+reclaim_max_depth = 4
+
+# Hoisted Bun install so workspace packages resolve against THIS checkout.
+# `--frozen-lockfile` keeps bun.lock pristine; `--ignore-scripts` keeps an
+# untrusted PR's lifecycle scripts from running and the cached native build
+# from being redone. Best-effort: a stale lockfile must not block the agent.
+[[profiles.oh-my-pi.workspace.bootstrap]]
+name = "bun-install"
+command = ["bun", "install", "--frozen-lockfile", "--ignore-scripts"]
+when_files = ["package.json", "bun.lock"]
+timeout = 300
+best_effort = true
+
+# Cargo registry/target and the rustup toolchain are safe to share across slots
+# (provisioned under /data/cache by the image entrypoint).
+[[profiles.oh-my-pi.workspace.shared_caches]]
+name = "cargo"
+path = "/data/cache/cargo"
+env = "CARGO_HOME"
+
+[[profiles.oh-my-pi.workspace.shared_caches]]
+name = "cargo-target"
+path = "/data/cache/cargo-target"
+env = "CARGO_TARGET_DIR"
+
+[[profiles.oh-my-pi.workspace.shared_caches]]
+name = "rustup"
+path = "/data/cache/rustup"
+env = "RUSTUP_HOME"
+
+# Bun chmods/chowns its cache root to the first writer, so it cannot be shared
+# across slot users: keep it workspace-private.
+[[profiles.oh-my-pi.workspace.private_caches]]
+name = "bun"
+relpath = "bun-install"
+env = "BUN_INSTALL_CACHE_DIR"
+
+# Pre-publish gates. `bun run fix` output is amended into HEAD; `bun check`
+# runs before every push / PR / retag; the full `bun run test` suite only gates
+# opening a PR.
+[[profiles.oh-my-pi.gates]]
+name = "fix"
+command = ["bun", "run", "fix"]
+mutates = true
+on = ["push", "open_pr", "retag"]
+when_package_json_script = "fix"
+timeout = 600
+
+[[profiles.oh-my-pi.gates]]
+name = "check"
+command = ["bun", "check"]
+on = ["push", "open_pr", "retag"]
+when_package_json_script = "check"
+timeout = 600
+
+[[profiles.oh-my-pi.gates]]
+name = "test"
+command = ["bun", "run", "test"]
+on = ["open_pr"]
+when_package_json_script = "test"
+timeout = 3600
+
+# omp-natives napi addon, keyed by every input the native build reads: all
+# workspace crates (omp-natives transitively depends on omp-ast/pi-iso/pi-shell),
+# the workspace Cargo manifest + lock, the toolchain pin, and the natives
+# package itself (build script, scripts/*, package.json napi config).
+[[profiles.oh-my-pi.artifact_caches]]
+name = "omp-natives"
+key_paths = ["crates", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "packages/natives"]
+output_dir = "packages/natives/native"
+required_globs = ["pi_natives.*.node"]
+required_files = ["index.d.ts", "index.js", "embedded-addon.js"]
+include_target_triple = true
+max_entries_per_repo = 8
+max_bytes = 4294967296
+
+# Issue taxonomy. Primary types, `prio:p0`..`prio:p3`, and the `triaged` /
+# `needs-info` / `duplicate` labels use robomp's defaults.
+[profiles.oh-my-pi.triage]
+area_labels = ["agent", "tool", "tui", "cli", "prompting", "sdk", "auth", "setup", "ux", "providers"]
+platform_labels = ["platform:linux", "platform:macos", "platform:windows", "platform:wsl"]
+
+[profiles.oh-my-pi.triage.custom_dimensions.provider]
+prefix = "provider:"
+parent_label = "providers"
+description = "Only when provider-scoped; format `provider:<name>` (e.g. `provider:openai`, `provider:anthropic`). Omit otherwise."
+
+# PR review inherits `review:p0`..`review:p3`, the conventional-commit type
+# labels, and the issue area/provider taxonomy above; the PR template keeps the
+# four-section `## Repro` / `## Cause` / `## Fix` / `## Verification` body.
+
+[repos."can1357/oh-my-pi"]
+profile = "oh-my-pi"
+
+[repos."can1357/oh-my-pi".release]
+enabled = true
+commit_prefix = "chore: bump version to "
+tag_prefix = "v"
+max_rounds = 5
+task_timeout_seconds = 3600
