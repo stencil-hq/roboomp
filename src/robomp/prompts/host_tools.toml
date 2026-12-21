@@ -72,7 +72,7 @@ skip_checks = "Bypass the configured pre-retag gates{{#if gates.has_retag}} ({{g
 description = "Open a PR from the workspace branch against `{{default_branch}}`. {{#if gates.has_open_pr}}Pre-publish gate: {{gates.open_pr}}. No PR is created unless every gate passes; on failure, fix and retry. Pre-existing `{{default_branch}}` breakage NOT caused by your diff → `skip_checks=true` and document the bypass in the PR body.{{else}}No repo-specific pre-publish gates configured.{{/if}} Worktree images the body references are uploaded and their links rewritten before the PR is created."
 
 [gh_open_pr.parameters]
-body = "Markdown body.{{#if pr_template.has_required_sections}} MUST contain sections, in order: {{pr_template.required_sections}}.{{/if}}{{#if pr_template.require_closing_keyword}} MUST include a closing keyword for the originating issue (e.g. `Fixes #N`).{{/if}} Embed worktree images (e.g. before/after screenshots) by repo-relative path (`![alt](shots/after.png)` or `<img src=\"shots/after.png\">`; png/jpg/jpeg/gif/webp); they are uploaded and the links rewritten. An invalid image reference fails the call with nothing posted."
+body = "Markdown body. MUST follow the system prompt's PR body template for the issue's classification.{{#if pr_template.require_closing_keyword}} MUST include a closing keyword for the originating issue (e.g. `Fixes #N`).{{/if}} Embed worktree images (e.g. before/after screenshots) by repo-relative path (`![alt](shots/after.png)` or `<img src=\"shots/after.png\">`; png/jpg/jpeg/gif/webp); they are uploaded and the links rewritten. An invalid image reference fails the call with nothing posted."
 base = "Optional base branch override (default: `{{default_branch}}`)."
 skip_checks = "Bypass the configured pre-publish gates{{#if gates.has_open_pr}} ({{gates.open_pr}}){{/if}}. Use ONLY after verifying the failure exists on `{{default_branch}}` and is NOT caused by your diff. When set, document it in the PR body (e.g. ``Skipped pre-publish gate: `<command>` fails on `{{default_branch}}` due to <link>``). Dirty-tree gate still runs."
 
@@ -138,7 +138,7 @@ bug = "reproduce → diagnose → fix → PR"
 wontfix = "post one gh_post_comment explaining the design rationale or upstream cause and what evidence would change the assessment; no repro, no PR; the maintainer decides whether to close"
 documentation = "fix the docs and open a PR following the PR body template in the system prompt"
 question = "answer in a single gh_post_comment; no PR, no repro"
-enhancement = "post one thoughtful gh_post_comment on feasibility/scope; no PR"
-proposal = "post one thoughtful gh_post_comment on feasibility/scope; no PR"
+enhancement = "{{#if triage.opens_pr.enhancement}}ack comment → implement → PR, per the feature workflow in the system prompt{{else}}post one thoughtful gh_post_comment on feasibility/scope; no PR{{/if}}"
+proposal = "{{#if triage.opens_pr.proposal}}ack comment → implement → PR, per the feature workflow in the system prompt; the PR body names every decision left to the maintainer{{else}}post one thoughtful gh_post_comment on feasibility/scope; no PR{{/if}}"
 invalid = "post one explanatory gh_post_comment; no further action"
 duplicate = "call gh_close_duplicate once (it comments and closes the issue); no further action"

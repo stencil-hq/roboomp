@@ -279,8 +279,13 @@ function ProfileSections(props: { p: ResolvedProfile }) {
               <Chips values={p().pr_review.skip_bots} empty="none" />
             </Pair>
             <Pair label="Triaged label">{p().pr_review.triaged_label ?? <Inherited>disabled</Inherited>}</Pair>
-            <Pair label="PR template">
+            <Pair label="Fix PR template">
               <Chips values={p().pr_template.required_sections} empty="no required sections" />
+            </Pair>
+            <Pair label="Feature PR template">
+              <Show when={p().pr_template.feature_sections} fallback={<Inherited>same as fix PRs</Inherited>}>
+                <Chips values={p().pr_template.feature_sections!} empty="no required sections" />
+              </Show>
             </Pair>
             <Pair label="Branch prefix">{p().pr_template.branch_prefix}/</Pair>
             <Pair label="Closing keyword">{p().pr_template.require_closing_keyword ? "required" : "optional"}</Pair>

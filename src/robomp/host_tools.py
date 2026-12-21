@@ -1423,7 +1423,8 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
         if not isinstance(body, str) or not body.strip():
             _raise_command("gh_open_pr requires a non-empty 'body'.")
         template = bindings.repo_profile.pr_template
-        for required in template.required_sections:
+        row = bindings.db.get_issue(bindings.issue_key)
+        for required in template.sections_for(row.classification if row is not None else None):
             if required not in body:
                 _raise_command(
                     f"PR body missing required section header {required!r}. "

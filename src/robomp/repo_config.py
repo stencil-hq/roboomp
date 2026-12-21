@@ -477,6 +477,11 @@ def _blank_label_is_none(value: object) -> object:
     return value
 
 
+FEATURE_TYPES: tuple[str, ...] = ("enhancement", "proposal")
+"""Primary types that ask for new behavior: discussion-only unless listed in `TriageConfig.auto_pr_types`;
+their PRs use `PrTemplateConfig.feature_sections`."""
+
+
 class TriageConfig(_Frozen):
     primary_types: tuple[str, ...] = (
         "bug",
@@ -488,6 +493,7 @@ class TriageConfig(_Frozen):
         "invalid",
         "duplicate",
     )
+    # Types that open a PR without maintainer sign-off; any other type needs an authorizing directive.
     auto_pr_types: tuple[str, ...] = ("bug", "documentation")
     priority_required_types: tuple[str, ...] = ("bug",)
     priority_labels: tuple[str, ...] = ("prio:p0", "prio:p1", "prio:p2", "prio:p3")
@@ -520,9 +526,20 @@ class PrReviewConfig(_Frozen):
 
 
 class PrTemplateConfig(_Frozen):
+    """`[pr_template]`: body sections `gh_open_pr` requires, by the linked issue's classification."""
+
+    # Fix PRs: every classification outside `FEATURE_TYPES`.
     required_sections: tuple[str, ...] = ("## Repro", "## Cause", "## Fix", "## Verification")
+    # Feature PRs: issues classified in `FEATURE_TYPES`; unset = `required_sections`.
+    feature_sections: tuple[str, ...] | None = None
     require_closing_keyword: bool = True
     branch_prefix: str = Field("farm", pattern=_SLUG_PATTERN)
+
+    def sections_for(self, classification: str | None) -> tuple[str, ...]:
+        """Sections a PR body must contain when its issue is classified `classification`."""
+        if classification in FEATURE_TYPES and self.feature_sections is not None:
+            return self.feature_sections
+        return self.required_sections
 
 
 class MediaConfig(_Frozen):

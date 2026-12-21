@@ -3758,6 +3758,53 @@ def test_gh_open_pr_requires_custom_template_sections(db: Database, tmp_path: Pa
     assert "## Testing" in str(exc.value)
 
 
+_FIX_BODY = "## Repro\nr\n\n## Cause\nc\n\n## Fix\nf\n\n## Verification\nv\n\nFixes #42"
+_FEATURE_BODY = "## Design\nd\n\n## Verification\nv\n\nFixes #42"
+
+
+@pytest.mark.parametrize(
+    ("feature_sections", "classification", "body", "missing"),
+    [
+        (("## Design", "## Verification"), "enhancement", _FEATURE_BODY, None),
+        (("## Design", "## Verification"), "proposal", _FIX_BODY, "## Design"),
+        (("## Design", "## Verification"), "bug", _FEATURE_BODY, "## Repro"),
+        (None, "enhancement", _FEATURE_BODY, "## Repro"),
+        (None, "enhancement", _FIX_BODY, None),
+    ],
+)
+def test_gh_open_pr_picks_template_by_classification(
+    db: Database,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    feature_sections: tuple[str, ...] | None,
+    classification: str,
+    body: str,
+    missing: str | None,
+) -> None:
+    def reached_gates(*_args: Any, **_kwargs: Any) -> None:
+        raise _ReachedGates
+
+    monkeypatch.setattr(host_tools, "_run_pre_publish_gates", reached_gates)
+    profile = RepoProfile(
+        triage=TriageConfig(auto_pr_types=("bug", "enhancement", "proposal")),
+        pr_template=PrTemplateConfig(feature_sections=feature_sections),
+    )
+    bindings, loop, t = _bindings(
+        db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)), repo_profile=profile
+    )
+    db.set_issue_classification(bindings.issue_key, classification)
+    try:
+        tool = next(x for x in build(bindings) if x.name == "gh_open_pr")
+        if missing is None:
+            with pytest.raises(_ReachedGates):
+                tool.execute({"title": "feat: x", "body": body}, _ctx())
+        else:
+            with pytest.raises(RpcCommandError, match=missing):
+                tool.execute({"title": "feat: x", "body": body}, _ctx())
+    finally:
+        _stop_loop(loop, t)
+
+
 def test_gh_open_pr_requires_closes_keyword(db: Database, tmp_path: Path) -> None:
     """gh_open_pr refuses if the body has the four sections but no Fixes/Closes/Resolves keyword."""
     bindings, loop, t = _bindings(db, tmp_path, httpx.MockTransport(lambda r: httpx.Response(500)))

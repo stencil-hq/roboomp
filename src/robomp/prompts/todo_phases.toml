@@ -10,7 +10,7 @@ tasks = [
 name = "Respond"
 tasks = [
   "Branch on the classification (see system prompt)",
-  "Bug: repro_record, fix, open PR. Duplicate: gh_close_duplicate, stop. Else: one gh_post_comment, stop.",
+  "PR workflow (system prompt): implement (bug: repro_record first), open PR. Duplicate: gh_close_duplicate, stop. Else: one gh_post_comment, stop.",
 ]
 
 [[review_pr]]

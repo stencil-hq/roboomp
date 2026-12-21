@@ -43,7 +43,7 @@ from typing import TYPE_CHECKING, Any
 from robomp.git_ops import DirtyState
 from robomp.github_client import CommentInfo, IssueIndexEntry, IssueInfo, PullRequestInfo, RepoInfo
 from robomp.issue_index import entry_state
-from robomp.repo_config import CustomLabelDimension, GateSpec, RepoProfile
+from robomp.repo_config import FEATURE_TYPES, CustomLabelDimension, GateSpec, RepoProfile
 from robomp.sandbox import Workspace
 
 if TYPE_CHECKING:
@@ -378,11 +378,16 @@ def _load_fragments(profile: RepoProfile | None) -> dict[str, str]:
 
 _NEUTRAL_PROFILE = RepoProfile()
 
-_SECTION_GUIDANCE: dict[str, str] = {
+_FIX_GUIDANCE: dict[str, str] = {
     "repro": "<exact command or steps that reproduce the problem, and the observed failure>",
     "cause": "<root cause, citing the responsible code>",
     "fix": "<what changed and why it addresses the cause>",
     "verification": "<commands run and their results: the reproduction now passes and the checks are green>",
+}
+_FEATURE_GUIDANCE: dict[str, str] = {
+    "motivation": "<the issue's ask and what users can do after this change that they could not before>",
+    "design": "<approach and alternatives weighed, citing the touched code; decisions left to the maintainer>",
+    "verification": "<commands run and their results: tests covering the new behavior pass and the checks are green>",
 }
 
 
@@ -446,6 +451,9 @@ def _triage_scope(profile: RepoProfile) -> dict[str, Any]:
     return {
         "primary_types": _ticks(triage.primary_types),
         "auto_pr_types": _ticks(triage.auto_pr_types),
+        "opens_pr": {primary: primary in triage.auto_pr_types for primary in (*triage.primary_types, *FEATURE_TYPES)},
+        "feature_pr_types": _ticks(t for t in FEATURE_TYPES if t in triage.auto_pr_types),
+        "discussion_types": _ticks(t for t in FEATURE_TYPES if t not in triage.auto_pr_types),
         "priority_required_types": _ticks(triage.priority_required_types),
         "priority_labels": _ticks(triage.priority_labels),
         "area_labels": _ticks(triage.area_labels),
@@ -481,13 +489,11 @@ def _pr_review_scope(profile: RepoProfile) -> dict[str, Any]:
     }
 
 
-def _pr_body_template(profile: RepoProfile, issue_number: int | str | None) -> str:
-    template = profile.pr_template
-    blocks = [
-        f"{heading}\n{_SECTION_GUIDANCE.get(heading.lstrip('#').strip().lower(), '<details>')}"
-        for heading in template.required_sections
-    ]
-    if template.require_closing_keyword:
+def _pr_body_template(
+    sections: Iterable[str], guidance: Mapping[str, str], *, closing_keyword: bool, issue_number: int | str | None
+) -> str:
+    blocks = [f"{heading}\n{guidance.get(heading.lstrip('#').strip().lower(), '<details>')}" for heading in sections]
+    if closing_keyword:
         blocks.append(f"Fixes #{issue_number if issue_number is not None else '<N>'}")
     return "\n\n".join(blocks)
 
@@ -499,16 +505,26 @@ def _policy_scope(
     issue_number: int | str | None,
 ) -> dict[str, Any]:
     profile = profile if profile is not None else _NEUTRAL_PROFILE
+    template = profile.pr_template
+    closing = template.require_closing_keyword
+    feature = template.feature_sections or ()
     return {
         "default_branch": default_branch,
         "gates": _gates_scope(profile),
         "triage": _triage_scope(profile),
         "pr_review": _pr_review_scope(profile),
         "pr_template": {
-            "required_sections": _ticks(profile.pr_template.required_sections),
-            "has_required_sections": bool(profile.pr_template.required_sections),
-            "require_closing_keyword": profile.pr_template.require_closing_keyword,
-            "body_template": _pr_body_template(profile, issue_number),
+            "required_sections": _ticks(template.required_sections),
+            "has_required_sections": bool(template.required_sections),
+            "has_feature_template": template.feature_sections is not None,
+            "feature_sections": _ticks(feature),
+            "require_closing_keyword": closing,
+            "body_template": _pr_body_template(
+                template.required_sections, _FIX_GUIDANCE, closing_keyword=closing, issue_number=issue_number
+            ),
+            "feature_body_template": _pr_body_template(
+                feature, _FEATURE_GUIDANCE, closing_keyword=closing, issue_number=issue_number
+            ),
         },
     }
 

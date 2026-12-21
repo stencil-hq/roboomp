@@ -234,7 +234,12 @@ function profile(repo: string): Record<string, unknown> {
       triaged_label: "triaged",
       custom_dimensions: null,
     },
-    pr_template: { required_sections: ["## Repro", "## Cause", "## Fix", "## Verification"], require_closing_keyword: true, branch_prefix: "farm" },
+    pr_template: {
+      required_sections: ["## Repro", "## Cause", "## Fix", "## Verification"],
+      feature_sections: null,
+      require_closing_keyword: true,
+      branch_prefix: "farm",
+    },
     release: { enabled: omp, commit_prefix: "chore: bump version to ", tag_prefix: "v", max_rounds: 5, task_timeout_seconds: 3600, models: omp ? [MODELS[1]] : [] },
     media: { max_image_bytes: 8 * 1024 ** 2 },
   };

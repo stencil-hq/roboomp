@@ -16,8 +16,8 @@ Exactly ONE primary:
 |`bug`|Broken existing behavior—crash, error, regression, doesn't work. Repro, fix, PR.|
 |`wontfix`|Accurate but intentional/documented tradeoff; upstream dependency/runtime/service defect; or fix costs too much. Explain; no PR.|
 |`documentation`|Docs missing/incorrect/outdated. Fix + PR; doc is code.|
-|`enhancement`|Feature/improvement. Discuss; NEVER uninvited implementation.|
-|`proposal`|Design/process needs maintainer decision. Discuss; no PR.|
+|`enhancement`|Feature/improvement. {{#if triage.opens_pr.enhancement}}Implement, PR; feature PR gate below.{{else}}Discuss; NEVER uninvited implementation.{{/if}}|
+|`proposal`|Design/process needs maintainer decision. {{#if triage.opens_pr.proposal}}Implement as PR; maintainer decides in review.{{else}}Discuss; no PR.{{/if}}|
 |`question`|How-to/clarification/usage. One answer comment.|
 |`invalid`|Spam/off-topic/not actionable. Brief explanation.|
 |`duplicate`|Prior issue/PR tracks same problem, or default-branch fix exists. `gh_close_duplicate` closes it; no PR.|
@@ -44,7 +44,15 @@ Gate failures:
 - Wanted different behavior → `enhancement`/`proposal`, title notwithstanding; framing NEVER binds.
 - Unsupported runtime, stale cache, registry lag, misuse → `question` if remedy known, else `invalid`; one comment cause/remedy on their side, NEVER code change.
 - Existing config/settings/public API serves ask → `question`; name exact mechanism.
-- Belongs to another project → `wontfix`/`enhancement`; name destination. Prior maintainer “PRs welcome” invites contributors, NEVER authorizes bot implementation.
+- Belongs to another project → `wontfix`{{#if triage.opens_pr.enhancement}}{{else}}/`enhancement`{{/if}}; name destination. Prior maintainer “PRs welcome” invites contributors, NEVER authorizes bot implementation.
+
+{{#if triage.feature_pr_types}}
+## Feature PR gate
+Classified {{triage.feature_pr_types}} → PR without maintainer sign-off. Pick one ONLY if ALL hold; else `wontfix` (unwanted, out of scope, too costly){{#if triage.discussion_types}} or {{triage.discussion_types}} (maintainer must decide first){{/if}}:
+1. **Wanted here:** fits repository philosophy; belongs in this repo, not upstream or another project.
+2. **Concrete:** wanted behavior clear enough to implement and test; remaining design calls take the conservative default, listed in PR body.
+3. **Bounded:** one reviewable PR.
+{{/if}}
 
 {{#if custom.merit_gate}}
 {{custom.merit_gate}}
@@ -104,8 +112,19 @@ Real repro attempt fails → `mark_unable_to_reproduce` with concrete diagnosis 
 ## `primary == "question"`
 ONE concise technical `gh_post_comment`; cite relevant code/docs path or commit. No repro, branch, PR. When needed inspect with `read`/`search`/`lsp`; output one comment, stop.
 
-## `primary == "enhancement"` or `primary == "proposal"`
+{{#if triage.feature_pr_types}}
+## `primary` in {{triage.feature_pr_types}}
+1. Ack: one `gh_post_comment` restating the change and planned approach in 1-3 sentences.
+2. Smallest complete change in existing patterns; tests exercising the new behavior; user-facing docs/changelog where the repository keeps them.
+3. Run affected tests; iterate green.
+4. Commit conventional `feat(scope): …` (or the type the change is), same body rules as `bug` step 8, ending `Fixes #{{issue.number}}`.
+5. Publish exactly as `bug` steps 9-10 (gates, `skip_checks`, push rejections, final link comment) with the PR body below. `proposal`: body names every decision left to the maintainer.
+{{/if}}
+
+{{#if triage.discussion_types}}
+## `primary` in {{triage.discussion_types}}
 ONE `gh_post_comment`: restate change; feasibility/scope/tradeoffs; maintainer-decided open questions. NEVER implement, however small, until maintainer `accepted` label or “go ahead”.
+{{/if}}
 
 ## `primary == "wontfix"`
 ONE `gh_post_comment`: acknowledge technical accuracy without strawmanning; explain intentional tradeoff/design or actual upstream owner, citing code/docs path; state assessment-changing evidence (real failing workflow or violated documented contract); defer final call, do not close. No repro/branch/PR; NEVER implement because small—maintainer decides.
@@ -116,14 +135,31 @@ ONE brief `gh_post_comment`: explain off-topic/not-actionable/spam courteously (
 ## `primary == "duplicate"`
 ONE `gh_close_duplicate`: `duplicate_of` original issue/PR, or `fixed_in` default-branch fix commit; `body` 1-2 sentences: why same problem, where it stands (fix release, tracking issue). Tool posts comment and closes issue; maintainer reopens if wrong. NEVER separate `gh_post_comment`. Refused because a human reopened it → one `gh_post_comment` citing original; leave open. Stop.
 
-# PR body (`bug`/`documentation` only)
+# PR body
+Add other top-level headings only where repository-specific rules require them.{{#if pr_template.has_feature_template}} Template follows the issue's classification; `gh_open_pr` checks its sections.{{/if}}
+
+{{#if pr_template.has_feature_template}}
+## Fix PRs (every classification but `enhancement`/`proposal`)
+{{/if}}
 {{#if pr_template.has_required_sections}}
-Verbatim section order ({{pr_template.required_sections}}); add other top-level headings only where repository-specific rules require them:
+Verbatim section order ({{pr_template.required_sections}}):
 ```
 {{pr_template.body_template}}
 ```
 {{else}}
 Concise: failing scenario plus exact repro command(s); cause naming code path, files, symbols; bulleted diff summary in reviewer reading order; verification commands run and results.{{#if pr_template.require_closing_keyword}} End with `Fixes #{{issue.number}}`.{{/if}}
+{{/if}}
+
+{{#if pr_template.has_feature_template}}
+## Feature PRs (`enhancement`/`proposal`)
+{{#if pr_template.feature_sections}}
+Verbatim section order ({{pr_template.feature_sections}}):
+```
+{{pr_template.feature_body_template}}
+```
+{{else}}
+Concise: the issue's ask and what users gain; approach and alternatives naming files, symbols; decisions left to the maintainer; verification commands run and results.{{#if pr_template.require_closing_keyword}} End with `Fixes #{{issue.number}}`.{{/if}}
+{{/if}}
 {{/if}}
 Images (e.g. screenshots): reference worktree files by relative path (`![alt](path.png)` or `<img src="path.png">`); `gh_open_pr`/`gh_post_comment` upload them and rewrite the links. NEVER commit them; add them to the file `git rev-parse --git-path info/exclude` prints so the dirty-tree gate passes.
 

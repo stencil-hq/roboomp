@@ -186,14 +186,22 @@ description = "Only when scoped to a specific GPU backend (e.g. `gpu:metal`, `gp
 # PR review inherits `review:p0`..`review:p3`, the conventional-commit type
 # labels, and the issue area/agent/gpu taxonomy above.
 
-# Tern's own PR template opens with `## What changed`; roboomp's bug-fix body
-# follows it. UI changes add `## Visual comparison` / `## Mobile` (see the
-# `triage_rules.md` fragment).
+# Tern's own PR template opens with `## What changed`; roboomp's bug-fix and
+# feature (`enhancement` / `proposal`) bodies follow it. UI changes add
+# `## Visual comparison` / `## Mobile` (see the `triage_rules.md` fragment).
 [profiles.tern.pr_template]
 required_sections = ["## What changed", "## Repro", "## Cause", "## Fix", "## Verification"]
+feature_sections = ["## What changed", "## Design", "## Verification"]
 
 [repos."stencil-hq/tern"]
 profile = "tern"
+
+# Opt-in for this repo only: `enhancement` and `proposal` issues that pass the
+# feature PR gate are implemented and opened as PRs instead of getting a
+# discussion comment that waits for maintainer sign-off. Robomp's default (and
+# every other repo) stays `["bug", "documentation"]`.
+[repos."stencil-hq/tern".triage]
+auto_pr_types = ["bug", "documentation", "enhancement", "proposal"]
 
 [repos."stencil-hq/tern".prompts]
 from_default_branch = true

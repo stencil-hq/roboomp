@@ -165,7 +165,7 @@ export interface ResolvedProfile {
     triaged_label: string | null;
     custom_dimensions: Record<string, CustomDimension> | null;
   };
-  pr_template: { required_sections: string[]; require_closing_keyword: boolean; branch_prefix: string };
+  pr_template: { required_sections: string[]; feature_sections: string[] | null; require_closing_keyword: boolean; branch_prefix: string };
   release: { enabled: boolean; commit_prefix: string; tag_prefix: string; max_rounds: number; task_timeout_seconds: number; models: string[] };
   media: { max_image_bytes: number };
 }

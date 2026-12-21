@@ -2,7 +2,7 @@
 
 Self-hosted GitHub / Forgejo bot that triages issues, fixes bugs, reviews pull requests and babysits releases by driving [`omp --mode rpc`](https://github.com/can1357/oh-my-pi) as a subprocess.
 
-- **Issues** — classify, label, then: reproduce → fix → PR (`bug` / `documentation`), answer (`question`), comment (`enhancement` / `proposal` / `invalid`), or comment-and-close (`duplicate`).
+- **Issues** — classify, label, then: reproduce → fix → PR (`bug` / `documentation`), answer (`question`), comment (`enhancement` / `proposal` / `invalid`), or comment-and-close (`duplicate`). Opt-in per repo: listing `enhancement` / `proposal` in `[repos."owner/repo".triage] auto_pr_types` makes them implement → PR instead.
 - **Follow-ups** — comments and PR review comments resume the same omp session, so the agent keeps its prior reasoning; a restart resumes via `omp --continue`.
 - **PR review** — ranks and labels incoming PRs (`[pr_review]`).
 - **Release sentinel** (opt-in, `[release] enabled = true`) — watches CI for release commits/tags, repairs failures and retags.
@@ -317,7 +317,7 @@ Taxonomy:
 
 - `[triage]` — `primary_types`, `auto_pr_types`, `priority_required_types`, `priority_labels`, `area_labels`, `platform_labels`, `custom_dimensions.<name> = { prefix, parent_label, description }`, `triaged_label`, `needs_info_label`, `duplicate_label` (`""` disables a label).
 - `[pr_review]` — `enabled`, `skip_bots`, `rank_labels`, `type_labels`, `area_labels`, `triaged_label`, `custom_dimensions`.
-- `[pr_template]` — `required_sections`, `require_closing_keyword`, `branch_prefix`.
+- `[pr_template]` — `required_sections` (fix PRs), `feature_sections` (PRs on `enhancement` / `proposal` issues; unset = `required_sections`), `require_closing_keyword`, `branch_prefix`.
 - `[release]` — `enabled`, `commit_prefix`, `tag_prefix`, `max_rounds`, `task_timeout_seconds`, `models`.
 
 ## Reference profiles
