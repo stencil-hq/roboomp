@@ -6,6 +6,7 @@ import asyncio
 import json
 import subprocess
 import threading
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -2521,10 +2522,20 @@ def test_submit_pr_review_range_requires_both_endpoints_anchorable(db: Database,
     assert "dropped=2" in result
 
 
-def test_submit_pr_review_forgejo_fetches_commit_id(db: Database, tmp_path: Path) -> None:
-    """Forgejo anchors inline comments by commit: submit must fetch the PR and
-    include the head sha as commit_id in the reviews POST body."""
-    captured: dict[str, Any] = {}
+def _checkout_review_head(bindings: ToolBindings) -> str:
+    """Make the stub review workspace a git repo; return its HEAD sha."""
+    _init_git_repo(bindings.workspace.repo_dir, "main")
+    head = subprocess.run(
+        ["git", "-C", str(bindings.workspace.repo_dir), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return head.stdout.strip()
+
+
+def _review_commit_handler(captured: dict[str, Any]) -> Callable[[httpx.Request], httpx.Response]:
+    """Serve the PR (head = `captured["pr_head_sha"]`) and its files; capture the review POST."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/repos/octo/widget/pulls/99":
@@ -2533,7 +2544,7 @@ def test_submit_pr_review_forgejo_fetches_commit_id(db: Database, tmp_path: Path
                 json={
                     "number": 99,
                     "html_url": "https://x/octo/widget/pull/99",
-                    "head": {"ref": "fix-crash", "sha": "abc123456789"},
+                    "head": {"ref": "fix-crash", "sha": captured["pr_head_sha"]},
                     "base": {"ref": "main"},
                     "state": "open",
                     "user": {"login": "alice"},
@@ -2555,46 +2566,58 @@ def test_submit_pr_review_forgejo_fetches_commit_id(db: Database, tmp_path: Path
             )
         return httpx.Response(404, json={"message": "unrouted"})
 
-    bindings, loop, t = _review_bindings(db, tmp_path, httpx.MockTransport(handler), platform="forgejo")
+    return handler
+
+
+@pytest.mark.parametrize("platform", ["github", "forgejo"])
+def test_submit_pr_review_pins_review_to_reviewed_commit_when_head_moved(
+    db: Database, tmp_path: Path, platform: str
+) -> None:
+    """A push during the review must not move the findings onto the new head:
+    commit_id is the worktree HEAD, and anchors are left to the platform since
+    the PR files describe the new head's diff (stencil-hq/roboomp#1)."""
+    captured: dict[str, Any] = {"pr_head_sha": "f" * 40}
+    handler = _review_commit_handler(captured)
+    bindings, loop, t = _review_bindings(db, tmp_path, httpx.MockTransport(handler), platform=platform)
+    reviewed = _checkout_review_head(bindings)
     try:
         stage_tool = next(x for x in build(bindings) if x.name == "pr_review_comment")
         submit_tool = next(x for x in build(bindings) if x.name == "submit_pr_review")
         stage_tool.execute({"path": "src/app.py", "line": 12, "body": "in-hunk finding"}, _ctx())
+        stage_tool.execute({"path": "src/app.py", "line": 15, "body": "gap finding"}, _ctx())
         result = submit_tool.execute({"body": "summary"}, _ctx())
     finally:
         _stop_loop(loop, t)
 
     assert "submitted PR review" in result
-    assert captured["body"]["commit_id"] == "abc123456789"
+    assert captured["body"]["commit_id"] == reviewed
+    assert captured["body"]["body"] == "summary"
+    assert [c["body"] for c in captured["body"]["comments"]] == ["in-hunk finding", "gap finding"]
 
 
-def test_submit_pr_review_forgejo_commit_id_fetch_failure_is_swallowed(
-    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """When the PR fetch fails the commit_id is omitted (fail open) and the
-    review still submits without it."""
-    monkeypatch.setattr(GitHubClient, "_TRANSIENT_RETRY_DELAYS", (0.01, 0.01))
+def test_submit_pr_review_validates_anchors_when_head_unchanged(db: Database, tmp_path: Path) -> None:
     captured: dict[str, Any] = {}
+    bindings, loop, t = _review_bindings(db, tmp_path, httpx.MockTransport(_review_commit_handler(captured)))
+    reviewed = _checkout_review_head(bindings)
+    captured["pr_head_sha"] = reviewed
+    try:
+        stage_tool = next(x for x in build(bindings) if x.name == "pr_review_comment")
+        submit_tool = next(x for x in build(bindings) if x.name == "submit_pr_review")
+        stage_tool.execute({"path": "src/app.py", "line": 12, "body": "in-hunk finding"}, _ctx())
+        stage_tool.execute({"path": "src/app.py", "line": 15, "body": "gap finding"}, _ctx())
+        result = submit_tool.execute({"body": "summary"}, _ctx())
+    finally:
+        _stop_loop(loop, t)
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/repos/octo/widget/pulls/99":
-            return httpx.Response(500, json={"message": "internal error"})
-        if request.url.path == "/repos/octo/widget/pulls/99/files":
-            return _pr_files_response(request)
-        if request.url.path.endswith("/reviews"):
-            captured["body"] = json.loads(request.content)
-            return httpx.Response(
-                200,
-                json={
-                    "id": 44,
-                    "user": {"login": "robomp-bot"},
-                    "body": "ok",
-                    "state": "COMMENTED",
-                    "submitted_at": "t",
-                },
-            )
-        return httpx.Response(404, json={"message": "unrouted"})
+    assert "dropped=1" in result
+    assert captured["body"]["commit_id"] == reviewed
+    assert [c["body"] for c in captured["body"]["comments"]] == ["in-hunk finding"]
 
+
+def test_submit_pr_review_omits_commit_id_when_worktree_head_unreadable(db: Database, tmp_path: Path) -> None:
+    """No readable worktree HEAD: submit without commit_id rather than fail."""
+    captured: dict[str, Any] = {"pr_head_sha": "f" * 40}
+    handler = _review_commit_handler(captured)
     bindings, loop, t = _review_bindings(db, tmp_path, httpx.MockTransport(handler), platform="forgejo")
     try:
         stage_tool = next(x for x in build(bindings) if x.name == "pr_review_comment")
