@@ -1,4 +1,4 @@
-"""Console auth: session cookie, replay-token header, CSRF header, disabled console, legacy endpoints."""
+"""Console auth: session cookie, replay-token header, CSRF header, open console, legacy endpoints."""
 
 from __future__ import annotations
 
@@ -37,6 +37,7 @@ MUTATIONS = [
     ("POST", "/api/setup/repos/octo/widget/labels", {"dry_run": True}),
     ("POST", "/api/setup/repos/octo/widget/webhook", None),
     ("POST", "/api/setup/invitations/accept", {"repo": "octo/widget"}),
+    ("POST", "/replay?delivery_id=d1", None),
 ]
 
 
@@ -130,19 +131,25 @@ def test_the_token_header_still_authenticates(settings: Settings) -> None:
     assert events.status_code == 200
 
 
-def test_console_is_disabled_without_a_token(settings: Settings) -> None:
+def test_console_is_open_without_a_token(settings: Settings) -> None:
     app = make_app(settings, auth=False)
     with TestClient(app) as client:
+        db = db_of(app)
+        add_event(db, "d1")
+        finish(db, "d1", "failed", error="boom")
         session = client.get("/api/session").json()
         login = client.post("/api/session", json={"token": "anything"})
-        overview = client.get("/api/overview", headers=AUTH)
+        overview = client.get("/api/overview")
         legacy = client.get("/events")
-        health = client.get("/healthz")
+        cross_site = client.post("/api/runs/d1/retry")
+        retried = client.post("/api/runs/d1/retry", headers={"X-Robomp-Console": "1"})
         page = client.get("/")
     close_database()
-    assert session == {"authenticated": False, "auth_enabled": False}
-    for resp in (login, overview, legacy):
-        assert resp.status_code == 503
-        assert resp.json() == {"detail": "console disabled: set ROBOMP_REPLAY_TOKEN"}
-    assert health.status_code == 200
+    assert session == {"authenticated": True, "auth_enabled": False}
+    assert login.status_code == 409
+    assert overview.status_code == 200
+    assert legacy.status_code == 200
+    # Still no state change without the header a cross-site page cannot send.
+    assert cross_site.status_code == 403
+    assert retried.json() == {"delivery_id": "d1", "state": "queued"}
     assert '"authEnabled":false' in page.text

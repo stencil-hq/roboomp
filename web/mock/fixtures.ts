@@ -44,7 +44,6 @@ export const INSTANCE = {
   started_at: iso(BOOT - (3 * 86400 + 4 * 3600 + 17 * 60) * 1000),
   forge_web_url: "https://github.com",
   github_mode: "proxy" as const,
-  replay_enabled: true,
 };
 
 export const LANE_DEFS: Omit<LaneInfo, "running" | "queued">[] = [

@@ -3,7 +3,7 @@
 // dialogs (⌘K, triage). Pages read it with `useApp()`.
 
 import { type Accessor, createContext, createEffect, createResource, createSignal, type JSX, useContext } from "solid-js";
-import { auth } from "../api/auth";
+import { admitted } from "../api/auth";
 import { api } from "../api/client";
 import { INJECTED } from "../api/config";
 import { createPoll, type Poll } from "../api/poll";
@@ -51,7 +51,7 @@ export function AppProvider(props: { children: JSX.Element }) {
     overview,
     brand: () => config.latest?.instance.brand_name || INJECTED.brandName,
     forgeUrl: () => config.latest?.instance.forge_web_url || INJECTED.forgeWebUrl,
-    canMutate: () => auth() === "unlocked",
+    canMutate: admitted,
     commandOpen,
     setCommandOpen,
     openTriage: (prefill = "") => setTriage({ open: true, prefill }),

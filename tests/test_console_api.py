@@ -62,7 +62,6 @@ def test_config_describes_instance_and_lanes(settings: Settings) -> None:
     close_database()
     assert body["instance"]["bot_login"] == "robomp-bot"
     assert body["instance"]["github_mode"] == "proxy"
-    assert body["instance"]["replay_enabled"] is True
     assert body["repos"] == [REPO]
     (lane,) = body["lanes"]
     assert lane["repos"] == [REPO]

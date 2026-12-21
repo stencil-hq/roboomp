@@ -282,7 +282,7 @@ a.rb-target-key:hover {
 /* ─── Auth gate ─── */
 
 /* Chrome-only frame (no sidebar): the topbar brand and one inset panel with
-   the unlock card or the disabled notice centered in it. */
+   the unlock card centered in it. */
 .rb-gate {
   background: var(--rb-bg);
   display: flex;
@@ -341,10 +341,6 @@ a.rb-target-key:hover {
 
 .rb-gate-card.rb-card {
   padding: 28px;
-}
-
-.rb-gate-wide {
-  width: min(560px, 100%);
 }
 
 .rb-gate-form {

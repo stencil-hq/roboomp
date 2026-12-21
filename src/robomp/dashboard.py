@@ -76,9 +76,10 @@ def render_index(
     The config lands inside a `<script type="application/json">` block that the
     page parses at startup. It holds no secret (anything on the host can fetch
     the page): `authEnabled` says whether a replay token is configured, which
-    the browser exchanges for a session cookie at `/api/session`; the brand
-    name labels the UI, the forge web URL roots issue/PR/release links, and
-    the release-sentinel flag decides whether the Releases panel is shown.
+    the browser exchanges for a session cookie at `/api/session` (false: the
+    console is open); the brand name labels the UI, the forge web URL roots
+    issue/PR/release links, and the release-sentinel flag decides whether the
+    Releases panel is shown.
     """
     config = {
         "authEnabled": auth_enabled,

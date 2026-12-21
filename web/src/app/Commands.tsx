@@ -3,6 +3,7 @@
 
 import { useNavigate } from "@solidjs/router";
 import { createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
+import { auth } from "../api/auth";
 import { api, runAction } from "../api/client";
 import { parseIssueRef, repoPath, runPath, runTarget, stateLabel } from "../api/format";
 import type { RunSummary } from "../api/types";
@@ -94,7 +95,9 @@ export function CommandPalette() {
         keywords: "doctor setup forge webhook",
         onSelect: () => navigate("/setup?online=1"),
       });
-      actions.push({ id: "act:lock", label: "Lock console", icon: "lock", keywords: "logout sign out session", onSelect: () => void lockConsole() });
+      if (auth() === "unlocked") {
+        actions.push({ id: "act:lock", label: "Lock console", icon: "lock", keywords: "logout sign out session", onSelect: () => void lockConsole() });
+      }
     }
     return [
       {

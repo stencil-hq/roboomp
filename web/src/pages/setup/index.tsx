@@ -154,15 +154,7 @@ export default function SetupPage() {
             crumb="setup"
             title="Setup"
             actions={
-              <Show
-                when={app.canMutate()}
-                fallback={
-                  <span class="su-readonly rb-muted">
-                    <Icon name="shield" size={14} />
-                    Read-only: set ROBOMP_REPLAY_TOKEN to run online checks and fixes
-                  </span>
-                }
-              >
+              <Show when={app.canMutate()}>
                 <Show when={online()}>
                   <Button variant="ghost" icon={<Icon name="history" size={14} />} onClick={() => { setOnline(null); setOnlineError(null); setSearch({ online: undefined }, { replace: true }); }}>
                     Back to offline

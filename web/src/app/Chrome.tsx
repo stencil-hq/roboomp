@@ -2,7 +2,7 @@
 
 import { useLocation } from "@solidjs/router";
 import { createEffect, createMemo, For, on, Show } from "solid-js";
-import { setAuth } from "../api/auth";
+import { auth, setAuth } from "../api/auth";
 import { api, runAction } from "../api/client";
 import { fmtDuration, repoPath } from "../api/format";
 import { connection } from "../api/health";
@@ -40,9 +40,11 @@ export function Topbar() {
           <StatusDot tone={state() === "live" ? "live" : state() === "reconnecting" ? "warning" : "idle"} ping={state() === "live"} />
           <span class="rb-live-word">{state() === "live" ? "live" : state() === "reconnecting" ? "reconnecting" : "connecting"}</span>
         </span>
-        <IconButton label="Lock console" onClick={() => void lockConsole()}>
-          <Icon name="lock" />
-        </IconButton>
+        <Show when={auth() === "unlocked"}>
+          <IconButton label="Lock console" onClick={() => void lockConsole()}>
+            <Icon name="lock" />
+          </IconButton>
+        </Show>
         <a class="rb-icon-btn" href={DOCS_URL} target="_blank" rel="noopener noreferrer" aria-label="Documentation" title="Documentation">
           <Icon name="book" />
         </a>

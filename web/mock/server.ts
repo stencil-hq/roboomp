@@ -8,8 +8,8 @@
 // Auth mirrors robomp's console: POST /api/session {token: "mock-token"} sets
 // the HttpOnly `robomp_console` cookie; every other /api/* answers 401 without
 // it, and mutations also need `X-Robomp-Console: 1` (else 403).
-//   MOCK_READONLY=1   no replay token configured: page says authEnabled=false,
-//                     /api/* answers 503 "console disabled" (except GET /api/session)
+//   MOCK_OPEN=1       no replay token configured: page says authEnabled=false,
+//                     /api/* needs no session (mutations still need the header)
 //   MOCK_AUTOLOGIN=1  GET /api/session (and GET /) issue the cookie, so the
 //                     console opens unlocked; "Lock console" still locks it
 //                     until the next unlock or a mock restart
@@ -52,13 +52,12 @@ import {
 
 const PORT = Number(process.env.MOCK_PORT ?? 8080);
 const TOKEN = "mock-token";
-const AUTH_ENABLED = !process.env.MOCK_READONLY;
+const AUTH_ENABLED = !process.env.MOCK_OPEN;
 const AUTOLOGIN = Boolean(process.env.MOCK_AUTOLOGIN);
 const COOKIE = "robomp_console";
 const SESSION = "mock-session";
 // Set by "Lock console" so autologin does not immediately unlock again.
 const LOCKED_MARKER = "robomp_mock_locked";
-const DISABLED = "console disabled: set ROBOMP_REPLAY_TOKEN";
 
 function cookies(request: Request): Map<string, string> {
   const out = new Map<string, string>();
@@ -434,13 +433,13 @@ async function handle(request: Request): Promise<Response> {
 
   if (path === "/api/session") {
     if (method === "GET") {
-      if (!AUTH_ENABLED) return json({ authenticated: false, auth_enabled: false });
+      if (!AUTH_ENABLED) return json({ authenticated: true, auth_enabled: false });
       if (jar.get(COOKIE) === SESSION) return json({ authenticated: true, auth_enabled: true });
       if (autologin) return withCookies(json({ authenticated: true, auth_enabled: true }), issueSession());
       return json({ authenticated: false, auth_enabled: true });
     }
-    if (!AUTH_ENABLED) return fail(503, DISABLED);
     if (method === "POST") {
+      if (!AUTH_ENABLED) return fail(409, "the console is open: ROBOMP_REPLAY_TOKEN is not set");
       if ((await body(request)).token !== TOKEN) return fail(401, "invalid token");
       return withCookies(json({ authenticated: true }), issueSession());
     }
@@ -450,10 +449,9 @@ async function handle(request: Request): Promise<Response> {
     return fail(405, "method not allowed");
   }
   if (path.startsWith("/api/")) {
-    if (!AUTH_ENABLED) return fail(503, DISABLED);
-    if (jar.get(COOKIE) !== SESSION) return fail(401, "unauthenticated");
+    if (AUTH_ENABLED && jar.get(COOKIE) !== SESSION) return fail(401, "unauthenticated");
     if (method !== "GET" && request.headers.get("x-robomp-console") !== "1") {
-      return fail(403, "cookie-authenticated requests that change state need X-Robomp-Console: 1");
+      return fail(403, "requests that change state need X-Robomp-Console: 1");
     }
   }
 
@@ -674,5 +672,5 @@ async function handle(request: Request): Promise<Response> {
 
 Bun.serve({ port: PORT, idleTimeout: 0, fetch: handle });
 console.log(
-  `robomp mock API on http://127.0.0.1:${PORT}  (${AUTH_ENABLED ? `replay token: ${TOKEN}${AUTOLOGIN ? ", autologin" : ""}` : "console disabled"})`,
+  `roboomp mock API on http://127.0.0.1:${PORT}  (${AUTH_ENABLED ? `replay token: ${TOKEN}${AUTOLOGIN ? ", autologin" : ""}` : "console open"})`,
 );

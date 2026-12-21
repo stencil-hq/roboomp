@@ -79,7 +79,6 @@ export interface InstanceInfo {
   started_at: string;
   forge_web_url: string;
   github_mode: "proxy" | "pat";
-  replay_enabled: boolean;
 }
 
 export interface ConfigResponse {

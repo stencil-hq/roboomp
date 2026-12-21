@@ -1,20 +1,19 @@
-// Console auth gate. The app (and every poll/stream in it) mounts only while
-// the browser holds a session; otherwise a chrome-only frame shows the unlock
-// form or the "console disabled" notice. The router stays mounted around the
-// gate, so the current URL survives a lock/unlock round trip.
+// Console auth gate. The app (and every poll/stream in it) mounts while the
+// console is open (no replay token) or the browser holds a session; otherwise
+// a chrome-only frame shows the unlock form. The router stays mounted around
+// the gate, so the current URL survives a lock/unlock round trip.
 
 import { createEffect, createSignal, type JSX, onMount, Show } from "solid-js";
-import { auth, registerSessionCheck, setAuth } from "../api/auth";
+import { admitted, auth, registerSessionCheck, setAuth } from "../api/auth";
 import { ApiError, api } from "../api/client";
 import { INJECTED } from "../api/config";
-import { Button, Callout, Card, CodeBlock, EmptyState, Field, Icon, Input, installSpotlight } from "../ui";
+import { Button, Callout, Card, Field, Icon, Input, installSpotlight } from "../ui";
 import { RobompMark } from "./layout";
 
 async function checkSession(): Promise<"ok" | "unreachable"> {
   try {
     const session = await api.session({ silent: true });
-    if (session.auth_enabled === false) setAuth("disabled");
-    else setAuth(session.authenticated ? "unlocked" : "locked");
+    setAuth(session.auth_enabled === false ? "open" : session.authenticated ? "unlocked" : "locked");
     return "ok";
   } catch {
     return "unreachable";
@@ -34,12 +33,10 @@ export function AuthGate(props: { children: JSX.Element }) {
     if (auth() === "checking") void check();
   });
   createEffect(() => {
-    const state = auth();
-    if (state === "locked") document.title = `Unlock · ${INJECTED.brandName}`;
-    else if (state === "disabled") document.title = `Console disabled · ${INJECTED.brandName}`;
+    if (auth() === "locked") document.title = `Unlock · ${INJECTED.brandName}`;
   });
   return (
-    <Show when={auth() === "unlocked"} fallback={<GateFrame state={auth()} unreachable={unreachable()} onRetry={() => void check()} />}>
+    <Show when={admitted()} fallback={<GateFrame state={auth()} unreachable={unreachable()} onRetry={() => void check()} />}>
       {props.children}
     </Show>
   );
@@ -63,9 +60,6 @@ function GateFrame(props: { state: string; unreachable: boolean; onRetry: () => 
       <main class="rb-gate-panel" id="rb-main">
         <Show when={props.state === "locked"}>
           <UnlockCard />
-        </Show>
-        <Show when={props.state === "disabled"}>
-          <DisabledNotice />
         </Show>
         <Show when={props.state === "checking"}>
           <Show when={props.unreachable} fallback={<p class="rb-gate-checking rb-muted">Checking session…</p>}>
@@ -148,20 +142,6 @@ function UnlockCard() {
           This browser stays unlocked for 30 days, or until the token changes.
         </p>
       </form>
-    </Card>
-  );
-}
-
-function DisabledNotice() {
-  return (
-    <Card class="rb-gate-wide rb-rise">
-      <EmptyState icon="lock" title="Console disabled">
-        No replay token is configured, so the console API is switched off. Set <code class="rb-inline-code">ROBOMP_REPLAY_TOKEN</code> in the
-        deployment's <code class="rb-inline-code">.env</code> and restart roboomp, then unlock this page with that token.
-      </EmptyState>
-      <CodeBlock filename=".env" copy>
-        {"# generate a value with: openssl rand -hex 32\nROBOMP_REPLAY_TOKEN="}
-      </CodeBlock>
     </Card>
   );
 }

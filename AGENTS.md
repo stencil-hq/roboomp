@@ -48,7 +48,7 @@ uv run robomp serve
 Frontend:
 
 ```
-bun --cwd=web run dev:mock       # mock console API on :8080 (MOCK_PORT, MOCK_AUTOLOGIN=1 unlocked, MOCK_READONLY=1 disabled; token mock-token)
+bun --cwd=web run dev:mock       # mock console API on :8080 (MOCK_PORT, MOCK_AUTOLOGIN=1 unlocked, MOCK_OPEN=1 no token; token mock-token)
 bun --cwd=web run dev            # vite dev server, proxies /api to ROBOMP_DEV_API (default http://127.0.0.1:8080)
 bun --cwd=web run build          # emits src/robomp/static/
 bun --cwd=web run test

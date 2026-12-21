@@ -385,18 +385,10 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
             log.info("duplicate", extra={"event": x_github_event, "delivery": x_github_delivery})
         return JSONResponse({"delivery": x_github_delivery, "state": "queued"}, status_code=202)
 
-    @app.post("/replay")
-    async def replay(
-        request: Request,
-        x_robomp_token: str | None = Header(None, alias="X-Robomp-Replay-Token"),
-        delivery_id: str = "",
-    ) -> JSONResponse:
+    # The legacy endpoints expose the same data and actions as the console API, so they share its auth.
+    @app.post("/replay", dependencies=[Depends(console.require_console)])
+    async def replay(request: Request, delivery_id: str = "") -> JSONResponse:
         bag = request.app.state.bag
-        cfg: Settings = bag["settings"]
-        if cfg.replay_token is None:
-            raise HTTPException(404, "replay disabled")
-        if x_robomp_token != cfg.replay_token.get_secret_value():
-            raise HTTPException(401, "invalid replay token")
         db: Database = bag["db"]
         row = db.get_event(delivery_id)
         if row is None:
@@ -406,7 +398,6 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
         bag["pool"].wake()
         return JSONResponse({"delivery": delivery_id, "state": "queued"})
 
-    # The legacy inspection endpoints expose the same data as the console API, so they share its auth.
     @app.get("/events", dependencies=[Depends(console.require_console)])
     async def events(request: Request, limit: int = 50) -> dict[str, Any]:
         rows = request.app.state.bag["db"].list_events(limit=limit)

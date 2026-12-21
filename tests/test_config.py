@@ -74,14 +74,14 @@ def test_allowlist_csv_parsing(monkeypatch: pytest.MonkeyPatch, env: dict[str, s
     assert cfg.repo_allowlist == frozenset({"alpha/one", "beta/two", "gamma/three"})
 
 
-def test_blank_replay_token_treated_as_disabled(monkeypatch: pytest.MonkeyPatch, env: dict[str, str]) -> None:
+def test_blank_replay_token_treated_as_unset(monkeypatch: pytest.MonkeyPatch, env: dict[str, str]) -> None:
     monkeypatch.setenv("ROBOMP_REPLAY_TOKEN", "")
     reset_settings_cache()
     cfg = Settings()  # type: ignore[call-arg]
     assert cfg.replay_token is None
 
 
-def test_whitespace_replay_token_treated_as_disabled(monkeypatch: pytest.MonkeyPatch, env: dict[str, str]) -> None:
+def test_whitespace_replay_token_treated_as_unset(monkeypatch: pytest.MonkeyPatch, env: dict[str, str]) -> None:
     monkeypatch.setenv("ROBOMP_REPLAY_TOKEN", "   ")
     reset_settings_cache()
     cfg = Settings()  # type: ignore[call-arg]

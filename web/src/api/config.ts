@@ -5,7 +5,7 @@
 // obtained at POST /api/session (see auth.ts).
 
 export interface InjectedConfig {
-  /** A replay token is configured; false means the console API answers 503. */
+  /** A replay token is configured; false means the console is open (no unlock). */
   authEnabled: boolean;
   brandName: string;
   forgeWebUrl: string;

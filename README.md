@@ -350,13 +350,13 @@ Global option: `--config PATH`.
 
 ## HTTP endpoints
 
-`POST /webhook/github` (HMAC-SHA256; bad signature → `401`, accepted → `202`, deduplicated on delivery ID), `GET /healthz` and `/readyz` are open. `GET /events`, `/issues`, `/releases` and the console API need the replay token (below); `POST /replay` needs the `X-Robomp-Replay-Token` header. The operator console is served at `/`.
+`POST /webhook/github` (HMAC-SHA256; bad signature → `401`, accepted → `202`, deduplicated on delivery ID), `GET /healthz` and `/readyz` are open. `GET /events`, `/issues`, `/releases`, `POST /replay` and the console API share the console's optional auth (below). The operator console is served at `/`.
 
 ### Operator console
 
 The console (built from `web/`) is served at `/` and at its client routes (`/queue`, `/runs`, `/runs/<delivery>`, `/logs`, `/repos`, `/repos/<owner>/<name>`, `/setup`), so links deep-link.
 
-Access needs `ROBOMP_REPLAY_TOKEN`; without it the console API answers `503`. Unlock the console once per browser by entering the token: roboomp exchanges it for an HttpOnly, SameSite=Strict session cookie (30 days; rotating the token signs every browser out) and never puts the token in the page, which anything on the host, agents included, can fetch. Scripts send the token as `X-Robomp-Replay-Token` instead (`curl -H "X-Robomp-Replay-Token: $ROBOMP_REPLAY_TOKEN" http://localhost:8080/api/overview`).
+`ROBOMP_REPLAY_TOKEN` is optional. Unset, the console is open to anyone who can reach roboomp, agents on the host included; requests that change state only need the `X-Robomp-Console: 1` header, which cross-site pages cannot send. Set, it locks the console: unlock it once per browser by entering the token, which roboomp exchanges for an HttpOnly, SameSite=Strict session cookie (30 days; rotating the token signs every browser out) and never puts in the page. Scripts send the token as `X-Robomp-Replay-Token` instead (`curl -H "X-Robomp-Replay-Token: $ROBOMP_REPLAY_TOKEN" http://localhost:8080/api/overview`).
 
 Set `ROBOMP_PUBLIC_URL` (e.g. `https://robomp.example.com`) so the setup page can check and repair each repository's webhook at `<public_url>/webhook/github`; in proxy mode gh-proxy needs `ROBOMP_PUBLIC_URL` and `GITHUB_WEBHOOK_SECRET` too and only ever writes a webhook pointing there.
 
@@ -414,6 +414,6 @@ bun --cwd=web run dev          # Vite on :5173, proxies /api, /healthz, /webhook
 ```
 
 - `ROBOMP_DEV_API` (default `http://127.0.0.1:8080`) points Vite at the backend: the mock, or a real `uv run robomp serve`. Vite copies the backend's injected page config, and the proxy keeps everything same-origin, so the `robomp_console` session cookie works as in production.
-- The mock's replay token is `mock-token`. `MOCK_AUTOLOGIN=1 bun --cwd=web run dev:mock` opens the console already unlocked; `MOCK_READONLY=1` simulates a deployment without `ROBOMP_REPLAY_TOKEN` (console disabled).
+- The mock's replay token is `mock-token`. `MOCK_AUTOLOGIN=1 bun --cwd=web run dev:mock` opens the console already unlocked; `MOCK_OPEN=1` simulates a deployment without `ROBOMP_REPLAY_TOKEN` (console open).
 
 Integration smoke test: `ROBOMP_INTEGRATION=1 uv run pytest tests/test_worker_smoke.py` (needs `omp` on `PATH`).

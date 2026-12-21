@@ -370,7 +370,7 @@ GITHUB_WEBHOOK_SECRET=
 {optional_gateway}# Model provider keys, when the agent talks to providers directly.
 # ANTHROPIC_API_KEY=
 # OPENAI_API_KEY=
-# Token for the dashboard's replay button (unset = replay disabled).
+# Locks the operator console (unset = open to anyone who can reach roboomp).
 # ROBOMP_REPLAY_TOKEN=
 """
 

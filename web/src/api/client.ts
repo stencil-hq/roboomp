@@ -1,11 +1,10 @@
 // Typed fetch layer for /api. Auth is the same-origin HttpOnly session cookie;
 // every non-GET also sends `X-Robomp-Console: 1` (the server's CSRF guard).
 // Every failure becomes an ApiError; unless `silent`, it is also surfaced as a
-// danger toast. 401 sends the app back to the unlock gate, 503 "console
-// disabled" to the disabled notice (no toast for either).
+// danger toast. 401 sends the app back to the unlock gate (no toast).
 
 import { toast } from "../ui";
-import { reportDisabled, reportUnauthenticated } from "./auth";
+import { reportUnauthenticated } from "./auth";
 import { qs, repoSegment } from "./query";
 import type {
   BacklogResponse,
@@ -93,10 +92,6 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     // POST /api/session's own 401 means "wrong token" and is shown inline.
     if (error.status === 401 && path !== "/api/session") {
       reportUnauthenticated();
-      throw error;
-    }
-    if (error.status === 503 && error.detail.startsWith("console disabled")) {
-      reportDisabled();
       throw error;
     }
     if (!options.silent) {

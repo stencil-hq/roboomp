@@ -5,14 +5,15 @@ dependencies through `request.app.state.bag` (`settings`, `db`, `github`,
 `pool`, `console`). SQLite and file reads run in worker threads so a slow
 query or a large session file never stalls the event loop.
 
-Auth. Every `/api/*` route except `GET /api/session` needs either the
-`X-Robomp-Replay-Token` header (CLI, curl) or the `robomp_console` session
-cookie that `POST /api/session` issues for the replay token. The cookie is an
-HMAC of a fixed label keyed by the token, so rotating the token ends every
-session. Cookie-authenticated mutations also need `X-Robomp-Console: 1`
-(cross-site requests cannot set it without a CORS preflight robomp never
-grants). Without a configured token the console API answers 503. The token
-is never embedded in the page: agents on the same host can fetch `/`.
+Auth. `ROBOMP_REPLAY_TOKEN` is optional. Unset, the console is open: every
+`/api/*` route admits anyone who can reach robomp. Set, every route except
+`GET /api/session` needs either the `X-Robomp-Replay-Token` header (CLI,
+curl) or the `robomp_console` session cookie that `POST /api/session` issues
+for the token. The cookie is an HMAC of a fixed label keyed by the token, so
+rotating the token ends every session. Either way, a mutation without the
+token header needs `X-Robomp-Console: 1` (cross-site requests cannot set it
+without a CORS preflight robomp never grants). The token is never embedded in
+the page: agents on the same host can fetch `/`.
 """
 
 from __future__ import annotations
@@ -74,7 +75,6 @@ SESSION_COOKIE = "robomp_console"
 SESSION_MAX_AGE_SECONDS = 30 * 24 * 3600
 _SESSION_LABEL = b"robomp-console-session-v1"
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-_DISABLED = "console disabled: set ROBOMP_REPLAY_TOKEN"
 
 
 def _equal(a: str, b: str) -> bool:
@@ -86,25 +86,22 @@ def session_cookie_value(token: str) -> str:
     return hmac.new(token.encode("utf-8"), _SESSION_LABEL, hashlib.sha256).hexdigest()
 
 
-def _replay_token(request: Request) -> str:
-    settings: Settings = request.app.state.bag["settings"]
-    if settings.replay_token is None:
-        raise HTTPException(503, _DISABLED)
-    return settings.replay_token.get_secret_value()
-
-
 def require_console(request: Request) -> None:
-    """Admit the replay-token header, or the session cookie (plus `X-Robomp-Console: 1` on mutations)."""
-    token = _replay_token(request)
-    header = request.headers.get("X-Robomp-Replay-Token")
-    if header is not None and _equal(header, token):
-        return
-    cookie = request.cookies.get(SESSION_COOKIE)
-    if cookie is not None and _equal(cookie, session_cookie_value(token)):
-        if request.method not in _SAFE_METHODS and request.headers.get("X-Robomp-Console") != "1":
-            raise HTTPException(403, "cookie-authenticated requests that change state need X-Robomp-Console: 1")
-        return
-    raise HTTPException(401, "unauthenticated")
+    """Admit anyone while no replay token is configured, else the token header or the session cookie.
+
+    Mutations not carrying the token header also need `X-Robomp-Console: 1` (CSRF guard).
+    """
+    settings: Settings = request.app.state.bag["settings"]
+    if settings.replay_token is not None:
+        token = settings.replay_token.get_secret_value()
+        header = request.headers.get("X-Robomp-Replay-Token")
+        if header is not None and _equal(header, token):
+            return
+        cookie = request.cookies.get(SESSION_COOKIE)
+        if cookie is None or not _equal(cookie, session_cookie_value(token)):
+            raise HTTPException(401, "unauthenticated")
+    if request.method not in _SAFE_METHODS and request.headers.get("X-Robomp-Console") != "1":
+        raise HTTPException(403, "requests that change state need X-Robomp-Console: 1")
 
 
 # Session routes authenticate themselves; everything on `router` goes through `require_console`.
@@ -382,10 +379,10 @@ class SessionBody(BaseModel):
 
 @session_router.get("/session")
 async def api_session(request: Request) -> dict[str, bool]:
-    """Whether this browser holds a valid console session, and whether the console is enabled at all."""
+    """Whether this browser may use the console, and whether that needs a session (a replay token is set)."""
     settings: Settings = _bag(request)["settings"]
     if settings.replay_token is None:
-        return {"authenticated": False, "auth_enabled": False}
+        return {"authenticated": True, "auth_enabled": False}
     cookie = request.cookies.get(SESSION_COOKIE)
     expected = session_cookie_value(settings.replay_token.get_secret_value())
     return {"authenticated": cookie is not None and _equal(cookie, expected), "auth_enabled": True}
@@ -393,8 +390,11 @@ async def api_session(request: Request) -> dict[str, bool]:
 
 @session_router.post("/session")
 async def api_session_login(request: Request, body: SessionBody, response: Response) -> dict[str, bool]:
-    """Exchange the replay token for the HttpOnly session cookie."""
-    token = _replay_token(request)
+    """Exchange the replay token for the HttpOnly session cookie; 409 when no token is configured (console open)."""
+    settings: Settings = _bag(request)["settings"]
+    if settings.replay_token is None:
+        raise HTTPException(409, "the console is open: ROBOMP_REPLAY_TOKEN is not set")
+    token = settings.replay_token.get_secret_value()
     if not _equal(body.token, token):
         raise HTTPException(401, "invalid token")
     response.set_cookie(
@@ -411,7 +411,6 @@ async def api_session_login(request: Request, body: SessionBody, response: Respo
 
 @session_router.delete("/session")
 async def api_session_logout(request: Request, response: Response) -> dict[str, bool]:
-    _replay_token(request)
     response.delete_cookie(
         SESSION_COOKIE, path="/", httponly=True, samesite="strict", secure=request.url.scheme == "https"
     )
@@ -523,7 +522,6 @@ async def api_config(request: Request) -> dict[str, Any]:
             "started_at": _iso(started),
             "forge_web_url": cfg.forge_web_url.rstrip("/"),
             "github_mode": "proxy" if cfg.resolved_github_mode == "proxy" else "pat",
-            "replay_enabled": cfg.replay_token is not None,
         },
         "lanes": console.lane_infos(active),
         "repos": list(console.repos),
@@ -1680,14 +1678,6 @@ async def _setup_payload(bag: dict[str, Any], *, online: bool) -> dict[str, Any]
             hook_url = webhook_url(cfg.public_url)
         except ValueError as exc:
             problems.append({"severity": "error", "message": f"ROBOMP_PUBLIC_URL: {exc}", "repo": None})
-    if cfg.replay_token is None:
-        problems.append(
-            {
-                "severity": "warning",
-                "message": "ROBOMP_REPLAY_TOKEN is not set: console actions are disabled",
-                "repo": None,
-            }
-        )
     if online:
         invitations: list[RepoInvitation] | Exception
         try:

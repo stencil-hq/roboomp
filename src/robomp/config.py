@@ -288,7 +288,8 @@ class Settings(BaseSettings):
     # from it to check and repair repository webhooks. Unset: those checks skip.
     public_url: str | None = Field(None, alias="ROBOMP_PUBLIC_URL")
 
-    # Dev-only replay header value; if empty, /replay is disabled
+    # Optional lock on the operator console (`/api/*`, `/events`, `/issues`,
+    # `/releases`, `POST /replay`); unset leaves it open.
     replay_token: SecretStr | None = Field(None, alias="ROBOMP_REPLAY_TOKEN")
 
     # Per-submitter rate limiting. `window_seconds` defines the rolling window;
@@ -398,9 +399,9 @@ class Settings(BaseSettings):
     @field_validator("replay_token", mode="before")
     @classmethod
     def _blank_replay_disables(cls, value: object) -> object:
-        # Treat empty/whitespace strings as 'disabled'. Without this, an empty
-        # ROBOMP_REPLAY_TOKEN becomes SecretStr("") which the server would
-        # happily compare against an empty X-Robomp-Replay-Token header.
+        # Treat empty/whitespace strings as unset (console open). Without this,
+        # an empty ROBOMP_REPLAY_TOKEN becomes SecretStr("") which the server
+        # would happily compare against an empty X-Robomp-Replay-Token header.
         if isinstance(value, str) and not value.strip():
             return None
         if hasattr(value, "get_secret_value"):

@@ -1,12 +1,5 @@
 /* Setup checklist. Scoped with an `su-` prefix. */
 
-.su-readonly {
-  align-items: center;
-  display: inline-flex;
-  font-size: 12.5px;
-  gap: 6px;
-}
-
 .su-mode {
   align-items: center;
   display: flex;
