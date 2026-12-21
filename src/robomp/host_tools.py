@@ -2515,6 +2515,18 @@ def _filter_anchorable_comments(staged: list[Any], files: list[PullRequestFileIn
     return anchorable, dropped
 
 
+def _pr_head_moved(bindings: ToolBindings, reviewed_sha: str) -> bool:
+    """True when the PR head is known to differ from the reviewed commit."""
+    try:
+        pr = _run_coro(
+            bindings.loop,
+            bindings.github.get_pull_request(repo=bindings.repo.full_name, number=bindings.default_comment_number),
+        )
+    except GitHubError:
+        return False
+    return bool(pr.head_sha) and pr.head_sha != reviewed_sha
+
+
 def _build_submit_pr_review(bindings: ToolBindings) -> HostTool[Any, Any]:
     def execute(args: dict[str, Any], _ctx: HostToolContext[Any]) -> str:
         _require_review_mode(bindings, "submit_pr_review", args)
@@ -2529,24 +2541,18 @@ def _build_submit_pr_review(bindings: ToolBindings) -> HostTool[Any, Any]:
             _raise_command(msg)
         staged = bindings.db.list_staged_review_comments(bindings.issue_key)
         comments = [_review_comment_to_payload(comment) for comment in staged]
-        # commit_id is only needed by Forgejo to anchor inline review comments.
-        # GitHub's reviews endpoint ignores it, so skip the extra API call.
-        commit_id: str | None = None
-        if getattr(bindings.github, "_platform", "github") == "forgejo":
-            try:
-                pr = _run_coro(
-                    bindings.loop,
-                    bindings.github.get_pull_request(
-                        repo=bindings.repo.full_name,
-                        number=bindings.default_comment_number,
-                    ),
-                )
-                commit_id = pr.head_sha or None
-            except GitHubError:
-                commit_id = None
+        # Pin the review to the commit the agent reviewed: the worktree HEAD.
+        # Without commit_id GitHub records the review against the PR head at
+        # submit time, so a push mid-review moves the findings onto a commit
+        # they don't describe. Forgejo also needs it to anchor inline comments.
+        head = _run_repo_command(bindings, ["git", "rev-parse", "HEAD"])
+        commit_id = (head.stdout.strip() if head.returncode == 0 else "") or None
         body = body.strip()
         dropped: list[Any] = []
-        if staged:
+        # The PR files describe the current head's diff; once the head has moved
+        # past the reviewed commit, they can't validate its anchors. Leave those
+        # to the platform; the 422/500 fallback below catches a bad batch.
+        if staged and not (commit_id is not None and _pr_head_moved(bindings, commit_id)):
             try:
                 pr_files = _run_coro(
                     bindings.loop,
