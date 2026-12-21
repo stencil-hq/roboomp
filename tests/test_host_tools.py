@@ -549,10 +549,7 @@ def test_pre_publish_gates_default_profile_runs_nothing(
     stages: tuple[GateStage, ...] = ("push", "open_pr", "retag")
     try:
         for stage in stages:
-            for skip in (False, True):
-                host_tools._run_pre_publish_gates(
-                    bindings, {}, tool_name="gh_push_branch", stage=stage, stage_label=stage, skip_checks=skip
-                )
+            host_tools._run_pre_publish_gates(bindings, {}, tool_name="gh_push_branch", stage=stage, stage_label=stage)
     finally:
         _stop_loop(loop, thread)
 
@@ -607,8 +604,53 @@ def test_pre_publish_gates_skip_package_json_gate_without_script(
     assert captured == [("bun", "check")]
 
 
-def test_pre_publish_gates_skip_checks_audits_each_gate_but_still_probes_before_mutating(
+def test_pre_publish_gates_skip_gates_bypasses_only_the_named_gate(
     db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bindings, loop, thread = _bindings(
+        db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)), repo_profile=_PY_PROFILE
+    )
+    (bindings.workspace.repo_dir / "pyproject.toml").write_text("[project]\nname = 'x'\n", encoding="utf-8")
+    failing = {("ruff", "check", "."), ("pytest", "-q")}
+
+    def respond(cmd: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(list(cmd), 1 if cmd in failing else 0, "", "boom" if cmd in failing else "")
+
+    captured = _record_repo_commands(monkeypatch, respond)
+    args = {"skip_gates": ["ruff-check"]}
+    try:
+        with pytest.raises(RpcCommandError) as exc:
+            host_tools._run_pre_publish_gates(
+                bindings, args, tool_name="gh_open_pr", stage="open_pr", stage_label="open PR"
+            )
+        failing.discard(("pytest", "-q"))
+        skipped = host_tools._run_pre_publish_gates(
+            bindings, args, tool_name="gh_open_pr", stage="open_pr", stage_label="open PR"
+        )
+    finally:
+        _stop_loop(loop, thread)
+
+    # The named gate never runs; the gates around it still do, and a red one still blocks.
+    assert "the `pytest` gate (`pytest -q`) failed" in str(exc.value)
+    assert ("ruff", "check", ".") not in captured
+    assert captured.count(("ruff", "format", ".")) == 2
+    assert captured.count(("pytest", "-q")) == 2
+    assert skipped == ["ruff-check"]
+    skip_row = {"skipped": "ruff-check", "command": "ruff check .", "reason": "skip_gates"}
+    assert [result for result, _err in _audit_rows(db, "gh_open_pr") if result] == [skip_row, skip_row]
+
+
+@pytest.mark.parametrize(
+    ("skip_gates", "expected"),
+    [
+        (["ruff-chek"], "unknown gate in `skip_gates`: `ruff-chek`. The push gates are `ruff-format`, `ruff-check`"),
+        # `pytest` gates opening a PR only, so a push cannot bypass it.
+        (["pytest"], "unknown gate in `skip_gates`: `pytest`"),
+        ("ruff-check", "`skip_gates` must be a list of gate names"),
+    ],
+)
+def test_pre_publish_gates_refuse_unknown_or_malformed_skip_gates(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skip_gates: object, expected: str
 ) -> None:
     bindings, loop, thread = _bindings(
         db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)), repo_profile=_PY_PROFILE
@@ -616,23 +658,20 @@ def test_pre_publish_gates_skip_checks_audits_each_gate_but_still_probes_before_
     (bindings.workspace.repo_dir / "pyproject.toml").write_text("[project]\nname = 'x'\n", encoding="utf-8")
     captured = _record_repo_commands(monkeypatch)
     try:
-        host_tools._run_pre_publish_gates(
-            bindings, {}, tool_name="gh_open_pr", stage="open_pr", stage_label="open PR", skip_checks=True
-        )
+        with pytest.raises(RpcCommandError) as exc:
+            host_tools._run_pre_publish_gates(
+                bindings, {"skip_gates": skip_gates}, tool_name="gh_push_branch", stage="push", stage_label="push"
+            )
     finally:
         _stop_loop(loop, thread)
 
-    assert captured == [_GIT_STATUS]
-    assert [result for result, _err in _audit_rows(db, "gh_open_pr")] == [
-        {"skipped": "ruff-format", "command": "ruff format .", "reason": "skip_checks=true"},
-        {"skipped": "ruff-check", "command": "ruff check .", "reason": "skip_checks=true"},
-        {"skipped": "pytest", "command": "pytest -q", "reason": "skip_checks=true"},
-    ]
+    assert expected in str(exc.value)
+    assert captured == []
 
 
-@pytest.mark.parametrize("skip_checks", [False, True])
+@pytest.mark.parametrize("args", [{}, {"skip_gates": ["ruff-format"]}])
 def test_pre_publish_gates_refuse_dirty_tree_before_mutating_gate(
-    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skip_checks: bool
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: dict[str, Any]
 ) -> None:
     bindings, loop, thread = _bindings(
         db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)), repo_profile=_PY_PROFILE
@@ -647,7 +686,7 @@ def test_pre_publish_gates_refuse_dirty_tree_before_mutating_gate(
     try:
         with pytest.raises(RpcCommandError) as exc:
             host_tools._run_pre_publish_gates(
-                bindings, {}, tool_name="gh_push_branch", stage="push", stage_label="push", skip_checks=skip_checks
+                bindings, args, tool_name="gh_push_branch", stage="push", stage_label="push"
             )
     finally:
         _stop_loop(loop, thread)
@@ -4545,15 +4584,14 @@ def test_gh_push_branch_aborts_on_failed_bun_check(
     assert "TypeError: property missing" in row["error"]
 
 
-def test_gh_push_branch_skip_checks_bypasses_failing_bun_check(
+def test_gh_push_branch_skip_gates_bypasses_only_the_failing_bun_check(
     db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`skip_checks=true` bypasses a failing `bun check` and pushes anyway.
+    """`skip_gates=["check"]` bypasses a failing `bun check` and pushes; `bun run fix` still runs.
 
     Models the scenario where `main` itself is broken (e.g. an unrelated
-    formatter/typecheck failure) and the agent has verified that the
-    failure is pre-existing — re-running the gate forever would never
-    succeed.
+    typecheck failure) and the agent has verified that the failure is
+    pre-existing — re-running the gate forever would never succeed.
     """
     import os
     import subprocess
@@ -4610,9 +4648,9 @@ def test_gh_push_branch_skip_checks_bypasses_failing_bun_check(
     fake_bun.write_text(
         "#!/bin/sh\n"
         f'echo "$@" >> "{bun_invocations}"\n'
-        # Both `fix` and `check` would fail — but skip_checks must short-circuit
-        # so this script is never invoked for them.
-        "exit 1\n"
+        # Only `check` fails; skipping it must leave `fix` running.
+        '[ "$1" = check ] && exit 1\n'
+        "exit 0\n"
     )
     fake_bun.chmod(0o755)
     monkeypatch.setenv("PATH", f"{fakebin}{os.pathsep}{os.environ['PATH']}")
@@ -4677,14 +4715,14 @@ def test_gh_push_branch_skip_checks_bypasses_failing_bun_check(
         )
         db.set_issue_classification(bindings.issue_key, "bug")
         tool = next(x for x in build(bindings) if x.name == "gh_push_branch")
-        result = tool.execute({"skip_checks": True}, _ctx())
+        result = tool.execute({"skip_gates": ["check"]}, _ctx())
     finally:
         _stop_loop(loop, thread)
 
     assert "pushed" in result
-    assert "pre-push checks skipped" in result
-    # Bun was never invoked — both `fix` and `check` were short-circuited.
-    assert not bun_invocations.exists(), bun_invocations.read_text()
+    assert "skipped gates: check" in result
+    # `fix` still ran; the skipped `check` never did.
+    assert bun_invocations.read_text().splitlines() == ["run fix"]
     # The branch DID reach the remote.
     refs = subprocess.run(
         ["git", "-C", str(bare), "for-each-ref", "--format=%(refname)"],
@@ -4697,18 +4735,17 @@ def test_gh_push_branch_skip_checks_bypasses_failing_bun_check(
     rows = db._conn.execute(
         "SELECT tool, result_json FROM tool_calls WHERE tool='gh_push_branch' ORDER BY id"
     ).fetchall()
-    skipped = [json.loads(r["result_json"] or "{}") for r in rows]
-    assert {"skipped": "fix", "command": "bun run fix", "reason": "skip_checks=true"} in skipped
-    assert {"skipped": "check", "command": "bun check", "reason": "skip_checks=true"} in skipped
-    # The suite gates PR creation only, so a push never even audits it.
-    assert not any(s.get("skipped") == "test" for s in skipped)
+    skipped = [json.loads(r["result_json"] or "{}") for r in rows if r["result_json"]]
+    assert [s for s in skipped if "skipped" in s] == [
+        {"skipped": "check", "command": "bun check", "reason": "skip_gates"}
+    ]
 
 
-def test_gh_push_branch_skip_checks_still_refuses_dirty_worktree(
+def test_gh_push_branch_skip_gates_still_refuses_dirty_worktree(
     db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`skip_checks=true` MUST still refuse when there are uncommitted changes —
-    we never let uncommitted diff leak into a remote ref."""
+    """Skipping the mutating gate MUST still refuse when there are uncommitted
+    changes — we never let uncommitted diff leak into a remote ref."""
     import os
     import subprocess
 
@@ -4758,7 +4795,7 @@ def test_gh_push_branch_skip_checks_still_refuses_dirty_worktree(
     )
     # A non-JS mutating gate guarded by `when_files`: pyproject.toml is
     # committed, so the gate applies and its dirty-tree check runs even
-    # though skip_checks bypasses the formatter itself.
+    # though skip_gates bypasses the formatter itself.
     (ws.repo_dir / "pyproject.toml").write_text("[project]\nname = 'widget'\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(ws.repo_dir), "add", "pyproject.toml"], check=True, capture_output=True)
     subprocess.run(
@@ -4825,7 +4862,7 @@ def test_gh_push_branch_skip_checks_still_refuses_dirty_worktree(
         db.set_issue_classification(bindings.issue_key, "bug")
         tool = next(x for x in build(bindings) if x.name == "gh_push_branch")
         with pytest.raises(RpcCommandError) as exc:
-            tool.execute({"skip_checks": True}, _ctx())
+            tool.execute({"skip_gates": ["ruff-format"]}, _ctx())
     finally:
         _stop_loop(loop, thread)
 
@@ -5038,13 +5075,13 @@ def test_gh_open_pr_runs_fix_then_check_and_amends_formatter_diff(
     assert f"refs/heads/{ws.branch}" in refs.stdout.splitlines()
 
 
-def test_gh_open_pr_skip_checks_bypasses_failing_bun_run_test(
+def test_gh_open_pr_skip_gates_bypasses_only_the_failing_suite(
     db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`skip_checks=true` bypasses the suite alongside fix/check.
+    """`skip_gates=["test"]` bypasses a red suite while fix/check still run.
 
-    Models pre-existing breakage on `main`: every bun stage would fail, yet the
-    PR opens and each skipped gate is recorded in the audit trail.
+    Models pre-existing test breakage on `main`: the PR opens and the skipped
+    gate is recorded in the audit trail.
     """
     import os
     import subprocess
@@ -5098,7 +5135,9 @@ def test_gh_open_pr_skip_checks_bypasses_failing_bun_run_test(
     fakebin.mkdir()
     bun_invocations = fakebin / "bun.log"
     fake_bun = fakebin / "bun"
-    fake_bun.write_text(f'#!/bin/sh\necho "$@" >> "{bun_invocations}"\nexit 1\n', encoding="utf-8")
+    fake_bun.write_text(
+        f'#!/bin/sh\necho "$@" >> "{bun_invocations}"\n[ "$*" = "run test" ] && exit 1\nexit 0\n', encoding="utf-8"
+    )
     fake_bun.chmod(0o755)
     monkeypatch.setenv("PATH", f"{fakebin}{os.pathsep}{os.environ['PATH']}")
 
@@ -5175,18 +5214,19 @@ def test_gh_open_pr_skip_checks_bypasses_failing_bun_run_test(
         db.set_issue_classification(bindings.issue_key, "bug")
         tool = next(x for x in build(bindings) if x.name == "gh_open_pr")
         body = "## Repro\nrepro\n\n## Cause\ncause\n\n## Fix\nfix\n\n## Verification\n`bun run test` red on main\n\nFixes #42\n"
-        result = tool.execute({"title": "fix: x", "body": body, "skip_checks": True}, _ctx())
+        result = tool.execute({"title": "fix: x", "body": body, "skip_gates": ["test"]}, _ctx())
     finally:
         _stop_loop(loop, thread)
 
     assert "opened #7" in result
-    # No bun stage ran at all — fix, check and test were all short-circuited.
-    assert not bun_invocations.exists(), bun_invocations.read_text()
+    # fix and check still ran; the skipped suite never did.
+    assert "run test" not in bun_invocations.read_text().splitlines()
+    assert {"run fix", "check"} <= set(bun_invocations.read_text().splitlines())
     rows = db._conn.execute("SELECT result_json FROM tool_calls WHERE tool='gh_open_pr' ORDER BY id").fetchall()
-    skipped = [json.loads(r["result_json"] or "{}") for r in rows]
-    assert {"skipped": "fix", "command": "bun run fix", "reason": "skip_checks=true"} in skipped
-    assert {"skipped": "check", "command": "bun check", "reason": "skip_checks=true"} in skipped
-    assert {"skipped": "test", "command": "bun run test", "reason": "skip_checks=true"} in skipped
+    skipped = [json.loads(r["result_json"]) for r in rows if r["result_json"]]
+    assert [s for s in skipped if "skipped" in s] == [
+        {"skipped": "test", "command": "bun run test", "reason": "skip_gates"}
+    ]
 
 
 def test_gh_open_pr_refuses_dirty_worktree_before_fix(

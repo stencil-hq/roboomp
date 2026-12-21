@@ -509,9 +509,12 @@ def _custom_profile(**overrides: object) -> RepoProfile:
 def test_profile_scope_formats_gates_and_label_taxonomy() -> None:
     scope = persona._profile_scope(_custom_profile(), default_branch="trunk", issue_number=42)
     gates = scope["gates"]
-    assert gates["push"] == "`ruff format .` (auto-amended into HEAD) → `ruff check .`"
-    assert gates["open_pr"] == "`ruff format .` (auto-amended into HEAD) → `ruff check .` → `pytest -q`"
-    assert gates["retag"] == "`ruff format .` (auto-amended into HEAD)"
+    assert gates["push"] == "`fmt`: `ruff format .` (auto-amended into HEAD) → `lint`: `ruff check .`"
+    assert (
+        gates["open_pr"]
+        == "`fmt`: `ruff format .` (auto-amended into HEAD) → `lint`: `ruff check .` → `test`: `pytest -q`"
+    )
+    assert gates["retag"] == "`fmt`: `ruff format .` (auto-amended into HEAD)"
     assert gates["mutating_commands"] == "`ruff format .`"
     assert gates["has_push"] and gates["has_any"] and gates["has_mutating"]
 
@@ -567,7 +570,7 @@ def test_profile_scope_renders_into_host_tool_descriptions(tmp_path: Path) -> No
     )
     gated = _custom_profile(prompts_dirs=(repo_dir,))
     assert persona.host_tool_description("gh_push_branch", profile=gated, default_branch="trunk") == (
-        "Push to trunk. Gates: `ruff format .` (auto-amended into HEAD) → `ruff check .`."
+        "Push to trunk. Gates: `fmt`: `ruff format .` (auto-amended into HEAD) → `lint`: `ruff check .`."
     )
     ungated = RepoProfile(prompts_dirs=(repo_dir,))
     assert persona.host_tool_description("gh_push_branch", profile=ungated) == "Push to main. No gates."

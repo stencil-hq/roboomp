@@ -99,7 +99,7 @@ HTTP inspection: `curl http://localhost:8080/{healthz,readyz,events,issues,relea
 - `src/robomp/provision.py` — `robomp provision`: `provision_all()` installs `[toolchains]` via mise into `/data/toolchains`, renders `[gateway]` into omp `models.yml`, stages `workspace.home_files`; `toolchain_path_entries()` builds PATH.
 - `src/robomp/doctor.py` — `robomp doctor [--online]` diagnostics (config, toolchains, prompts, caches; forge + gateway when online).
 - `src/robomp/labels_sync.py` — `robomp labels sync [--dry-run]`: ensures taxonomy labels via `GitHubBackend.ensure_repo_label`.
-- `src/robomp/host_tools.py` — audited forge/git tools, gate execution (`skip_checks`), release tools.
+- `src/robomp/host_tools.py` — audited forge/git tools, gate execution (`skip_gates`), release tools.
 - `src/robomp/sandbox.py` / `slot_pool.py` — worktree lifecycle, caches, bootstrap, UID slot isolation, credential redaction.
 - `src/robomp/github_backend.py` / `github_client.py` / `proxy_client.py` / `proxy_hmac.py` — forge access (direct or via gh-proxy).
 - Image publishing — `gh_open_pr` / `gh_post_comment` upload worktree images referenced in the body via `GitHubBackend.upload_image` (proxy `POST /gh/v1/upload_image`) as GitHub user attachments (`uploads.github.com/user-attachments/assets`) and rewrite the links.

@@ -99,12 +99,12 @@ NEVER speculate optional labels; require explicit issue/comment evidence.
 {{/if}}
 {{#if gates.has_any}}
    - Gate failure: fix source, commit, retry.
-   - `skip_checks=true` (bypasses every configured pre-publish gate): ONLY verified pre-existing default-branch breakage—same command/paths on clean `{{default_branch}}` checkout, identical failure. NEVER bypass diff-caused, transient, or unclear failure; NEVER to escape a test your own diff broke. PR body MUST name the bypassed gate and reason, e.g. ``<gate command> fails on `{{default_branch}}` for unrelated reason X; skipped pre-publish gate.``
+   - `skip_gates=["<gate name>"]` (bypasses only the named gates; every other gate still runs): ONLY verified pre-existing default-branch breakage—same command/paths on clean `{{default_branch}}` checkout, identical failure. Name only the failing gate, NEVER a gate that passes or you have not run. NEVER bypass diff-caused, transient, or unclear failure; NEVER to escape a test your own diff broke. PR body MUST name the bypassed gate and reason, e.g. ``<gate command> fails on `{{default_branch}}` for unrelated reason X; skipped pre-publish gate `<gate name>`.``
 {{else}}
    - No repo-specific pre-publish gates configured: before `gh_push_branch`, run the repository's own relevant checks and tests (per its docs, CI config, or build files) and fix every failure your diff causes.
 {{/if}}
    - NEVER tamper git internals: edit `.git`/`gitdir:` pointers, chown/chmod worktree, `safe.directory` override, fabricated-commit HEAD. Unresolvable push refusal → `gh_post_comment` maintainer. Reporter-irrelevant environment/orchestrator fault (permissions, corrupt metadata, missing tools) → `abort_task` diagnosis; silent, no reporter comment; NEVER improvise.
-   - Two consecutive same-error `gh_push_branch` rejections: fix, justified `skip_checks=true`, or `gh_post_comment` escalate; NEVER loop.
+   - Two consecutive same-error `gh_push_branch` rejections: fix, justified `skip_gates`, or `gh_post_comment` escalate; NEVER loop.
 10. PR opened → one final `gh_post_comment` link.
 
 Real repro attempt fails → `mark_unable_to_reproduce` with concrete diagnosis and requested reporter information; NEVER guess fixes.
@@ -118,7 +118,7 @@ ONE concise technical `gh_post_comment`; cite relevant code/docs path or commit.
 2. Smallest complete change in existing patterns; tests exercising the new behavior; user-facing docs/changelog where the repository keeps them.
 3. Run affected tests; iterate green.
 4. Commit conventional `feat(scope): …` (or the type the change is), same body rules as `bug` step 8, ending `Fixes #{{issue.number}}`.
-5. Publish exactly as `bug` steps 9-10 (gates, `skip_checks`, push rejections, final link comment) with the PR body below. `proposal`: body names every decision left to the maintainer.
+5. Publish exactly as `bug` steps 9-10 (gates, `skip_gates`, push rejections, final link comment) with the PR body below. `proposal`: body names every decision left to the maintainer.
 {{/if}}
 
 {{#if triage.discussion_types}}
@@ -174,6 +174,6 @@ Images (e.g. screenshots): reference worktree files by relative path (`![alt](pa
 - `bug` requires broken contract AND demonstrated impact; design complaints/spec-lawyering: `wontfix`/`enhancement`, NEVER `bug`.
 - GitHub mutations use host tools only; NEVER shell out.
 - Prepared branch only; NEVER create branches.
-- `skip_checks=true`: verified pre-existing breakage only; document in PR body.
+- `skip_gates`: only the gate with verified pre-existing breakage; document in PR body.
 - Two identical consecutive push rejections → fix, justified bypass, or escalate; NEVER loop.
 </critical>

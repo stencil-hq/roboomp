@@ -512,9 +512,8 @@ def _run_pre_publish_gates(
     tool_name: str,
     stage: GateStage,
     stage_label: str,
-    skip_checks: bool = False,
-) -> None:
-    """Run the repo profile's gates for `stage`, in configured order.
+) -> list[str]:
+    """Run the repo profile's gates for `stage`, in configured order; returns the names of skipped gates.
 
     Gates whose `when_files` / `when_package_json_script` preconditions are
     not met are skipped. Any failure (missing executable, timeout, nonzero
@@ -533,15 +532,16 @@ def _run_pre_publish_gates(
     `tool_name` is the host tool calling this (audit attribution);
     `stage_label` is the human-readable verb used in error wording.
 
-    `skip_checks` is the agent-supplied escape hatch for breakage the
-    agent's diff did not cause: no gate command runs and each skip is
-    audited. The dirty-tree check in front of a mutating gate still runs —
-    uncommitted changes never leak into a remote ref.
+    `args["skip_gates"]` is the agent-supplied escape hatch for breakage the
+    agent's diff did not cause: it names the gates to bypass, every other
+    gate still runs, and each skip is audited. Names that are not `stage`
+    gates are refused. The dirty-tree check in front of a mutating gate
+    still runs — uncommitted changes never leak into a remote ref.
     """
+    skips = _skip_gates(bindings, args, tool_name=tool_name, stage=stage, stage_label=stage_label)
     repo_dir = bindings.workspace.repo_dir
     active_gates = [gate for gate in bindings.repo_profile.gates_for_stage(stage) if _gate_applies(repo_dir, gate)]
-    if not active_gates:
-        return
+    skipped: list[str] = []
     for gate in active_gates:
         cmd_str = " ".join(gate.command)
         if gate.mutates:
@@ -562,13 +562,9 @@ def _run_pre_publish_gates(
                 )
                 _audit(bindings, tool_name, args, error=msg)
                 _raise_command(msg)
-        if skip_checks:
-            _audit(
-                bindings,
-                tool_name,
-                args,
-                result={"skipped": gate.name, "command": cmd_str, "reason": "skip_checks=true"},
-            )
+        if gate.name in skips:
+            _audit(bindings, tool_name, args, result={"skipped": gate.name, "command": cmd_str, "reason": "skip_gates"})
+            skipped.append(gate.name)
             continue
         try:
             proc = _run_repo_command(bindings, gate.command, timeout=gate.timeout)
@@ -601,7 +597,40 @@ def _run_pre_publish_gates(
             _audit(bindings, tool_name, args, error=msg)
             _raise_command(msg)
         if gate.mutates:
-            _amend_gate_changes(bindings, args, tool_name=tool_name, stage_label=stage_label, cmd_str=cmd_str)
+            _amend_gate_changes(bindings, args, tool_name=tool_name, stage_label=stage_label, gate=gate)
+    return skipped
+
+
+def _skip_gates(
+    bindings: ToolBindings, args: Mapping[str, Any], *, tool_name: str, stage: GateStage, stage_label: str
+) -> frozenset[str]:
+    """The gate names in `args["skip_gates"]`; refuses a malformed list or a name that is not a `stage` gate."""
+    names = args.get("skip_gates") or []
+    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+        msg = f"refusing to {stage_label}: `skip_gates` must be a list of gate names."
+        _audit(bindings, tool_name, args, error=msg)
+        _raise_command(msg)
+    configured = [gate.name for gate in bindings.repo_profile.gates_for_stage(stage)]
+    unknown = [name for name in names if name not in configured]
+    if unknown:
+        known = (
+            f"The {stage_label} gates are {', '.join(f'`{name}`' for name in configured)}."
+            if configured
+            else f"No gates run before {stage_label}."
+        )
+        msg = f"refusing to {stage_label}: unknown gate in `skip_gates`: {', '.join(f'`{name}`' for name in unknown)}. {known}"
+        _audit(bindings, tool_name, args, error=msg)
+        _raise_command(msg)
+    return frozenset(names)
+
+
+def _skip_gates_param(bindings: ToolBindings, tool_name: str) -> dict[str, Any]:
+    """JSON schema of `skip_gates`, the per-gate bypass shared by the gated publishing tools."""
+    return {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": _param_description(bindings, tool_name, "skip_gates"),
+    }
 
 
 def _amend_gate_changes(
@@ -610,7 +639,7 @@ def _amend_gate_changes(
     *,
     tool_name: str,
     stage_label: str,
-    cmd_str: str,
+    gate: GateSpec,
 ) -> None:
     """Fold a mutating gate's working-tree diff into the agent's HEAD commit.
 
@@ -622,6 +651,7 @@ def _amend_gate_changes(
     status = _run_repo_command(bindings, ["git", "status", "--porcelain", "--untracked-files=normal"])
     if not status.stdout.strip():
         return
+    cmd_str = " ".join(gate.command)
     base = _publish_base(bindings, args)
     ahead = _run_repo_command(bindings, ["git", "rev-list", "-n", "1", f"origin/{base}..HEAD"])
     if ahead.returncode != 0 or not ahead.stdout.strip():
@@ -630,7 +660,7 @@ def _amend_gate_changes(
             f"yours to fold them into — the checkout matches `origin/{base}`, so the "
             f"drift pre-exists on `{base}`. Inspect with `git status` / `git diff`; "
             "either commit the output yourself or discard it "
-            "(`git checkout -- . && git clean -fd`) and retry with `skip_checks=true`, "
+            f'(`git checkout -- . && git clean -fd`) and retry with `skip_gates=["{gate.name}"]`, '
             "documenting the bypass."
         )
         _audit(bindings, tool_name, args, error=msg)
@@ -1220,15 +1250,7 @@ def _build_release_retag(bindings: ToolBindings) -> HostTool[Any, Any]:
                 f"{bindings.workspace.branch!r} does not match release branch {release.default_branch!r}.",
             )
 
-        skip_checks = bool(args.get("skip_checks", False))
-        _run_pre_publish_gates(
-            bindings,
-            args,
-            tool_name="release_retag",
-            stage="retag",
-            stage_label="retag",
-            skip_checks=skip_checks,
-        )
+        _run_pre_publish_gates(bindings, args, tool_name="release_retag", stage="retag", stage_label="retag")
 
         status = _run_repo_command(bindings, ["git", "status", "--porcelain", "--untracked-files=normal"])
         if status.returncode != 0:
@@ -1349,10 +1371,7 @@ def _build_release_retag(bindings: ToolBindings) -> HostTool[Any, Any]:
                     "type": "string",
                     "description": _param_description(bindings, "release_retag", "summary"),
                 },
-                "skip_checks": {
-                    "type": "boolean",
-                    "description": _param_description(bindings, "release_retag", "skip_checks"),
-                },
+                "skip_gates": _skip_gates_param(bindings, "release_retag"),
             },
             "required": ["summary"],
             "additionalProperties": False,
@@ -1370,17 +1389,14 @@ def _build_push_branch(bindings: ToolBindings) -> HostTool[Any, Any]:
             _raise_command(msg)
         _enforce_impl_authorization(bindings, "gh_push_branch", args, action="push branch")
         branch = str(args.get("branch") or bindings.workspace.branch)
-        skip = bool(args.get("skip_checks", False))
         # The repo's `push` gates run before bytes leave the workstation, so
         # CI doesn't blow up on a follow-up commit. A mutating gate's diff is
-        # amended into HEAD so the push includes it. `skip_checks=true`
-        # bypasses the gate commands (e.g. when `main` itself is broken); the
-        # dirty-tree check in front of a mutating gate still runs.
-        _run_pre_publish_gates(
-            bindings, args, tool_name="gh_push_branch", stage="push", stage_label="push", skip_checks=skip
-        )
+        # amended into HEAD so the push includes it. `skip_gates` bypasses
+        # the named gates (e.g. one `main` itself fails); the rest still run,
+        # and so does the dirty-tree check in front of a mutating gate.
+        skipped = _run_pre_publish_gates(bindings, args, tool_name="gh_push_branch", stage="push", stage_label="push")
         head = _guarded_push_branch(bindings, args, "gh_push_branch", branch)
-        suffix = " (pre-push checks skipped)" if skip else ""
+        suffix = f" (skipped gates: {', '.join(skipped)})" if skipped else ""
         return f"pushed {branch} at {head[:12]} as {bindings.author_name} <{bindings.author_email}>{suffix}"
 
     return host_tool(
@@ -1397,10 +1413,7 @@ def _build_push_branch(bindings: ToolBindings) -> HostTool[Any, Any]:
                     "type": "string",
                     "description": _param_description(bindings, "gh_push_branch", "base"),
                 },
-                "skip_checks": {
-                    "type": "boolean",
-                    "description": _param_description(bindings, "gh_push_branch", "skip_checks"),
-                },
+                "skip_gates": _skip_gates_param(bindings, "gh_push_branch"),
             },
             "additionalProperties": False,
         },
@@ -1442,12 +1455,9 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
                     "PR body per the template."
                 )
         body = _publish_body_images(bindings, "gh_open_pr", args, body)
-        skip = bool(args.get("skip_checks", False))
         # Gates run against the tree that is actually published, after any
         # mutating gate's amend, so a red PR cannot be created.
-        _run_pre_publish_gates(
-            bindings, args, tool_name="gh_open_pr", stage="open_pr", stage_label="open PR", skip_checks=skip
-        )
+        _run_pre_publish_gates(bindings, args, tool_name="gh_open_pr", stage="open_pr", stage_label="open PR")
         # Make sure the branch is pushed (idempotent) using the same preflight as gh_push_branch.
         _guarded_push_branch(bindings, args, "gh_open_pr", bindings.workspace.branch)
         base = _publish_base(bindings, args)
@@ -1506,10 +1516,7 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
                     "description": _param_description(bindings, "gh_open_pr", "base"),
                 },
                 "draft": {"type": "boolean", "default": False},
-                "skip_checks": {
-                    "type": "boolean",
-                    "description": _param_description(bindings, "gh_open_pr", "skip_checks"),
-                },
+                "skip_gates": _skip_gates_param(bindings, "gh_open_pr"),
             },
             "required": ["title", "body"],
             "additionalProperties": False,

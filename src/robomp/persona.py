@@ -404,7 +404,10 @@ def _gate_command(gate: GateSpec) -> str:
 
 
 def _gate_chain(gates: Iterable[GateSpec]) -> str:
-    return " → ".join(_gate_command(gate) + (" (auto-amended into HEAD)" if gate.mutates else "") for gate in gates)
+    return " → ".join(
+        f"`{gate.name}`: {_gate_command(gate)}" + (" (auto-amended into HEAD)" if gate.mutates else "")
+        for gate in gates
+    )
 
 
 def _dimension_doc(key: str, dimension: CustomLabelDimension) -> str:

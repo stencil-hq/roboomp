@@ -183,7 +183,7 @@ when_files = ["pyproject.toml"]          # also: when_package_json_script
 timeout = 600
 ```
 
-Read-only gates (`mutates = false`) block publishing on failure. The agent may pass `skip_checks` to a publishing host tool for breakage it did not cause; that is recorded in the audit log.
+Read-only gates (`mutates = false`) block publishing on failure. The agent may pass `skip_gates` (gate names) to a publishing host tool to bypass only the gates failing for breakage it did not cause; every other gate still runs, and each skip is recorded in the audit log.
 
 `[workspace]` also takes:
 
