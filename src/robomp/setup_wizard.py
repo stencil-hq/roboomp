@@ -4,7 +4,7 @@ Asks for the bot account's GitHub token, the repositories to serve, how robomp
 will run and how agents reach a model. Derives the commit identity from the
 token, accepts the bot's pending collaborator invitations, checks write access
 and detects each repo's stack from its root files, verifies the model key or
-gateway, generates the webhook / replay / gh-proxy secrets, and writes the
+gateway, generates the webhook / gh-proxy secrets, and writes the
 project through `init_cmd.scaffold_project` (robomp.toml, a filled 0600
 `.env`, `.env.example`, optional compose file and prompt fragments). It then
 creates the triage labels and repository webhooks and can start the compose
@@ -110,8 +110,8 @@ def container_url(url: str) -> str:
 
 
 def generate_secrets(*, proxy: bool) -> dict[str, str]:
-    """Fresh webhook and dashboard-replay secrets, plus the gh-proxy HMAC key in proxy mode."""
-    out = {"GITHUB_WEBHOOK_SECRET": secrets.token_hex(32), "ROBOMP_REPLAY_TOKEN": secrets.token_hex(32)}
+    """A fresh webhook secret, plus the gh-proxy HMAC key in proxy mode; the console stays open (no replay token)."""
+    out = {"GITHUB_WEBHOOK_SECRET": secrets.token_hex(32)}
     if proxy:
         out["ROBOMP_GH_PROXY_HMAC_KEY"] = secrets.token_hex(32)
     return out

@@ -180,9 +180,10 @@ def test_docker_setup_wires_repos_secrets_labels_and_webhooks(tmp_path: Path) ->
     env = _read_env(env_path)
     assert env["GITHUB_TOKEN"] == "ghp-good"
     assert env["ANTHROPIC_API_KEY"] == "sk-good"
-    generated = [env[key] for key in ("GITHUB_WEBHOOK_SECRET", "ROBOMP_REPLAY_TOKEN", "ROBOMP_GH_PROXY_HMAC_KEY")]
+    generated = [env[key] for key in ("GITHUB_WEBHOOK_SECRET", "ROBOMP_GH_PROXY_HMAC_KEY")]
     assert all(_HEX64.match(value) for value in generated)
-    assert len(set(generated)) == 3
+    assert len(set(generated)) == 2
+    assert "ROBOMP_REPLAY_TOKEN" not in env
 
     assert fake.accepted == [7]
     assert fake.labels["acme/widget"] and fake.labels["acme/tool"]
