@@ -587,17 +587,28 @@ class Database:
             )
             return cur.rowcount > 0
 
-    def claim_next_event(self, *, exclude_repos: Collection[str] = ()) -> EventRow | None:
+    def claim_next_event(
+        self,
+        *,
+        exclude_repos: Collection[str] = (),
+        exclude_keys: Collection[str] = (),
+    ) -> EventRow | None:
         """Atomically dequeue one unblocked queued event into running state.
 
         Events whose repo matches ``exclude_repos`` (case-insensitive) are
-        skipped; events without a repo are never excluded.
+        skipped; events without a repo are never excluded. ``exclude_keys``
+        skips events by issue key (case-insensitive), or by delivery id for
+        events without one.
         """
-        excluded = sorted({r.lower() for r in exclude_repos})
-        repo_filter = ""
-        if excluded:
-            placeholders = ",".join("?" * len(excluded))
-            repo_filter = f"AND (queued.repo IS NULL OR lower(queued.repo) NOT IN ({placeholders}))"
+        repos = sorted({r.lower() for r in exclude_repos})
+        keys = sorted({k.lower() for k in exclude_keys})
+        filters = ""
+        if repos:
+            filters += f" AND (queued.repo IS NULL OR lower(queued.repo) NOT IN ({','.join('?' * len(repos))}))"
+        if keys:
+            filters += (
+                f" AND lower(coalesce(queued.issue_key, queued.delivery_id)) NOT IN ({','.join('?' * len(keys))})"
+            )
         with self._txn() as conn:
             now = _utcnow()
             row = conn.execute(
@@ -608,7 +619,7 @@ class Database:
                 FROM events AS queued
                 WHERE queued.state = 'queued'
                   AND (queued.available_at IS NULL OR queued.available_at <= ?)
-                  {repo_filter}
+                  {filters}
                   AND (
                     queued.issue_key IS NULL
                     OR NOT EXISTS (
@@ -620,8 +631,8 @@ class Database:
                   )
                 ORDER BY queued.priority DESC, queued.received_at
                 LIMIT 1
-                """.replace("{repo_filter}", repo_filter),
-                (now, *excluded),
+                """.replace("{filters}", filters),
+                (now, *repos, *keys),
             ).fetchone()
             if row is None:
                 return None
@@ -847,8 +858,7 @@ class Database:
 
         Returns True only when a row was actually transitioned. `from_states`
         restricts which current states may be requeued; callers use this to
-        keep public retries from mutating queued/running rows while preserving
-        internal recovery of a just-claimed running event.
+        keep public retries from mutating queued/running rows.
         """
         with self._lock:
             if from_states is None:

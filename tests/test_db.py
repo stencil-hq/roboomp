@@ -715,3 +715,16 @@ def test_claim_next_event_excludes_repos_case_insensitively(db: Database) -> Non
 
     oldest = db.claim_next_event()
     assert oldest is not None and oldest.delivery_id == "full-1"
+
+
+def test_claim_next_event_excludes_keys_without_touching_them(db: Database) -> None:
+    for delivery, key in (("busy", "Octo/Widget#1"), ("keyless", None), ("ready", "octo/widget#2")):
+        db.record_event(delivery_id=delivery, event_type="issues", repo="octo/widget", issue_key=key, payload={})
+
+    busy_keys = ["octo/widget#1", "keyless"]
+    claimed = db.claim_next_event(exclude_keys=busy_keys, exclude_repos=["octo/other"])
+    assert claimed is not None and claimed.delivery_id == "ready"
+    assert db.claim_next_event(exclude_keys=busy_keys) is None
+
+    unblocked = db.claim_next_event()
+    assert unblocked is not None and (unblocked.delivery_id, unblocked.attempts) == ("busy", 1)

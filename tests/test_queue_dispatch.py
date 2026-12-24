@@ -353,3 +353,51 @@ async def test_failed_or_cancelled_event_frees_lane_capacity(
 
     nxt = await pool._claim_next_unique()
     assert nxt is not None and nxt.delivery_id == "tern-2"
+
+
+@pytest.mark.asyncio
+async def test_failed_slot_cleanup_frees_issue_and_lane(
+    settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pool = _lanes_setup(settings, db, monkeypatch)
+    pool._slot_pool = SlotPool([2001])
+    tern = "stencil-hq/tern"
+    for delivery in ("cleanup", "run"):
+        db.record_event(delivery_id=delivery, event_type="pull_request", repo=tern, issue_key=f"{tern}#1", payload={})
+        db.promote_queued_event(delivery, lane_repos=[tern], other_lane_repos=[])
+
+    async def _done(row: EventRow, *, slot_uid: int | None = None) -> None:
+        db.mark_event(row.delivery_id, "done")
+
+    def _emfile(slot_uid: int | None) -> None:
+        raise OSError(24, "Too many open files")
+
+    monkeypatch.setattr(pool, "_dispatch_and_mark", _done)
+    monkeypatch.setattr("robomp.queue._reap_slot", _emfile)
+    first = await pool._claim_next_unique()
+    assert first is not None and first.delivery_id == "run"
+    with pytest.raises(OSError, match="Too many open files"):
+        await pool._run_event(first)
+
+    follow_up = await pool._claim_next_unique()
+    assert follow_up is not None and follow_up.delivery_id == "cleanup"
+    assert await asyncio.wait_for(pool._slot_pool.acquire(), timeout=1) == 2001
+
+
+@pytest.mark.asyncio
+async def test_event_waiting_on_its_issue_does_not_stall_the_queue(settings: Settings, db: Database) -> None:
+    pool = _make_pool(settings, db)
+    for delivery, number in (("waiting", 1), ("behind", 2)):
+        db.record_event(
+            delivery_id=delivery,
+            event_type="issues",
+            repo="octo/widget",
+            issue_key=f"octo/widget#{number}",
+            payload={},
+        )
+    pool._inflight.add("octo/widget#1")
+
+    claimed = await pool._claim_next_unique()
+
+    assert claimed is not None and claimed.delivery_id == "behind"
+    assert db.get_event("waiting").attempts == 0

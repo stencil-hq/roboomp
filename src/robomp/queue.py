@@ -241,21 +241,21 @@ class WorkerPool:
             log.exception("dispatch loop crashed")
 
     async def _claim_next_unique(self) -> EventRow | None:
-        """Claim the next event whose issue isn't already inflight."""
-        # The DB layer doesn't filter by issue_key; we peek then guard with a set.
+        """Claim the next event whose issue isn't already inflight.
+
+        An issue stays in `_inflight` through post-run cleanup, after its row
+        left `running`, so the claim query skips those keys itself: an event
+        waiting on its own issue never holds up the ones queued behind it.
+        """
         async with self._inflight_lock:
-            # Naive but fine for v1 (small queue).
-            row = await asyncio.to_thread(self.db.claim_next_event, exclude_repos=self._full_lane_repos())
+            row = await asyncio.to_thread(
+                self.db.claim_next_event,
+                exclude_repos=self._full_lane_repos(),
+                exclude_keys=tuple(self._inflight),
+            )
             if row is None:
                 return None
-            key = row.issue_key or row.delivery_id
-            if key in self._inflight:
-                # Put it back; another in-flight task is touching the same issue.
-                await asyncio.to_thread(self.db.requeue_event, row.delivery_id, from_states=("running",))
-                # Sleep briefly so we don't spin.
-                await asyncio.sleep(0.5)
-                return None
-            self._inflight.add(key)
+            self._inflight.add(row.issue_key or row.delivery_id)
             lane = self.settings.lane_for_repo(row.repo)
             if lane is not None:
                 self._lane_inflight[lane.name] = self._lane_inflight.get(lane.name, 0) + 1
@@ -377,14 +377,18 @@ class WorkerPool:
             self._cancelled.discard(row.delivery_id)
             self._shutdown_cancelled.discard(row.delivery_id)
             self._cancel_hooks.pop(row.delivery_id, None)
-            if slot_acquired and self._slot_pool is not None:
-                try:
-                    await asyncio.to_thread(_reap_slot, slot_uid)
-                finally:
-                    self._slot_pool.release(slot_uid)
-            await self._reclaim_event_caches(row)
-            await self._release(row)
-            clear_current_event(token)
+            # A failed cleanup must not leak the issue key or its lane slot:
+            # both live only in memory, so nothing else would ever free them.
+            try:
+                if slot_acquired and self._slot_pool is not None:
+                    try:
+                        await asyncio.to_thread(_reap_slot, slot_uid)
+                    finally:
+                        self._slot_pool.release(slot_uid)
+                await self._reclaim_event_caches(row)
+            finally:
+                await self._release(row)
+                clear_current_event(token)
 
     async def _reclaim_event_caches(self, row: EventRow) -> None:
         """Drop the workspace's dependency caches now that its event is over.
