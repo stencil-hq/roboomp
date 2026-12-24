@@ -33,17 +33,22 @@ IssueState = Literal[
 
 ReleaseState = Literal["awaiting_ci", "fixing", "green", "failed", "superseded"]
 
-EventPool = Literal["housekeeping", "work"]
+EventPool = Literal["housekeeping", "triage", "work"]
 
 
 def event_pool(event_type: str, payload: Mapping[str, Any]) -> EventPool:
-    """Pool an event runs in: `housekeeping` never starts an agent, so it needs no slot.
+    """Pool a new event runs in.
 
-    Covers workspace cleanup on close and the protected-config check on a PR push.
+    `housekeeping` never starts an agent, so it needs no slot: workspace cleanup
+    on close and the protected-config check on a PR push. `triage` is the first
+    look at an issue; it ends there or moves to `work` (see
+    `Database.move_to_work_pool`). `work` is everything else.
     """
     action = payload.get("action")
     if event_type == "issues" and action == "closed":
         return "housekeeping"
+    if event_type == "issues" and action in ("opened", "reopened"):
+        return "triage"
     if event_type == "pull_request" and action in ("closed", "synchronize"):
         return "housekeeping"
     return "work"
@@ -250,6 +255,7 @@ class RunRecord:
     finished_at: str | None
     model: str | None
     priority: int
+    pool: EventPool
     error_head: str | None
     """The first `_ERROR_HEAD_CHARS` characters of `last_error`."""
     action: str | None
@@ -323,7 +329,7 @@ _RUN_META_PATHS = (
 )
 _RUN_SELECT = f"""
     SELECT e.rowid AS rid, e.delivery_id, e.event_type, e.repo, e.issue_key, e.received_at, e.state,
-           e.attempts, e.started_at, e.finished_at, e.model, e.priority,
+           e.attempts, e.started_at, e.finished_at, e.model, e.priority, e.pool,
            substr(e.last_error, 1, {_ERROR_HEAD_CHARS}) AS error_head,
            json_extract(e.payload_json, {", ".join(f"'{path}'" for path in _RUN_META_PATHS)}) AS meta,
            json_type(e.payload_json, '$.issue.pull_request') IS NOT NULL AS on_pr,
@@ -366,6 +372,7 @@ def _run_record(row: sqlite3.Row) -> RunRecord:
         finished_at=row["finished_at"],
         model=row["model"],
         priority=int(row["priority"]),
+        pool=row["pool"],
         error_head=row["error_head"],
         action=_first_str(action),
         title=_first_str(issue_title, pr_title, run_title),
@@ -539,6 +546,14 @@ class Database:
                 "UPDATE events SET pool=? WHERE delivery_id=?",
                 [(event_pool(row[1], json.loads(row[2])), row[0]) for row in pending],
             )
+        # Version 1 added the triage pool; later starts must not send events
+        # that already moved on to `work` back to triage.
+        if self._conn.execute("PRAGMA user_version").fetchone()[0] < 1:
+            self._conn.execute(
+                "UPDATE events SET pool='triage' WHERE state IN ('queued','running') AND event_type='issues' "
+                "AND json_extract(payload_json, '$.action') IN ('opened','reopened')"
+            )
+            self._conn.execute("PRAGMA user_version = 1")
         # Console indexes. Every console list/count must stay index-backed: the
         # events table holds hundreds of thousands of rows whose payloads spill
         # into overflow pages, so even reading a column stored after
@@ -628,8 +643,8 @@ class Database:
         skipped; events without a repo are never excluded. ``exclude_keys``
         skips events by issue key (case-insensitive), or by delivery id for
         events without one. ``pool`` restricts the claim to one pool;
-        housekeeping never overtakes an older queued event of its own issue, so
-        a close cannot run before the triage it follows.
+        no event overtakes an older queued one of its own issue from another
+        pool, so neither a close nor a comment runs before the triage it follows.
         """
         repos = sorted({r.lower() for r in exclude_repos})
         keys = sorted({k.lower() for k in exclude_keys})
@@ -641,15 +656,15 @@ class Database:
                 f" AND lower(coalesce(queued.issue_key, queued.delivery_id)) NOT IN ({','.join('?' * len(keys))})"
             )
         if pool is not None:
-            filters += " AND queued.pool = ?"
-        if pool == "housekeeping":
             filters += """
+                  AND queued.pool = ?
                   AND NOT EXISTS (
                     SELECT 1
                     FROM events AS older
                     WHERE older.state = 'queued'
                       AND older.issue_key = queued.issue_key COLLATE NOCASE
                       AND older.received_at < queued.received_at
+                      AND older.pool != queued.pool
                   )"""
         with self._txn() as conn:
             now = _utcnow()
@@ -712,6 +727,21 @@ class Database:
             self._conn.execute(
                 "UPDATE events SET model=? WHERE delivery_id=?",
                 (model, delivery_id),
+            )
+
+    def event_model(self, delivery_id: str) -> str | None:
+        """Model an earlier run of this event used, if any."""
+        with self._lock:
+            row = self._conn.execute("SELECT model FROM events WHERE delivery_id = ?", (delivery_id,)).fetchone()
+        return None if row is None else row["model"]
+
+    def move_to_work_pool(self, delivery_id: str) -> None:
+        """Requeue a running triage event for a regular slot, with a fresh retry budget."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE events SET state='queued', pool='work', attempts=0, available_at=NULL, last_error=NULL "
+                "WHERE delivery_id=? AND state='running'",
+                (delivery_id,),
             )
 
     def mark_event_for_resume(self, delivery_id: str) -> None:
@@ -1110,6 +1140,15 @@ class Database:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT repo, state, COUNT(*) FROM events WHERE state IN ('queued', 'running') GROUP BY repo, state"
+            ).fetchall()
+        return [(row[0], row[1], int(row[2])) for row in rows]
+
+    def lane_counts_by_repo(self) -> list[tuple[str | None, EventState, int]]:
+        """Like `active_counts_by_repo`, but running events count only if they hold a lane slot."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT repo, state, COUNT(*) FROM events "
+                "WHERE state IN ('queued', 'running') AND (state = 'queued' OR pool = 'work') GROUP BY repo, state"
             ).fetchall()
         return [(row[0], row[1], int(row[2])) for row in rows]
 

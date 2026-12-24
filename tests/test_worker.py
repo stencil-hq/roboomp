@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import stat
+import threading
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -40,6 +41,8 @@ class _FakeRpcClient:
         self.tool_end_listeners: list[Callable[[Any], None]] = []
         self.tool_start_listeners: list[Callable[[Any], None]] = []
         self.host_tool_completed_listeners: list[Callable[[Any], None]] = []
+        self.turn_end_listeners: list[Callable[[Any], None]] = []
+        self.stopped = threading.Event()
         self.set_todos_calls: list[list[dict]] = []
         self.get_todos_calls = 0
         self.stop_calls = 0
@@ -67,8 +70,16 @@ class _FakeRpcClient:
     def on_message_update(self, _cb) -> None:
         pass
 
+    def on_turn_end(self, cb) -> None:
+        self.turn_end_listeners.append(cb)
+
+    def emit_turn_end(self) -> None:
+        for cb in self.turn_end_listeners:
+            cb(SimpleNamespace())
+
     def stop(self) -> None:
         self.stop_calls += 1
+        self.stopped.set()
 
     def _mark_closed(self, error: BaseException) -> None:
         self.mark_closed_calls.append(error)
@@ -240,6 +251,91 @@ async def test_run_task_sets_impl_authorized_from_directive(
 
     assert result == "ok"
     assert captured == {"impl_authorized": True}
+
+
+def _triage_run(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch, *, verdict: str | None = None
+) -> tuple[worker.TaskInputs, SimpleNamespace, list[str]]:
+    """Inputs of a triage-slot run, its issue row, and a log of native build requests."""
+    inputs, _bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False)
+    issue_row = SimpleNamespace(classification=verdict)
+    inputs.db = SimpleNamespace(set_event_model=lambda _did, _model: None, get_issue=lambda _key: issue_row)  # type: ignore[assignment]
+    inputs.triage_only = True
+    builds: list[str] = []
+    monkeypatch.setattr(worker, "_build_prompt", lambda *args, **kwargs: "prompt")
+    monkeypatch.setattr(worker, "_capture_artifact_caches", lambda _inputs: None)
+    monkeypatch.setattr(
+        worker.host_tools, "build_missing_artifact_caches", lambda _b, *, artifact_cache: builds.append("build")
+    )
+    return inputs, issue_row, builds
+
+
+@pytest.mark.asyncio
+async def test_triage_stops_after_the_turn_that_decides_on_a_pr(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inputs, issue_row, builds = _triage_run(tmp_path, settings, monkeypatch)
+
+    def on_prompt(client: _FakeRpcClient, _prompt: str) -> None:
+        client.emit_turn_end()
+        assert client.stop_calls == 0, "stopped before a verdict"
+        issue_row.classification = "bug"
+        client.emit_turn_end()
+        assert client.stopped.wait(2)
+        raise worker.RpcProcessExitError("stopped")
+
+    _install_prompt_hook(monkeypatch, on_prompt)
+
+    with pytest.raises(worker.WorkSlotNeeded):
+        await worker.run_task(task_kind="triage_issue", inputs=inputs)
+
+    assert len(_FakeRpcClient.instances[0].prompts) == 1
+    assert builds == []
+
+
+@pytest.mark.asyncio
+async def test_triage_without_a_pr_finishes_in_its_slot(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inputs, issue_row, builds = _triage_run(tmp_path, settings, monkeypatch)
+
+    def on_prompt(client: _FakeRpcClient, _prompt: str) -> None:
+        issue_row.classification = "question"
+        client.emit_turn_end()
+
+    _install_prompt_hook(monkeypatch, on_prompt)
+
+    assert await worker.run_task(task_kind="triage_issue", inputs=inputs) == "ok"
+    assert _FakeRpcClient.instances[0].stop_calls == 0
+    assert builds == []
+
+
+@pytest.mark.asyncio
+async def test_triage_interrupted_after_the_verdict_moves_without_an_agent(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inputs, _issue_row, _builds = _triage_run(tmp_path, settings, monkeypatch, verdict="bug")
+
+    with pytest.raises(worker.WorkSlotNeeded):
+        await worker.run_task(task_kind="triage_issue", inputs=inputs)
+
+    assert _FakeRpcClient.instances == []
+
+
+@pytest.mark.asyncio
+async def test_moved_run_builds_and_keeps_its_model(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inputs, _issue_row, builds = _triage_run(tmp_path, settings, monkeypatch, verdict="question")
+    monkeypatch.setattr(Settings, "model_pool_for_repo", lambda _self, _repo: ("model-a", "model-b"))
+    monkeypatch.setattr(Settings, "pick_model_for_repo", lambda _self, _repo: "model-a")
+    inputs.triage_only = False
+    inputs.keep_model = "model-b"
+
+    await worker.run_task(task_kind="triage_issue", inputs=inputs)
+
+    assert _FakeRpcClient.instances[0].kwargs["model"] == "model-b"
+    assert builds == ["build"]
 
 
 @pytest.mark.asyncio

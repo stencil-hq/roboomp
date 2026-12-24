@@ -17,6 +17,7 @@ from robomp.github_backend import GitHubBackend
 from robomp.github_client import ReactionSubject
 from robomp.sandbox import GitTransport, SandboxManager, _reap_slot
 from robomp.slot_pool import SlotPool
+from robomp.worker import WorkSlotNeeded
 
 log = logging.getLogger(__name__)
 _DISPATCH_TASK_NAME = "robomp-dispatch"
@@ -47,14 +48,17 @@ class WorkerPool:
         self._stop = asyncio.Event()
         self._slot_pool: SlotPool | None
         self._semaphore: asyncio.Semaphore | None
+        # Triage slots, separate from the ones lanes share.
+        self._triage_slots: SlotPool | None = SlotPool(settings.triage_slot_uids)
         if slot_pool is not None:
             self._slot_pool = slot_pool
             self._semaphore = None
         elif settings.slot_isolation == "enabled" or (settings.slot_isolation == "auto" and os.geteuid() == 0):
-            self._slot_pool = SlotPool(settings.slot_uids)
+            self._slot_pool = SlotPool(settings.work_slot_uids)
             self._semaphore = None
         else:
             self._slot_pool = None
+            self._triage_slots = None
             self._semaphore = asyncio.Semaphore(settings.max_concurrency)
         self._inflight: set[str] = set()
         self._inflight_lock = asyncio.Lock()
@@ -63,6 +67,8 @@ class WorkerPool:
         self._event_lane: dict[str, str] = {}
         # Deliveries running in the housekeeping pool: no agent, no slot, no lane.
         self._housekeeping: set[str] = set()
+        # Deliveries running in the triage pool: a triage slot, no lane.
+        self._triage: set[str] = set()
         # Cancellation: workers register a stop hook via the contextvar helpers
         # in this module; the API surface fires them on demand. Plain dict/set
         # are GIL-safe for single-key ops, which is all we do.
@@ -102,9 +108,8 @@ class WorkerPool:
         task.add_done_callback(self._acks.discard)
 
     async def _reap_all_slots(self) -> None:
-        if self._slot_pool is None:
-            return
-        await asyncio.gather(*(asyncio.to_thread(_reap_slot, uid) for uid in self._slot_pool.slot_uids))
+        uids = [uid for pool in (self._slot_pool, self._triage_slots) if pool is not None for uid in pool.slot_uids]
+        await asyncio.gather(*(asyncio.to_thread(_reap_slot, uid) for uid in uids))
 
     async def start(self) -> None:
         await self._reap_all_slots()
@@ -259,6 +264,12 @@ class WorkerPool:
                     self._inflight.add(row.issue_key or row.delivery_id)
                     self._housekeeping.add(row.delivery_id)
                     return row
+            if len(self._triage) < self.settings.triage_concurrency:
+                row = await asyncio.to_thread(self.db.claim_next_event, exclude_keys=busy, pool="triage")
+                if row is not None:
+                    self._inflight.add(row.issue_key or row.delivery_id)
+                    self._triage.add(row.delivery_id)
+                    return row
             row = await asyncio.to_thread(
                 self.db.claim_next_event, exclude_repos=self._full_lane_repos(), exclude_keys=busy, pool="work"
             )
@@ -284,6 +295,7 @@ class WorkerPool:
         async with self._inflight_lock:
             self._inflight.discard(key)
             self._housekeeping.discard(row.delivery_id)
+            self._triage.discard(row.delivery_id)
             lane_name = self._event_lane.pop(row.delivery_id, None)
             if lane_name is not None:
                 remaining = self._lane_inflight.get(lane_name, 0) - 1
@@ -339,18 +351,28 @@ class WorkerPool:
         token = set_current_event(self, row.delivery_id)
         slot_uid: int | None = None
         slot_acquired = False
+        triage = row.delivery_id in self._triage
+        slots = self._triage_slots if triage else self._slot_pool
+        moved = False
         try:
             if row.delivery_id in self._housekeeping:
                 await self._dispatch_and_mark(row)
-            elif self._slot_pool is not None:
-                slot_uid = await self._slot_pool.acquire()
+            elif slots is not None:
+                slot_uid = await slots.acquire()
                 slot_acquired = True
                 await self._dispatch_and_mark(row, slot_uid=slot_uid)
-            elif self._semaphore is not None:
+            elif self._semaphore is not None and not triage:
                 async with self._semaphore:
                     await self._dispatch_and_mark(row)
             else:
                 await self._dispatch_and_mark(row)
+        except WorkSlotNeeded:
+            if row.delivery_id in self._cancelled:
+                self.db.mark_event(row.delivery_id, "failed", error="cancelled by operator")
+            else:
+                self.db.move_to_work_pool(row.delivery_id)
+                moved = True
+                log.info("triage moved to work", extra={"delivery": row.delivery_id, "key": row.issue_key})
         except Exception as exc:
             if row.delivery_id in self._shutdown_cancelled:
                 # stop() already marked this row for immediate resume. An
@@ -392,12 +414,14 @@ class WorkerPool:
             # A failed cleanup must not leak the issue key or its lane slot:
             # both live only in memory, so nothing else would ever free them.
             try:
-                if slot_acquired and self._slot_pool is not None:
+                if slot_acquired and slots is not None:
                     try:
                         await asyncio.to_thread(_reap_slot, slot_uid)
                     finally:
-                        self._slot_pool.release(slot_uid)
-                await self._reclaim_event_caches(row)
+                        slots.release(slot_uid)
+                # A moved run needs its installed dependencies again right away.
+                if not moved:
+                    await self._reclaim_event_caches(row)
             finally:
                 await self._release(row)
                 clear_current_event(token)
@@ -456,6 +480,7 @@ class WorkerPool:
                 delivery_id=row.delivery_id,
                 attempts=row.attempts,
                 slot_uid=slot_uid,
+                triage_only=row.delivery_id in self._triage,
             )
         elif event == "workflow_run" and action == "completed":
             await tasks.handle_release_ci(

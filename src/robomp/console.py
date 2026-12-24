@@ -512,7 +512,7 @@ async def api_config(request: Request) -> dict[str, Any]:
     cfg: Settings = bag["settings"]
     console: Console = bag["console"]
     db: Database = bag["db"]
-    active = await asyncio.to_thread(db.active_counts_by_repo)
+    active = await asyncio.to_thread(db.lane_counts_by_repo)
     started = datetime.fromtimestamp(float(bag.get("started_at") or time.time()), UTC)
     return {
         "instance": {
@@ -590,7 +590,7 @@ async def api_overview(request: Request) -> dict[str, Any]:
         return {
             "now": _iso(now),
             "counts": db.console_counts(since),
-            "lanes": console.lane_infos(active),
+            "lanes": console.lane_infos(db.lane_counts_by_repo()),
             "running": console.summaries(running),
             "recent_failures": console.summaries(failures),
             "throughput": [
@@ -1093,7 +1093,10 @@ async def api_triage(request: Request, body: TriageBody) -> dict[str, Any]:
 
 @router.get("/queue")
 async def api_queue(request: Request) -> dict[str, Any]:
-    """Per lane: running runs and the queued list in claim order (first `QUEUE_LIST_CAP`)."""
+    """Per lane: running runs and the queued list in claim order (first `QUEUE_LIST_CAP`); plus triage slot use.
+
+    A lane's `running` list has every run of its repos; its count only those holding a lane slot.
+    """
     db: Database = _bag(request)["db"]
     console: Console = _bag(request)["console"]
 
@@ -1127,12 +1130,20 @@ async def api_queue(request: Request) -> dict[str, Any]:
             queued = [queued_records[i] for i in group["queued"] if i in queued_records]
             out.append(
                 {
-                    "lane": Console.lane_info(lane, running=len(running), queued=queued_total.get(name, 0)),
+                    "lane": Console.lane_info(
+                        lane,
+                        running=sum(record.pool == "work" for record in running),
+                        queued=queued_total.get(name, 0),
+                    ),
                     "running": console.summaries(running),
                     "queued": console.summaries(queued),
                 }
             )
-        return {"lanes": out}
+        triage = {
+            "running": sum(record.pool == "triage" for record in running_records),
+            "capacity": console.settings.triage_concurrency,
+        }
+        return {"lanes": out, "triage": triage}
 
     return await asyncio.to_thread(collect)
 
@@ -1700,7 +1711,7 @@ async def _setup_payload(bag: dict[str, Any], *, online: bool) -> dict[str, Any]
         )
         for repo, repo_checks in zip(console.repos, results, strict=True):
             per_repo.setdefault(repo, []).extend(repo_checks)
-    active = await asyncio.to_thread(db.active_counts_by_repo)
+    active = await asyncio.to_thread(db.lane_counts_by_repo)
     return {
         "config": {
             "files": [str(path) for path in cfg.config_files],

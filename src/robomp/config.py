@@ -230,6 +230,8 @@ class Settings(BaseSettings):
 
     # Runtime
     max_concurrency: int = Field(8, alias="ROBOMP_MAX_CONCURRENCY")
+    # Extra slots for the first look at an issue; runs that lead to a PR move on to a regular slot.
+    triage_concurrency: int = Field(2, alias="ROBOMP_TRIAGE_CONCURRENCY", ge=1)
     task_timeout_seconds: float = Field(2400.0, alias="ROBOMP_TASK_TIMEOUT_SECONDS")
     task_timeout_hard_grace_seconds: float = Field(60.0, alias="ROBOMP_TASK_TIMEOUT_HARD_GRACE_SECONDS")
     request_timeout_seconds: float = Field(120.0, alias="ROBOMP_REQUEST_TIMEOUT_SECONDS")
@@ -496,8 +498,18 @@ class Settings(BaseSettings):
 
     @property
     def slot_uids(self) -> range:
-        """UIDs of the agent slots, one per concurrent event."""
-        return range(self.slot_uid_base, self.slot_uid_base + self.max_concurrency)
+        """UIDs of every agent slot: the regular ones, then the triage ones."""
+        return range(self.slot_uid_base, self.slot_uid_base + self.max_concurrency + self.triage_concurrency)
+
+    @property
+    def work_slot_uids(self) -> range:
+        """UIDs of the regular slots, which lanes share."""
+        return self.slot_uids[: self.max_concurrency]
+
+    @property
+    def triage_slot_uids(self) -> range:
+        """UIDs of the slots only triage runs use."""
+        return self.slot_uids[self.max_concurrency :]
 
     @property
     def resolved_github_mode(self) -> Literal["proxy", "direct"]:

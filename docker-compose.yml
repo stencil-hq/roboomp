@@ -74,6 +74,7 @@ services:
       # The entrypoint provisions one unix user per slot from this value, so it
       # overrides `runtime.max_concurrency` in robomp.toml.
       ROBOMP_MAX_CONCURRENCY: ${ROBOMP_MAX_CONCURRENCY:-8}
+      ROBOMP_TRIAGE_CONCURRENCY: ${ROBOMP_TRIAGE_CONCURRENCY:-2}
 
       # --- container-fixed paths ---
       ROBOMP_WORKSPACE_ROOT: /data/workspaces
@@ -137,6 +138,7 @@ services:
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
       # Slot users must match the orchestrator's (same entrypoint).
       ROBOMP_MAX_CONCURRENCY: ${ROBOMP_MAX_CONCURRENCY:-8}
+      ROBOMP_TRIAGE_CONCURRENCY: ${ROBOMP_TRIAGE_CONCURRENCY:-2}
       # The proxy reuses the workspace pool layout under /data/workspaces.
       ROBOMP_WORKSPACE_ROOT: /data/workspaces
       ROBOMP_LOG_DIR: /data/logs

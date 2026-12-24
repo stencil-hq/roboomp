@@ -16,6 +16,7 @@ from robomp.db import Database, EventRow
 from robomp.github_client import GitHubClient, GitHubError
 from robomp.queue import WorkerPool
 from robomp.slot_pool import SlotPool
+from robomp.worker import WorkSlotNeeded
 
 
 class _StubGitHub:
@@ -406,6 +407,93 @@ async def test_housekeeping_runs_while_every_slot_and_lane_is_full(
 
     assert db.get_event("push").state == "done"
     assert pool._housekeeping == set()
+
+
+def _open_issue(db: Database, number: int, *, repo: str = "stencil-hq/tern") -> str:
+    delivery = f"open-{number}"
+    db.record_event(
+        delivery_id=delivery,
+        event_type="issues",
+        repo=repo,
+        issue_key=f"{repo}#{number}",
+        payload={"action": "opened"},
+    )
+    return delivery
+
+
+@pytest.mark.asyncio
+async def test_triage_runs_beside_a_full_lane_and_moves_to_it_for_a_pr(
+    settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings.triage_concurrency = 1
+    pool = _lanes_setup(settings, db, monkeypatch)
+    pool._slot_pool = SlotPool([2001])
+    pool._triage_slots = SlotPool([2002])
+    monkeypatch.setattr("robomp.queue._reap_slot", lambda _uid: None)
+    first, second = _open_issue(db, 1), _open_issue(db, 2)
+    tern_1 = next(r for r in await _drain_claims(pool) if r.delivery_id == "tern-1")
+    assert pool._triage == {first}
+    assert db.get_event(second).state == "queued"
+
+    runs: list[tuple[int | None, bool]] = []
+
+    async def _triage_issue(*, delivery_id: str, slot_uid: int | None, triage_only: bool, **_kwargs: object) -> None:
+        runs.append((slot_uid, triage_only))
+        if triage_only:
+            raise WorkSlotNeeded
+
+    monkeypatch.setattr(tasks, "triage_issue", _triage_issue)
+    await pool._run_event(
+        replace(tern_1, delivery_id=first, issue_key="stencil-hq/tern#1", payload={"action": "opened"})
+    )
+
+    # The lane is still full, so only the next triage can start.
+    assert [r.delivery_id for r in await _drain_claims(pool)] == [second]
+    assert (db.get_event(first).state, db.get_event(first).attempts) == ("queued", 0)
+
+    db.mark_event("tern-2", "done")
+    await pool._release(tern_1)
+    moved = await pool._claim_next_unique()
+    assert moved is not None and moved.delivery_id == first
+    await pool._run_event(moved)
+
+    assert runs == [(2002, True), (2001, False)]
+    assert db.get_event(first).state == "done"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_triage_is_not_moved(settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+    pool = _make_pool(settings, db)
+    delivery = _open_issue(db, 1)
+    row = await pool._claim_next_unique()
+    assert row is not None
+
+    async def _cancelled_at_verdict(**_kwargs: object) -> None:
+        pool._cancelled.add(delivery)
+        raise WorkSlotNeeded
+
+    monkeypatch.setattr(tasks, "triage_issue", _cancelled_at_verdict)
+    await pool._run_event(row)
+
+    assert db.get_event(delivery).state == "failed"
+
+
+@pytest.mark.asyncio
+async def test_comment_waits_for_the_triage_it_follows(settings: Settings, db: Database) -> None:
+    settings.triage_concurrency = 1
+    pool = _make_pool(settings, db)
+    _open_issue(db, 1)
+    waiting = _open_issue(db, 2)
+    db.record_event(
+        delivery_id="comment",
+        event_type="issue_comment",
+        repo="stencil-hq/tern",
+        issue_key="stencil-hq/tern#2",
+        payload={"action": "created"},
+    )
+
+    assert [r.delivery_id for r in await _drain_claims(pool)] == ["open-1"]
+    assert {db.get_event(d).state for d in (waiting, "comment")} == {"queued"}
 
 
 @pytest.mark.asyncio

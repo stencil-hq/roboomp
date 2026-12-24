@@ -86,8 +86,13 @@ export default function QueuePage() {
         }
       >
         <Show when={queue.data()} fallback="Per-lane capacity, running slots and the queued runs in claim order.">
-          {fmtCount(totals().running)} of {fmtCount(totals().capacity)} slots busy, {fmtCount(totals().queued)} queued across{" "}
-          {laneNames().length} lane{laneNames().length === 1 ? "" : "s"}. Each lane claims from the top of its list.
+          {(data) => (
+            <>
+              {fmtCount(totals().running)} of {fmtCount(totals().capacity)} slots and {fmtCount(data().triage.running)} of{" "}
+              {fmtCount(data().triage.capacity)} triage slots busy, {fmtCount(totals().queued)} queued across {laneNames().length}{" "}
+              lane{laneNames().length === 1 ? "" : "s"}.
+            </>
+          )}
         </Show>
       </PageHeader>
 

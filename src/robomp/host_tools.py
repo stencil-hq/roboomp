@@ -73,6 +73,8 @@ class AbortController:
     triggered: bool = False
     reason: str = ""
     stop: Callable[[], None] | None = None
+    handover: bool = False
+    """The worker stopped a triage run because its verdict needs a regular slot."""
 
     def signal(self, reason: str) -> None:
         # Idempotent. Only the first call records its reason; later calls are

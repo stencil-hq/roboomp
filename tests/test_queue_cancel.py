@@ -287,7 +287,7 @@ async def test_start_reaps_configured_slot_uids(
 
     await pool.start()
     try:
-        assert sorted(calls) == [2001, 2002]
+        assert sorted(calls) == [2001, 2002, *settings.triage_slot_uids]
     finally:
         await pool.stop(drain_timeout=0.01, kill_timeout=0.01)
 

@@ -280,6 +280,14 @@ def test_migration_moves_the_queued_backlog_into_its_pools(tmp_path: Path) -> No
         push = migrated.claim_next_event(pool="housekeeping")
         assert push is not None and push.delivery_id == "push"
         assert migrated.claim_next_event(pool="housekeeping") is None
+        opened = migrated.claim_next_event(pool="triage")
+        assert opened is not None and opened.delivery_id == "triage"
+        migrated.move_to_work_pool("triage")
+
+    with closing(Database(path)) as reopened:
+        assert reopened.claim_next_event(pool="triage") is None
+        moved = reopened.claim_next_event(pool="work")
+        assert moved is not None and moved.delivery_id == "triage"
 
 
 def test_migration_resumes_legacy_running_delivery_once_and_preserves_other_rows(tmp_path: Path) -> None:
@@ -758,7 +766,7 @@ def test_housekeeping_overtakes_other_issues_but_not_its_own(db: Database) -> No
     assert first is not None and first.delivery_id == "push-3"
     assert db.claim_next_event(pool="housekeeping") is None  # close-1 waits for triage-1
 
-    triage = db.claim_next_event(pool="work")
+    triage = db.claim_next_event(pool="triage")
     assert triage is not None and triage.delivery_id == "triage-1"
     db.mark_event("triage-1", "done")
     close = db.claim_next_event(pool="housekeeping")

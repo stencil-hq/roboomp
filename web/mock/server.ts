@@ -578,6 +578,7 @@ async function handle(request: Request): Promise<Response> {
         running: runs.filter((run) => run.lane === lane.name && run.state === "running").map(summary),
         queued: claimOrder(lane.name).map(summary),
       })),
+      triage: { running: 0, capacity: 2 },
     };
     return json(body);
   }

@@ -67,6 +67,13 @@ class ReleaseTaskContext:
     run_urls: tuple[str, ...]
 
 
+class WorkSlotNeeded(Exception):
+    """A triage run reached a verdict that leads to a PR.
+
+    Its session is on disk: rerunning the event in a regular slot continues it.
+    """
+
+
 @dataclass(slots=True)
 class TaskInputs:
     """Common context shared by every task type."""
@@ -83,6 +90,10 @@ class TaskInputs:
     artifact_cache: ArtifactCache | None = None
     issue: IssueInfo | None = None
     release: ReleaseTaskContext | None = None
+    triage_only: bool = False
+    """Runs in a triage slot: no native builds, and a verdict that leads to a PR raises `WorkSlotNeeded`."""
+    keep_model: str | None = None
+    """Model to continue with, so a moved triage session is not resumed by a different one."""
 
 
 @dataclass(slots=True, frozen=True)
@@ -282,6 +293,12 @@ def _task_timeout(settings: Settings, repo_profile: RepoProfile, task_kind: str)
     return settings.task_timeout_seconds
 
 
+def _verdict_opens_pr(inputs: TaskInputs, bindings: ToolBindings) -> bool:
+    """Whether the issue is classified as a type the agent implements."""
+    row = inputs.db.get_issue(bindings.issue_key)
+    return row is not None and row.classification in bindings.repo_profile.triage.auto_pr_types
+
+
 def _needs_completion_reminder(
     *,
     task_kind: str,
@@ -298,10 +315,7 @@ def _needs_completion_reminder(
         return not (tools_called & _TERMINAL_RELEASE_TOOLS)
     if task_kind != "triage_issue":
         return False
-    row = inputs.db.get_issue(bindings.issue_key)
-    if row is None or row.classification not in bindings.repo_profile.triage.auto_pr_types:
-        return False
-    return not (tools_called & _TERMINAL_TRIAGE_TOOLS)
+    return _verdict_opens_pr(inputs, bindings) and not (tools_called & _TERMINAL_TRIAGE_TOOLS)
 
 
 def _probe_workspace_dirty(workspace: Workspace, slot_uid: int | None) -> DirtyState:
@@ -703,7 +717,8 @@ def _run_rpc_blocking(
     # Artifact caches that opt into `build_on_miss` are built (and captured)
     # now, so the agent starts with warm outputs; failures are logged only.
     # A PR-head checkout builds contributor code, so it never writes the cache.
-    if not _is_pr_head_checkout(task_kind, inputs.workspace):
+    # Triage reads code; the build waits until the run needs a regular slot.
+    if not inputs.triage_only and not _is_pr_head_checkout(task_kind, inputs.workspace):
         host_tools.build_missing_artifact_caches(bindings, artifact_cache=inputs.artifact_cache)
     resuming = _has_prior_session(bindings.workspace.session_dir)
     extra_args: tuple[str, ...] = ("--continue",) if resuming else ()
@@ -728,7 +743,8 @@ def _run_rpc_blocking(
         picked_model = random.choice(release_models) if release_models else settings.pick_release_model()
     else:
         model_pool = settings.model_pool_for_repo(repo_full)
-        picked_model = settings.pick_model_for_repo(repo_full)
+        kept = inputs.keep_model
+        picked_model = kept if kept in model_pool else settings.pick_model_for_repo(repo_full)
     chosen_model = model_override or picked_model
     chosen_thinking = thinking_override or settings.thinking_for_repo(repo_full)
     chosen_provider = settings.provider_for_repo(repo_full)
@@ -818,12 +834,25 @@ def _run_rpc_blocking(
         if bindings.abort is not None:
             bindings.abort.stop = _cancel_hook
         register_cancel_hook(_cancel_hook)
+
+        def _on_turn_end(_event: object) -> None:
+            # A turn ends once its tool results are recorded, so the session
+            # stops at a point `--continue` picks up without losing anything.
+            abort = bindings.abort
+            if abort is None or abort.triggered or abort.handover or not _verdict_opens_pr(inputs, bindings):
+                return
+            abort.handover = True
+            # Stopping joins the reader thread this listener runs on.
+            threading.Thread(target=abort.signal, args=("moving to a regular slot",), daemon=True).start()
+
         try:
             client.install_headless_ui()
             client.on_tool_execution_start(_on_tool_start)
             client.on_tool_execution_end(_on_tool_end)
             client.on_host_tool_completed(_on_host_tool_completed)
             client.on_message_update(_on_msg)
+            if inputs.triage_only:
+                client.on_turn_end(_on_turn_end)
 
             phases = persona.seed_phases(task_kind, profile=repo_profile)
             if phases:
@@ -960,6 +989,9 @@ async def run_task(
         release=release_binding,
         repo_profile=repo_profile,
     )
+    # Interrupted between the verdict and the move: nothing is left to triage.
+    if inputs.triage_only and _verdict_opens_pr(inputs, bindings):
+        raise WorkSlotNeeded
     resuming = _has_prior_session(inputs.workspace.session_dir)
     prompt = _build_prompt(
         task_kind,
@@ -988,6 +1020,8 @@ async def run_task(
         # with the source state and would poison the cache.
         raise
     else:
+        if bindings.abort is not None and bindings.abort.handover:
+            raise WorkSlotNeeded
         # Outputs built from a contributor's PR head never enter the shared cache.
         if not review_mode:
             await asyncio.to_thread(_capture_artifact_caches, inputs)

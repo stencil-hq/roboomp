@@ -577,7 +577,13 @@ async def triage_issue(
     delivery_id: str,
     attempts: int = 0,
     slot_uid: int | None = None,
+    triage_only: bool = False,
 ) -> None:
+    """Triage an issue and act on the verdict.
+
+    `triage_only` runs in a triage slot and raises `WorkSlotNeeded` once the
+    verdict leads to a PR.
+    """
     repo, issue = await _resolve_repo_and_issue(github, payload)
     if issue.is_pull_request:
         log.info("skip: triage on PR-like issue", extra={"repo": repo.full_name, "n": issue.number})
@@ -656,6 +662,9 @@ async def triage_issue(
         attempts=attempts,
         slot_uid=slot_uid,
         artifact_cache=sandbox.artifact_cache,
+        triage_only=triage_only,
+        # A retry picks again, in case the model itself was the problem.
+        keep_model=db.event_model(delivery_id) if attempts <= 1 else None,
     )
     await run_task(task_kind="triage_issue", inputs=inputs)
 

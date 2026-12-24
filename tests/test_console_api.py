@@ -109,6 +109,7 @@ def test_overview_counts_runs_failures_and_throughput(settings: Settings) -> Non
     (repo,) = body["repos"]
     assert (repo["open_issues"], repo["open_prs"], repo["handled"]) == (1, 1, 1)
     assert (repo["queued"], repo["running"], repo["done_24h"], repo["failed_24h"]) == (1, 1, 1, 2)
+    assert body["lanes"][0]["running"] == 0  # a triage run takes no lane slot
     assert repo["last_activity_at"] is not None
 
 
