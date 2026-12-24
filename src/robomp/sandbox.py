@@ -28,13 +28,15 @@ There are four ownership zones on disk; do not let them blur:
    `_share_git_metadata_with_slots`.
 3. **Shared tool caches** (`[[workspace.shared_caches]]` in `robomp.toml`):
    multi-slot. Owned by `root:<slot_group>` with setgid `02770`; provisioned
-   by the deploy (e.g. `entrypoint.sh`).
+   by the deploy (e.g. `entrypoint.sh`). With `per_slot = true` each slot UID
+   gets a private `slot-<uid>` subdirectory instead.
 4. **Agent HOME template** (`/srv/agent-home`): read-only, `root:root`
    `0755/0644`.
 
 Tool caches that chmod/utime their own root cannot be shared across slots;
 declare those as `[[workspace.private_caches]]` so they live under the
-workspace-private XDG cache (zone 1).
+workspace-private XDG cache (zone 1), or as `per_slot` shared caches when they
+are too expensive to rebuild for every issue (Cargo's target directory).
 """
 
 from __future__ import annotations
@@ -615,8 +617,9 @@ def _prepare_slot_runtime_env(
 
     ``workspace_config`` layers the repo's declared caches on top: each
     private cache lives under the workspace-private XDG cache, each shared
-    cache points at its host path, and ``workspace_config.env`` is applied
-    last (it only overrides TMPDIR/XDG_* when it names them explicitly).
+    cache points at its host path (the slot's own subdirectory for a
+    ``per_slot`` one), and ``workspace_config.env`` is applied last (it only
+    overrides TMPDIR/XDG_* when it names them explicitly).
 
     ``toolchains`` + ``toolchains_root`` put the repo's provisioned tool
     bins and prepend shims ahead of the base ``PATH`` (the overlay's own
@@ -646,8 +649,9 @@ def _prepare_slot_runtime_env(
             target = xdg_cache / pc.relpath
             target.mkdir(parents=True, exist_ok=True)
             env[pc.env] = str(target)
+        active_uid = slot_uid if _slot_permissions_active(slot_uid) else None
         for sc in workspace_config.shared_caches:
-            env[sc.env] = sc.path
+            env[sc.env] = sc.slot_path(active_uid) if sc.per_slot and active_uid is not None else sc.path
         env.update(workspace_config.env)
     if toolchains is not None and toolchains_root is not None:
         prepend_dirs, append_dirs = toolchain_path_entries(toolchains, toolchains_root)

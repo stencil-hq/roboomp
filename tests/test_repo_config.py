@@ -340,7 +340,7 @@ def test_builtin_profiles_resolve(tmp_path: Path) -> None:
     assert {spec.env for spec in go.workspace.shared_caches} == {"GOMODCACHE", "GOCACHE"}
 
     assert len(cfg.all_toolchain_configs()) == 4
-    assert set(cfg.all_shared_cache_paths()) == {
+    assert {spec.path for spec in cfg.all_shared_caches()} == {
         "/data/cache/uv",
         "/data/cache/cargo",
         "/data/cache/cargo-target",
@@ -466,7 +466,7 @@ model = "repo/off"
     assert cfg.resolve_repo("octo/off").enabled is False
     assert cfg.resolve_repo("octo/on").enabled is True
     assert cfg.all_toolchain_configs() == ()
-    assert cfg.all_shared_cache_paths() == ()
+    assert cfg.all_shared_caches() == ()
     assert cfg.all_configured_models() == ("global/a", "global/b", "rel/x", "repo/on")
 
 
@@ -583,6 +583,16 @@ def test_lane_name_from_name_key_or_directory(tmp_path: Path) -> None:
     assert FileConfig().lane_name == "default"
 
 
+def test_shared_cache_path_cannot_be_both_shared_and_per_slot(tmp_path: Path) -> None:
+    cache = '[workspace]\nshared_caches = [{{ name = "{}", env = "CARGO_TARGET_DIR", path = "/c/target"{} }}]\n'
+    omp = _manifest(tmp_path, "omp", cache.format("a", ", per_slot = true") + '[repos."can1357/oh-my-pi"]\n')
+    tern = _manifest(tmp_path, "tern", cache.format("b", "") + '[repos."stencil-hq/tern"]\n')
+    manifests = load_manifests([omp.source_path, tern.source_path])  # type: ignore[list-item]
+
+    with pytest.raises(ValueError, match="'/c/target' is declared both"):
+        manifests.all_shared_caches()
+
+
 def test_manifest_set_aggregates_and_routes_repos(tmp_path: Path) -> None:
     omp = _manifest(
         tmp_path,
@@ -602,7 +612,7 @@ def test_manifest_set_aggregates_and_routes_repos(tmp_path: Path) -> None:
     assert manifests.owner("octo/unknown") is None
     assert manifests.all_configured_models() == ("omp/m", "tern/m")
     assert manifests.all_home_files() == {".npmrc": "x"}
-    assert "/c/uv" in manifests.all_shared_cache_paths()
+    assert "/c/uv" in {spec.path for spec in manifests.all_shared_caches()}
     assert len(manifests.all_toolchain_configs()) == 1  # rust toolchains from the omp repo only
     assert manifests.resolve_repo("can1357/oh-my-pi").agent.model == "omp/m"
     assert manifests.resolve_repo("stencil-hq/tern").agent.model == "tern/m"

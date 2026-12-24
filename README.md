@@ -187,7 +187,7 @@ Read-only gates (`mutates = false`) block publishing on failure. The agent may p
 
 `[workspace]` also takes:
 
-- `shared_caches = [{ name, path, env }]` — host directory shared across workspaces, exported via `env`.
+- `shared_caches = [{ name, path, env }]` — host directory shared across workspaces, exported via `env`. Add `per_slot = true` for Cargo's target directory and other tools that chmod files they rewrite: each agent slot gets its own `slot-<uid>` subdirectory, at the cost of one copy per slot on disk.
 - `private_caches = [{ name, relpath, env }]` — per-workspace directory (safe across UID slots).
 - `reclaim_dirs` / `reclaim_max_depth` — directories deleted when a workspace is released.
 - `env` — extra environment for bootstrap, gates and the agent.

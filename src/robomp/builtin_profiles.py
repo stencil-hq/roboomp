@@ -66,12 +66,15 @@ _PYTHON_UV = PolicyOverrides(
 _RUST_CARGO = PolicyOverrides(
     toolchains=ToolchainConfig(rustup=True),
     workspace=WorkspaceConfig(
-        # Registry, build output and toolchains are shared across agent slots;
-        # cargo and rustup lock them. rustup fetches the toolchain into
-        # RUSTUP_HOME on first use (honours rust-toolchain.toml).
+        # Registry and toolchains are shared across agent slots; cargo and
+        # rustup lock them. rustup fetches the toolchain into RUSTUP_HOME on
+        # first use (honours rust-toolchain.toml). Build output is per slot:
+        # build scripts chmod files they rewrite, which only the owner may do.
         shared_caches=(
             SharedCacheSpec(name="cargo", path="/data/cache/cargo", env="CARGO_HOME"),
-            SharedCacheSpec(name="cargo-target", path="/data/cache/cargo-target", env="CARGO_TARGET_DIR"),
+            SharedCacheSpec(
+                name="cargo-target", path="/data/cache/cargo-target", env="CARGO_TARGET_DIR", per_slot=True
+            ),
             SharedCacheSpec(name="rustup", path="/data/cache/rustup", env="RUSTUP_HOME"),
         ),
         env={"CARGO_TERM_COLOR": "never"},

@@ -5,6 +5,7 @@ everything agent processes later rely on:
 
 1. **Shared tool caches**: `ROBOMP_SHARED_CACHE_DIRS` plus every
    `workspace.shared_caches[].path`, owned `root:<slot_group>` setgid `2770`.
+   `per_slot` caches instead get one private directory per slot UID.
 2. **Toolchains** (`[toolchains]` / profile / repo tables): `mise` installs
    each `tool@version` into an isolated tree under `toolchains_root`, the
    resolved bin dirs land in `<toolchains_root>/resolved.json`; `rustup = true`
@@ -42,7 +43,7 @@ from robomp.repo_config import GatewayConfig, ToolchainConfig
 
 if TYPE_CHECKING:
     from robomp.config import Settings
-    from robomp.repo_config import ManifestSet
+    from robomp.repo_config import ManifestSet, SharedCacheSpec
 
 log = logging.getLogger(__name__)
 
@@ -303,6 +304,17 @@ def _share_with_slots(path: Path, group: str) -> None:
                 os.chmod(entry, 0o770 if st.st_mode & 0o111 else 0o660)
 
 
+def _provision_slot_dirs(cache: SharedCacheSpec, slot_uids: Iterable[int]) -> None:
+    """Create each slot's private `0700` directory under a root slots can only traverse."""
+    os.chown(cache.path, 0, 0)
+    os.chmod(cache.path, 0o755)
+    for slot_uid in slot_uids:
+        slot_dir = cache.slot_path(slot_uid)
+        os.makedirs(slot_dir, exist_ok=True)
+        os.chown(slot_dir, slot_uid, slot_uid)
+        os.chmod(slot_dir, 0o700)
+
+
 def _own_by_root(agent_home: Path) -> None:
     """`root:root`, `0755` dirs / `0644` files, skipping slot-writable `.omp/run`."""
     run_dir = agent_home / ".omp" / "run"
@@ -330,8 +342,8 @@ def _provision_shared_caches(
     settings: Settings, manifests: ManifestSet | None, environ: Mapping[str, str], *, dry_run: bool
 ) -> tuple[str, ...]:
     raw = [entry for entry in environ.get("ROBOMP_SHARED_CACHE_DIRS", "").split(":") if entry]
-    if manifests is not None:
-        raw.extend(manifests.all_shared_cache_paths())
+    declared = {spec.path: spec for spec in manifests.all_shared_caches()} if manifests is not None else {}
+    raw.extend(declared)
     caches: list[str] = []
     for entry in dict.fromkeys(raw):
         if not os.path.isabs(entry):
@@ -342,7 +354,12 @@ def _provision_shared_caches(
             continue
         path = Path(entry)
         path.mkdir(parents=True, exist_ok=True)
-        if _is_root():
+        if not _is_root():
+            continue
+        spec = declared.get(entry)
+        if spec is not None and spec.per_slot:
+            _provision_slot_dirs(spec, settings.slot_uids)
+        else:
             _share_with_slots(path, settings.slot_group)
     return tuple(caches)
 

@@ -49,7 +49,7 @@ class WorkerPool:
             self._slot_pool = slot_pool
             self._semaphore = None
         elif settings.slot_isolation == "enabled" or (settings.slot_isolation == "auto" and os.geteuid() == 0):
-            self._slot_pool = SlotPool(range(settings.slot_uid_base, settings.slot_uid_base + settings.max_concurrency))
+            self._slot_pool = SlotPool(settings.slot_uids)
             self._semaphore = None
         else:
             self._slot_pool = None

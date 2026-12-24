@@ -230,11 +230,33 @@ class GateSpec(_BuildStep):
 
 
 class SharedCacheSpec(_Frozen):
-    """Host cache directory shared across workspaces, exported via `env`."""
+    """Host cache directory shared across workspaces, exported via `env`.
+
+    `per_slot` gives each agent slot its own subdirectory. Slots run as
+    different UIDs and only a file's owner may chmod it, so a tool that rewrites
+    existing entries with their mode (Cargo build scripts calling `fs::copy`)
+    fails with EPERM on another slot's output.
+    """
 
     name: str
     path: str
     env: str
+    per_slot: bool = False
+
+    def slot_path(self, slot_uid: int) -> str:
+        """The directory a `per_slot` cache reserves for `slot_uid`."""
+        return str(PurePosixPath(self.path) / f"slot-{slot_uid}")
+
+
+def _distinct_caches(specs: Iterable[SharedCacheSpec]) -> tuple[SharedCacheSpec, ...]:
+    """One spec per absolute path; raises `ValueError` when a path is both shared and per-slot."""
+    unique: dict[str, SharedCacheSpec] = {}
+    for spec in specs:
+        if not PurePosixPath(spec.path).is_absolute():
+            continue
+        if unique.setdefault(spec.path, spec).per_slot != spec.per_slot:
+            raise ValueError(f"shared cache path {spec.path!r} is declared both with and without per_slot")
+    return tuple(unique.values())
 
 
 class PrivateCacheSpec(_Frozen):
@@ -977,14 +999,13 @@ class FileConfig(PolicyOverrides):
                 unique.setdefault(json.dumps(toolchains.model_dump(), sort_keys=True), toolchains)
         return tuple(unique.values())
 
-    def all_shared_cache_paths(self) -> tuple[str, ...]:
-        """Distinct absolute `workspace.shared_caches` paths across defaults, profiles, and enabled repos."""
-        paths: dict[str, None] = {}
-        for layers in self._policy_stacks(include_profiles=True):
-            for spec in _merge_section(layers, "workspace", WorkspaceConfig).shared_caches:
-                if PurePosixPath(spec.path).is_absolute():
-                    paths.setdefault(spec.path)
-        return tuple(paths)
+    def all_shared_caches(self) -> tuple[SharedCacheSpec, ...]:
+        """`workspace.shared_caches` across defaults, profiles, and enabled repos, one per absolute path."""
+        return _distinct_caches(
+            spec
+            for layers in self._policy_stacks(include_profiles=True)
+            for spec in _merge_section(layers, "workspace", WorkspaceConfig).shared_caches
+        )
 
     def all_home_files(self) -> dict[str, str]:
         """`workspace.home_files` merged across defaults, profiles, then enabled repos (later wins)."""
@@ -1217,8 +1238,8 @@ class ManifestSet:
                 unique.setdefault(json.dumps(toolchains.model_dump(), sort_keys=True), toolchains)
         return tuple(unique.values())
 
-    def all_shared_cache_paths(self) -> tuple[str, ...]:
-        return tuple(dict.fromkeys(path for m in self.manifests for path in m.all_shared_cache_paths()))
+    def all_shared_caches(self) -> tuple[SharedCacheSpec, ...]:
+        return _distinct_caches(spec for m in self.manifests for spec in m.all_shared_caches())
 
     def all_home_files(self) -> dict[str, str]:
         merged: dict[str, str] = {}

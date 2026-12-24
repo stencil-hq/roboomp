@@ -495,6 +495,11 @@ class Settings(BaseSettings):
         return self
 
     @property
+    def slot_uids(self) -> range:
+        """UIDs of the agent slots, one per concurrent event."""
+        return range(self.slot_uid_base, self.slot_uid_base + self.max_concurrency)
+
+    @property
     def resolved_github_mode(self) -> Literal["proxy", "direct"]:
         if self.github_mode == "proxy" or (self.github_mode == "auto" and self.gh_proxy_url):
             return "proxy"

@@ -206,6 +206,39 @@ def provision_env(env: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path
     return load_settings(_write_config(tmp_path, tmp_path / "cargo-cache"))
 
 
+def test_per_slot_cache_gets_a_private_directory_per_slot(
+    env: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target, registry = tmp_path / "target", tmp_path / "registry"
+    config = tmp_path / "robomp.toml"
+    config.write_text(
+        "[workspace]\nshared_caches = [\n"
+        f'  {{ name = "target", path = "{target}", env = "CARGO_TARGET_DIR", per_slot = true }},\n'
+        f'  {{ name = "cargo", path = "{registry}", env = "CARGO_HOME" }},\n]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ROBOMP_MAX_CONCURRENCY", "2")
+    monkeypatch.setenv("ROBOMP_SLOT_UID_BASE", "3001")
+    settings = load_settings(config)
+    owners: dict[str, tuple[int, int]] = {}
+    group_shared: list[Path] = []
+    monkeypatch.setattr(provision, "_is_root", lambda: True)
+    monkeypatch.setattr(provision, "_share_with_slots", lambda path, group: group_shared.append(path))
+    monkeypatch.setattr(provision.os, "chown", lambda path, uid, gid: owners.update({str(path): (uid, gid)}))
+
+    provision._provision_shared_caches(settings, settings.manifests, {}, dry_run=False)
+
+    assert group_shared == [registry]
+    assert owners == {
+        str(target): (0, 0),
+        str(target / "slot-3001"): (3001, 3001),
+        str(target / "slot-3002"): (3002, 3002),
+    }
+    # Slots reach their own directory but cannot add, rename or read another's.
+    assert target.stat().st_mode & 0o777 == 0o755
+    assert (target / "slot-3001").stat().st_mode & 0o777 == 0o700
+
+
 def test_provision_all_end_to_end(provision_env: Settings, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     root = tmp_path / "toolchains"
     node_bin = root / "mise" / "data" / "installs" / "node" / "22" / "bin"

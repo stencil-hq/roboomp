@@ -953,6 +953,28 @@ def test_prepare_slot_runtime_env_applies_workspace_config(tmp_path: Path) -> No
     assert env["TMPDIR"] == str(ws.root / ".omp-tmp")
 
 
+def test_prepare_slot_runtime_env_points_per_slot_caches_at_the_slots_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = _workspace(tmp_path)
+    config = WorkspaceConfig(
+        shared_caches=(
+            SharedCacheSpec(name="cargo", path="/c/cargo", env="CARGO_HOME"),
+            SharedCacheSpec(name="target", path="/c/target", env="CARGO_TARGET_DIR", per_slot=True),
+        ),
+    )
+    monkeypatch.setattr("robomp.sandbox._slot_permissions_active", lambda uid: uid is not None)
+
+    envs = {uid: _prepare_slot_runtime_env(ws, uid, workspace_config=config) for uid in (2001, 2002, None)}
+
+    assert {env["CARGO_HOME"] for env in envs.values()} == {"/c/cargo"}
+    assert {uid: env["CARGO_TARGET_DIR"] for uid, env in envs.items()} == {
+        2001: "/c/target/slot-2001",
+        2002: "/c/target/slot-2002",
+        None: "/c/target",
+    }
+
+
 def test_prepare_slot_runtime_env_wraps_path_with_toolchain_dirs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

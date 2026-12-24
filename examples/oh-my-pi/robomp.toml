@@ -66,8 +66,10 @@ name = "bun-install"
 recipe = "bun-install"
 timeout = 600
 
-# Cargo registry/target and the rustup toolchain are safe to share across slots
-# (cargo and rustup lock them; provisioned group-writable under /data/cache).
+# The Cargo registry and rustup toolchain are safe to share across slots (cargo
+# and rustup lock them; provisioned group-writable under /data/cache). Build
+# output is per slot: build scripts chmod files they rewrite, which fails on
+# another slot UID's files.
 [[profiles.oh-my-pi.workspace.shared_caches]]
 name = "cargo"
 path = "/data/cache/cargo"
@@ -77,6 +79,7 @@ env = "CARGO_HOME"
 name = "cargo-target"
 path = "/data/cache/cargo-target"
 env = "CARGO_TARGET_DIR"
+per_slot = true
 
 [[profiles.oh-my-pi.workspace.shared_caches]]
 name = "rustup"
