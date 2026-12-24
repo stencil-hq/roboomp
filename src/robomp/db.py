@@ -33,6 +33,22 @@ IssueState = Literal[
 
 ReleaseState = Literal["awaiting_ci", "fixing", "green", "failed", "superseded"]
 
+EventPool = Literal["housekeeping", "work"]
+
+
+def event_pool(event_type: str, payload: Mapping[str, Any]) -> EventPool:
+    """Pool an event runs in: `housekeeping` never starts an agent, so it needs no slot.
+
+    Covers workspace cleanup on close and the protected-config check on a PR push.
+    """
+    action = payload.get("action")
+    if event_type == "issues" and action == "closed":
+        return "housekeeping"
+    if event_type == "pull_request" and action in ("closed", "synchronize"):
+        return "housekeeping"
+    return "work"
+
+
 SCHEMA = """
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
@@ -514,6 +530,15 @@ class Database:
             self._conn.execute("UPDATE events SET resume_on_start=1 WHERE state='running'")
         if "priority" not in event_cols:
             self._conn.execute("ALTER TABLE events ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+        if "pool" not in event_cols:
+            self._conn.execute("ALTER TABLE events ADD COLUMN pool TEXT NOT NULL DEFAULT 'work'")
+            pending = self._conn.execute(
+                "SELECT delivery_id, event_type, payload_json FROM events WHERE state IN ('queued','running')"
+            ).fetchall()
+            self._conn.executemany(
+                "UPDATE events SET pool=? WHERE delivery_id=?",
+                [(event_pool(row[1], json.loads(row[2])), row[0]) for row in pending],
+            )
         # Console indexes. Every console list/count must stay index-backed: the
         # events table holds hundreds of thousands of rows whose payloads spill
         # into overflow pages, so even reading a column stored after
@@ -528,6 +553,8 @@ class Database:
             "CREATE INDEX IF NOT EXISTS issues_key_nocase ON issues(key COLLATE NOCASE)",
             "CREATE INDEX IF NOT EXISTS tool_calls_issue_nocase ON tool_calls(issue_key COLLATE NOCASE, tool)",
             "CREATE INDEX IF NOT EXISTS events_claim ON events(state, priority DESC, received_at)",
+            "CREATE INDEX IF NOT EXISTS events_claim_pool ON events(pool, priority DESC, received_at) "
+            "WHERE state = 'queued'",
             "CREATE INDEX IF NOT EXISTS events_state_finished ON events(state, finished_at)",
             "CREATE INDEX IF NOT EXISTS events_repo_state_received ON events(repo COLLATE NOCASE, state, received_at)",
             "CREATE INDEX IF NOT EXISTS issue_index_repo_state ON issue_index(repo, state, is_pr, updated_at)",
@@ -571,8 +598,8 @@ class Database:
             cur = self._conn.execute(
                 """
                 INSERT OR IGNORE INTO events
-                  (delivery_id, event_type, repo, issue_key, payload_json, received_at, state, last_error)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                  (delivery_id, event_type, repo, issue_key, payload_json, received_at, state, last_error, pool)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     delivery_id,
@@ -583,6 +610,7 @@ class Database:
                     now,
                     state,
                     last_error,
+                    event_pool(event_type, payload),
                 ),
             )
             return cur.rowcount > 0
@@ -592,13 +620,16 @@ class Database:
         *,
         exclude_repos: Collection[str] = (),
         exclude_keys: Collection[str] = (),
+        pool: EventPool | None = None,
     ) -> EventRow | None:
         """Atomically dequeue one unblocked queued event into running state.
 
         Events whose repo matches ``exclude_repos`` (case-insensitive) are
         skipped; events without a repo are never excluded. ``exclude_keys``
         skips events by issue key (case-insensitive), or by delivery id for
-        events without one.
+        events without one. ``pool`` restricts the claim to one pool;
+        housekeeping never overtakes an older queued event of its own issue, so
+        a close cannot run before the triage it follows.
         """
         repos = sorted({r.lower() for r in exclude_repos})
         keys = sorted({k.lower() for k in exclude_keys})
@@ -609,6 +640,17 @@ class Database:
             filters += (
                 f" AND lower(coalesce(queued.issue_key, queued.delivery_id)) NOT IN ({','.join('?' * len(keys))})"
             )
+        if pool is not None:
+            filters += " AND queued.pool = ?"
+        if pool == "housekeeping":
+            filters += """
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM events AS older
+                    WHERE older.state = 'queued'
+                      AND older.issue_key = queued.issue_key COLLATE NOCASE
+                      AND older.received_at < queued.received_at
+                  )"""
         with self._txn() as conn:
             now = _utcnow()
             row = conn.execute(
@@ -632,7 +674,7 @@ class Database:
                 ORDER BY queued.priority DESC, queued.received_at
                 LIMIT 1
                 """.replace("{filters}", filters),
-                (now, *repos, *keys),
+                (now, *repos, *keys, *(() if pool is None else (pool,))),
             ).fetchone()
             if row is None:
                 return None
@@ -761,8 +803,8 @@ class Database:
             conn.execute(
                 """
                 INSERT INTO events
-                  (delivery_id, event_type, repo, issue_key, payload_json, received_at, state)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                  (delivery_id, event_type, repo, issue_key, payload_json, received_at, state, pool)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     delivery_id,
@@ -772,6 +814,7 @@ class Database:
                     json.dumps(payload, separators=(",", ":")),
                     now,
                     state,
+                    event_pool(event_type, payload),
                 ),
             )
             return True

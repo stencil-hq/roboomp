@@ -385,6 +385,30 @@ async def test_failed_slot_cleanup_frees_issue_and_lane(
 
 
 @pytest.mark.asyncio
+async def test_housekeeping_runs_while_every_slot_and_lane_is_full(
+    settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pool = _lanes_setup(settings, db, monkeypatch)
+    pool._slot_pool = SlotPool([2001])
+    await pool._slot_pool.acquire()
+    await _drain_claims(pool)  # the tern lane is now full
+    db.record_event(
+        delivery_id="push",
+        event_type="pull_request",
+        repo="stencil-hq/tern",
+        issue_key="stencil-hq/tern#9",
+        payload={"action": "synchronize"},
+    )
+
+    row = await pool._claim_next_unique()
+    assert row is not None and row.delivery_id == "push"
+    await asyncio.wait_for(pool._run_event(row), timeout=2)
+
+    assert db.get_event("push").state == "done"
+    assert pool._housekeeping == set()
+
+
+@pytest.mark.asyncio
 async def test_event_waiting_on_its_issue_does_not_stall_the_queue(settings: Settings, db: Database) -> None:
     pool = _make_pool(settings, db)
     for delivery, number in (("waiting", 1), ("behind", 2)):

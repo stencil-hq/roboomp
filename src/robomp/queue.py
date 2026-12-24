@@ -20,6 +20,8 @@ from robomp.slot_pool import SlotPool
 
 log = logging.getLogger(__name__)
 _DISPATCH_TASK_NAME = "robomp-dispatch"
+# Housekeeping is a few forge calls or a directory removal; this only bounds bursts.
+_HOUSEKEEPING_CONCURRENCY = 4
 
 
 class WorkerPool:
@@ -59,6 +61,8 @@ class WorkerPool:
         # Per-lane in-flight counts (lane name -> count) and the lane each claimed event holds.
         self._lane_inflight: dict[str, int] = {}
         self._event_lane: dict[str, str] = {}
+        # Deliveries running in the housekeeping pool: no agent, no slot, no lane.
+        self._housekeeping: set[str] = set()
         # Cancellation: workers register a stop hook via the contextvar helpers
         # in this module; the API surface fires them on demand. Plain dict/set
         # are GIL-safe for single-key ops, which is all we do.
@@ -248,10 +252,15 @@ class WorkerPool:
         waiting on its own issue never holds up the ones queued behind it.
         """
         async with self._inflight_lock:
+            busy = tuple(self._inflight)
+            if len(self._housekeeping) < _HOUSEKEEPING_CONCURRENCY:
+                row = await asyncio.to_thread(self.db.claim_next_event, exclude_keys=busy, pool="housekeeping")
+                if row is not None:
+                    self._inflight.add(row.issue_key or row.delivery_id)
+                    self._housekeeping.add(row.delivery_id)
+                    return row
             row = await asyncio.to_thread(
-                self.db.claim_next_event,
-                exclude_repos=self._full_lane_repos(),
-                exclude_keys=tuple(self._inflight),
+                self.db.claim_next_event, exclude_repos=self._full_lane_repos(), exclude_keys=busy, pool="work"
             )
             if row is None:
                 return None
@@ -274,6 +283,7 @@ class WorkerPool:
         key = row.issue_key or row.delivery_id
         async with self._inflight_lock:
             self._inflight.discard(key)
+            self._housekeeping.discard(row.delivery_id)
             lane_name = self._event_lane.pop(row.delivery_id, None)
             if lane_name is not None:
                 remaining = self._lane_inflight.get(lane_name, 0) - 1
@@ -330,7 +340,9 @@ class WorkerPool:
         slot_uid: int | None = None
         slot_acquired = False
         try:
-            if self._slot_pool is not None:
+            if row.delivery_id in self._housekeeping:
+                await self._dispatch_and_mark(row)
+            elif self._slot_pool is not None:
                 slot_uid = await self._slot_pool.acquire()
                 slot_acquired = True
                 await self._dispatch_and_mark(row, slot_uid=slot_uid)

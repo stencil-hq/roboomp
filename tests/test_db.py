@@ -260,6 +260,28 @@ def test_abrupt_recovery_backs_off_and_exhausts_only_the_crash_budget(
     assert db.claim_next_event() is None
 
 
+def test_migration_moves_the_queued_backlog_into_its_pools(tmp_path: Path) -> None:
+    path = tmp_path / "old.db"
+    with closing(sqlite3.connect(path)) as old:
+        old.executescript(
+            """
+            CREATE TABLE events (
+              delivery_id TEXT PRIMARY KEY, event_type TEXT NOT NULL, repo TEXT, issue_key TEXT,
+              payload_json TEXT NOT NULL, received_at TEXT NOT NULL, state TEXT NOT NULL,
+              attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, started_at TEXT, finished_at TEXT
+            );
+            INSERT INTO events (delivery_id, event_type, payload_json, received_at, state)
+            VALUES ('triage', 'issues', '{"action":"opened"}', '2026-01-01', 'queued'),
+                   ('push', 'pull_request', '{"action":"synchronize"}', '2026-01-02', 'queued');
+            """
+        )
+
+    with closing(Database(path)) as migrated:
+        push = migrated.claim_next_event(pool="housekeeping")
+        assert push is not None and push.delivery_id == "push"
+        assert migrated.claim_next_event(pool="housekeeping") is None
+
+
 def test_migration_resumes_legacy_running_delivery_once_and_preserves_other_rows(tmp_path: Path) -> None:
     path = tmp_path / "old.db"
     with closing(sqlite3.connect(path)) as old:
@@ -715,6 +737,32 @@ def test_claim_next_event_excludes_repos_case_insensitively(db: Database) -> Non
 
     oldest = db.claim_next_event()
     assert oldest is not None and oldest.delivery_id == "full-1"
+
+
+def test_housekeeping_overtakes_other_issues_but_not_its_own(db: Database) -> None:
+    for delivery, event_type, action, number in (
+        ("triage-1", "issues", "opened", 1),
+        ("close-1", "issues", "closed", 1),
+        ("triage-2", "issues", "opened", 2),
+        ("push-3", "pull_request", "synchronize", 3),
+    ):
+        db.record_event(
+            delivery_id=delivery,
+            event_type=event_type,
+            repo="octo/widget",
+            issue_key=issue_key("octo/widget", number),
+            payload={"action": action},
+        )
+
+    first = db.claim_next_event(pool="housekeeping")
+    assert first is not None and first.delivery_id == "push-3"
+    assert db.claim_next_event(pool="housekeeping") is None  # close-1 waits for triage-1
+
+    triage = db.claim_next_event(pool="work")
+    assert triage is not None and triage.delivery_id == "triage-1"
+    db.mark_event("triage-1", "done")
+    close = db.claim_next_event(pool="housekeeping")
+    assert close is not None and close.delivery_id == "close-1"
 
 
 def test_claim_next_event_excludes_keys_without_touching_them(db: Database) -> None:
