@@ -73,8 +73,10 @@ class AbortController:
     triggered: bool = False
     reason: str = ""
     stop: Callable[[], None] | None = None
+    build_slot_requested: bool = False
+    """The agent of a light run called `request_build_slot`."""
     handover: bool = False
-    """The worker stopped a triage run because its verdict needs a regular slot."""
+    """The worker stopped a light run because it needs a regular slot."""
 
     def signal(self, reason: str) -> None:
         # Idempotent. Only the first call records its reason; later calls are
@@ -135,6 +137,8 @@ class ToolBindings:
     # Current task is driven by an allowlist/OWNER maintainer directive that
     # authorizes implementation. Gates first-PR creation on non-bug/doc issues.
     impl_authorized: bool = False
+    # Runs in a light slot, where native builds are blocked.
+    light: bool = False
     slot_uid: int | None = None
     # Set by the worker before launching omp. Carries the abort-task signal
     # back out to the worker; `None` for unit tests that exercise tools
@@ -1740,6 +1744,36 @@ def _build_abort_task(bindings: ToolBindings) -> HostTool[Any, Any]:
     )
 
 
+# ---------- request_build_slot ----------
+def _build_request_build_slot(bindings: ToolBindings) -> HostTool[Any, Any]:
+    """Move a light run to a regular slot, where the same session can build native code."""
+
+    def execute(args: dict[str, Any], _ctx: HostToolContext[Any]) -> str:
+        reason = args.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            _raise_command("request_build_slot requires a non-empty 'reason' string.")
+        if not bindings.light or bindings.abort is None:
+            _audit(bindings, "request_build_slot", args, result={"skipped": "regular_slot"})
+            return "This run already has a regular slot: native builds work here."
+        bindings.abort.build_slot_requested = True
+        _audit(bindings, "request_build_slot", args, result={"moving": True})
+        return "Granted. This turn ends now and the session continues in a regular slot, where native builds work."
+
+    return host_tool(
+        name="request_build_slot",
+        description=_tool_description(bindings, "request_build_slot"),
+        parameters={
+            "type": "object",
+            "properties": {
+                "reason": {"type": "string"},
+            },
+            "required": ["reason"],
+            "additionalProperties": False,
+        },
+        execute=execute,
+    )
+
+
 # ---------- fetch_issue_thread ----------
 def _build_fetch_thread(bindings: ToolBindings) -> HostTool[Any, Any]:
     """Read an issue/PR thread of the current repo: the originating issue, or
@@ -2948,6 +2982,7 @@ def build(bindings: ToolBindings) -> tuple[HostTool[Any, Any], ...]:
         _build_repro_record(bindings),
         _build_mark_unable(bindings),
         _build_abort_task(bindings),
+        _build_request_build_slot(bindings),
         _build_fetch_thread(bindings),
         _build_search_issues(bindings),
         _build_search_commits(bindings),

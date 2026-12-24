@@ -33,24 +33,26 @@ IssueState = Literal[
 
 ReleaseState = Literal["awaiting_ci", "fixing", "green", "failed", "superseded"]
 
-EventPool = Literal["housekeeping", "triage", "work"]
+EventPool = Literal["housekeeping", "light", "work"]
 
 
 def event_pool(event_type: str, payload: Mapping[str, Any]) -> EventPool:
     """Pool a new event runs in.
 
     `housekeeping` never starts an agent, so it needs no slot: workspace cleanup
-    on close and the protected-config check on a PR push. `triage` is the first
-    look at an issue; it ends there or moves to `work` (see
-    `Database.move_to_work_pool`). `work` is everything else.
+    on close and the protected-config check on a PR push. `light` is triage of
+    an issue and review of a PR; it ends there or, when it needs a native build,
+    moves to `work` (see `Database.move_to_work_pool`). `work` is everything else.
     """
     action = payload.get("action")
     if event_type == "issues" and action == "closed":
         return "housekeeping"
     if event_type == "issues" and action in ("opened", "reopened"):
-        return "triage"
+        return "light"
     if event_type == "pull_request" and action in ("closed", "synchronize"):
         return "housekeeping"
+    if event_type == "pull_request" and action in ("opened", "reopened", "ready_for_review", "labeled"):
+        return "light"
     return "work"
 
 
@@ -546,14 +548,28 @@ class Database:
                 "UPDATE events SET pool=? WHERE delivery_id=?",
                 [(event_pool(row[1], json.loads(row[2])), row[0]) for row in pending],
             )
-        # Version 1 added the triage pool; later starts must not send events
-        # that already moved on to `work` back to triage.
-        if self._conn.execute("PRAGMA user_version").fetchone()[0] < 1:
+        # Version 1 gave triage its own pool, version 2 made it the `light` pool
+        # and added reviews. Versioned, because later starts must not send
+        # events that already moved on to `work` back.
+        version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+        if version < 1:
             self._conn.execute(
-                "UPDATE events SET pool='triage' WHERE state IN ('queued','running') AND event_type='issues' "
+                "UPDATE events SET pool='light' WHERE state IN ('queued','running') AND event_type='issues' "
                 "AND json_extract(payload_json, '$.action') IN ('opened','reopened')"
             )
-            self._conn.execute("PRAGMA user_version = 1")
+        if version < 2:
+            self._conn.execute(
+                "UPDATE events SET pool='light' WHERE state IN ('queued','running') AND (pool='triage' OR "
+                "(event_type='pull_request' AND json_extract(payload_json, '$.action') "
+                "IN ('opened','reopened','ready_for_review','labeled')))"
+            )
+            # Finished rows can be retried. Bounded by when version 1 shipped:
+            # reading `pool` of every row would load every payload.
+            self._conn.execute(
+                "UPDATE events SET pool='light' WHERE state IN ('done','failed','skipped') "
+                "AND finished_at >= '2026-12-24' AND pool='triage'"
+            )
+            self._conn.execute("PRAGMA user_version = 2")
         # Console indexes. Every console list/count must stay index-backed: the
         # events table holds hundreds of thousands of rows whose payloads spill
         # into overflow pages, so even reading a column stored after
@@ -736,7 +752,7 @@ class Database:
         return None if row is None else row["model"]
 
     def move_to_work_pool(self, delivery_id: str) -> None:
-        """Requeue a running triage event for a regular slot, with a fresh retry budget."""
+        """Requeue a running light event for a regular slot, with a fresh retry budget."""
         with self._lock:
             self._conn.execute(
                 "UPDATE events SET state='queued', pool='work', attempts=0, available_at=NULL, last_error=NULL "

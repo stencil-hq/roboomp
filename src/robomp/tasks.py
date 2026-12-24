@@ -577,12 +577,12 @@ async def triage_issue(
     delivery_id: str,
     attempts: int = 0,
     slot_uid: int | None = None,
-    triage_only: bool = False,
+    light: bool = False,
 ) -> None:
     """Triage an issue and act on the verdict.
 
-    `triage_only` runs in a triage slot and raises `WorkSlotNeeded` once the
-    verdict leads to a PR.
+    `light` runs in a light slot and raises `WorkSlotNeeded` once the run
+    needs a regular one: its verdict leads to a PR, or it has to build.
     """
     repo, issue = await _resolve_repo_and_issue(github, payload)
     if issue.is_pull_request:
@@ -662,7 +662,7 @@ async def triage_issue(
         attempts=attempts,
         slot_uid=slot_uid,
         artifact_cache=sandbox.artifact_cache,
-        triage_only=triage_only,
+        light=light,
         # A retry picks again, in case the model itself was the problem.
         keep_model=db.event_model(delivery_id) if attempts <= 1 else None,
     )
@@ -700,7 +700,9 @@ async def review_pr(
     delivery_id: str,
     attempts: int = 0,
     slot_uid: int | None = None,
+    light: bool = False,
 ) -> None:
+    """Review an incoming PR; `light` as in `triage_issue`."""
     pr_node = payload.get("pull_request") or {}
     pr_number = int(pr_node.get("number") or 0)
     repo_payload = payload.get("repository") or {}
@@ -772,6 +774,8 @@ async def review_pr(
         attempts=attempts,
         slot_uid=slot_uid,
         artifact_cache=sandbox.artifact_cache,
+        light=light,
+        keep_model=db.event_model(delivery_id) if attempts <= 1 else None,
     )
     await run_task(task_kind="review_pr", inputs=inputs, pr_number=pr_number, pr=pr)
     return

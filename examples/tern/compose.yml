@@ -39,7 +39,7 @@ services:
       # [gateway].token_env: forwarded by name to agent processes.
       ROBOMP_GATEWAY_TOKEN: ${ROBOMP_GATEWAY_TOKEN:?ROBOMP_GATEWAY_TOKEN must be set in .env}
       ROBOMP_MAX_CONCURRENCY: ${ROBOMP_MAX_CONCURRENCY:-8}
-      ROBOMP_TRIAGE_CONCURRENCY: ${ROBOMP_TRIAGE_CONCURRENCY:-2}
+      ROBOMP_LIGHT_CONCURRENCY: ${ROBOMP_LIGHT_CONCURRENCY:-2}
     depends_on:
       gh-proxy:
         condition: service_healthy
@@ -76,7 +76,7 @@ services:
       ROBOMP_GH_PROXY_BIND_PORT: 8081
       # Slot users must match the orchestrator's (same entrypoint).
       ROBOMP_MAX_CONCURRENCY: ${ROBOMP_MAX_CONCURRENCY:-8}
-      ROBOMP_TRIAGE_CONCURRENCY: ${ROBOMP_TRIAGE_CONCURRENCY:-2}
+      ROBOMP_LIGHT_CONCURRENCY: ${ROBOMP_LIGHT_CONCURRENCY:-2}
     networks:
       # `default` gives outbound NAT to the forge API; `robomp_internal` is how
       # the orchestrator reaches it.

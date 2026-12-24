@@ -68,7 +68,7 @@ class ReleaseTaskContext:
 
 
 class WorkSlotNeeded(Exception):
-    """A triage run reached a verdict that leads to a PR.
+    """A light run needs a regular slot: it has to build, or its verdict leads to a PR.
 
     Its session is on disk: rerunning the event in a regular slot continues it.
     """
@@ -90,10 +90,10 @@ class TaskInputs:
     artifact_cache: ArtifactCache | None = None
     issue: IssueInfo | None = None
     release: ReleaseTaskContext | None = None
-    triage_only: bool = False
-    """Runs in a triage slot: no native builds, and a verdict that leads to a PR raises `WorkSlotNeeded`."""
+    light: bool = False
+    """Runs in a light slot: native builds are blocked, and needing one raises `WorkSlotNeeded`."""
     keep_model: str | None = None
-    """Model to continue with, so a moved triage session is not resumed by a different one."""
+    """Model to continue with, so a moved session is not resumed by a different one."""
 
 
 @dataclass(slots=True, frozen=True)
@@ -293,6 +293,29 @@ def _task_timeout(settings: Settings, repo_profile: RepoProfile, task_kind: str)
     return settings.task_timeout_seconds
 
 
+_BUILD_GUARD = """\
+#!/bin/sh
+echo "native builds are blocked in this slot: call the request_build_slot tool, and this session continues in one that can build" >&2
+exit 1
+"""
+
+
+def _build_guard_env(settings: Settings) -> dict[str, str]:
+    """Env that makes every Cargo compile fail with a pointer to `request_build_slot`.
+
+    Cargo runs each rustc through `RUSTC_WRAPPER`, so this also catches builds
+    started by scripts, while `cargo fmt` and `cargo metadata` keep working. The
+    script lives with the toolchains: the orchestrator may run as root and must
+    not write into a workspace, where PR code could plant a symlink.
+    """
+    guard = settings.toolchains_root / "native-build-guard"
+    if not guard.is_file() or guard.read_text(encoding="utf-8") != _BUILD_GUARD:
+        guard.parent.mkdir(parents=True, exist_ok=True)
+        guard.write_text(_BUILD_GUARD, encoding="utf-8")
+        guard.chmod(0o755)
+    return {"RUSTC_WRAPPER": str(guard)}
+
+
 def _verdict_opens_pr(inputs: TaskInputs, bindings: ToolBindings) -> bool:
     """Whether the issue is classified as a type the agent implements."""
     row = inputs.db.get_issue(bindings.issue_key)
@@ -307,7 +330,7 @@ def _needs_completion_reminder(
     tools_called: set[str],
 ) -> bool:
     """True iff a task turn ended before reaching its terminal tool."""
-    if bindings.abort is not None and bindings.abort.triggered:
+    if bindings.abort is not None and (bindings.abort.triggered or bindings.abort.handover):
         return False
     if task_kind == "review_pr":
         return not (tools_called & _TERMINAL_REVIEW_TOOLS)
@@ -515,6 +538,9 @@ def _build_prompt(
         assert inputs.release is not None
         renderer = persona.followup_release if resuming else persona.kickoff_release
         return renderer(repo=inputs.repo, release=inputs.release, workspace=inputs.workspace, profile=profile)
+    if resuming and not inputs.light and inputs.keep_model is not None:
+        assert inputs.issue is not None
+        return persona.resume_moved(repo=inputs.repo, issue=inputs.issue, workspace=inputs.workspace, profile=profile)
     if task_kind == "triage_issue":
         assert inputs.issue is not None
         if resuming:
@@ -709,6 +735,8 @@ def _run_rpc_blocking(
             toolchains_root=settings.toolchains_root,
         )
     )
+    if inputs.light:
+        rpc_env.update(_build_guard_env(settings))
     rpc_env.update(_safe_directory_env(bindings.workspace.repo_dir))
     rpc_env.update(_git_identity_env(inputs.settings.resolved_author_name, inputs.settings.git_author_email))
     # Fresh worktrees lack installed dependencies; run the repo's configured
@@ -717,8 +745,8 @@ def _run_rpc_blocking(
     # Artifact caches that opt into `build_on_miss` are built (and captured)
     # now, so the agent starts with warm outputs; failures are logged only.
     # A PR-head checkout builds contributor code, so it never writes the cache.
-    # Triage reads code; the build waits until the run needs a regular slot.
-    if not inputs.triage_only and not _is_pr_head_checkout(task_kind, inputs.workspace):
+    # Light runs mostly read code; the build waits until one needs a regular slot.
+    if not inputs.light and not _is_pr_head_checkout(task_kind, inputs.workspace):
         host_tools.build_missing_artifact_caches(bindings, artifact_cache=inputs.artifact_cache)
     resuming = _has_prior_session(bindings.workspace.session_dir)
     extra_args: tuple[str, ...] = ("--continue",) if resuming else ()
@@ -839,7 +867,11 @@ def _run_rpc_blocking(
             # A turn ends once its tool results are recorded, so the session
             # stops at a point `--continue` picks up without losing anything.
             abort = bindings.abort
-            if abort is None or abort.triggered or abort.handover or not _verdict_opens_pr(inputs, bindings):
+            if abort is None or abort.triggered or abort.handover:
+                return
+            if not abort.build_slot_requested and not (
+                task_kind == "triage_issue" and _verdict_opens_pr(inputs, bindings)
+            ):
                 return
             abort.handover = True
             # Stopping joins the reader thread this listener runs on.
@@ -851,7 +883,7 @@ def _run_rpc_blocking(
             client.on_tool_execution_end(_on_tool_end)
             client.on_host_tool_completed(_on_host_tool_completed)
             client.on_message_update(_on_msg)
-            if inputs.triage_only:
+            if inputs.light:
                 client.on_turn_end(_on_turn_end)
 
             phases = persona.seed_phases(task_kind, profile=repo_profile)
@@ -985,12 +1017,13 @@ async def run_task(
         review_mode=review_mode,
         impl_authorized=bool(directive is not None and directive.authorizes_impl),
         slot_uid=inputs.slot_uid,
+        light=inputs.light,
         abort=AbortController(),
         release=release_binding,
         repo_profile=repo_profile,
     )
     # Interrupted between the verdict and the move: nothing is left to triage.
-    if inputs.triage_only and _verdict_opens_pr(inputs, bindings):
+    if inputs.light and task_kind == "triage_issue" and _verdict_opens_pr(inputs, bindings):
         raise WorkSlotNeeded
     resuming = _has_prior_session(inputs.workspace.session_dir)
     prompt = _build_prompt(

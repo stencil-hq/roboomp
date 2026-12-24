@@ -88,6 +88,12 @@ reproduced = "True when the recorded run demonstrates the bug."
 [mark_unable_to_reproduce]
 description = "Ask the reporter for missing reproduction details, mark the issue `needs_info`, and keep the session resumable for the next reply."
 
+[request_build_slot]
+description = "Move this run to a slot that can compile native code. Triage and PR reviews start in a slot where `cargo build`/`test`/`clippy` and anything else that compiles Rust fails, naming this tool. Call it whenever checking a claim needs a native build or test; NEVER skip that check or guess instead. The session continues where it left off, so batch what you can do without a build first."
+
+[request_build_slot.parameters]
+reason = "What needs building or running, in one sentence."
+
 [abort_task]
 description = "Irrecoverably abandon this task WITHOUT posting any visible message. Use ONLY for orchestrator/environment defects you cannot work around (broken filesystem permissions, missing system tools, corrupted git metadata, harness bugs). NEVER for normal workflow problems: failed builds and unclear maintainer requests use `gh_post_comment`; missing reporter reproduction details use `mark_unable_to_reproduce`. `reason` is audit-only and NEVER shown to the reporter."
 

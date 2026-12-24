@@ -5998,6 +5998,19 @@ def test_release_retag_atomically_publishes_and_awaits_ci(db: Database, tmp_path
     assert _release_git("--git-dir", str(bare), "rev-parse", "refs/tags/v1.2.3") == new_head
 
 
+@pytest.mark.parametrize("light", [True, False])
+def test_request_build_slot_moves_only_light_runs(db: Database, tmp_path: Path, light: bool) -> None:
+    bindings, loop, thread = _bindings(db, tmp_path, httpx.MockTransport(lambda _request: httpx.Response(404)))
+    try:
+        bindings = replace(bindings, light=light, abort=AbortController())
+        tool = next(item for item in build(bindings) if item.name == "request_build_slot")
+        tool.execute({"reason": "run the nextest filter"}, _ctx())
+        assert bindings.abort is not None
+        assert bindings.abort.build_slot_requested is light
+    finally:
+        _stop_loop(loop, thread)
+
+
 def test_abort_task_marks_release_failed(db: Database, tmp_path: Path, settings: Settings) -> None:
     bindings, loop, thread, _, _, _ = _release_bindings(
         db,

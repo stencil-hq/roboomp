@@ -219,8 +219,8 @@ export interface QueueLane {
 
 export interface QueueResponse {
   lanes: QueueLane[];
-  /** Slots only triage runs use; they take no lane capacity. */
-  triage: { running: number; capacity: number };
+  /** Slots for triage and PR reviews; they take no lane capacity. */
+  light: { running: number; capacity: number };
 }
 
 // ─── Repos ───

@@ -272,7 +272,8 @@ def test_migration_moves_the_queued_backlog_into_its_pools(tmp_path: Path) -> No
             );
             INSERT INTO events (delivery_id, event_type, payload_json, received_at, state)
             VALUES ('triage', 'issues', '{"action":"opened"}', '2026-01-01', 'queued'),
-                   ('push', 'pull_request', '{"action":"synchronize"}', '2026-01-02', 'queued');
+                   ('push', 'pull_request', '{"action":"synchronize"}', '2026-01-02', 'queued'),
+                   ('review', 'pull_request', '{"action":"opened"}', '2026-01-03', 'queued');
             """
         )
 
@@ -280,14 +281,37 @@ def test_migration_moves_the_queued_backlog_into_its_pools(tmp_path: Path) -> No
         push = migrated.claim_next_event(pool="housekeeping")
         assert push is not None and push.delivery_id == "push"
         assert migrated.claim_next_event(pool="housekeeping") is None
-        opened = migrated.claim_next_event(pool="triage")
+        opened = migrated.claim_next_event(pool="light")
         assert opened is not None and opened.delivery_id == "triage"
         migrated.move_to_work_pool("triage")
+        review = migrated.claim_next_event(pool="light")
+        assert review is not None and review.delivery_id == "review"
 
     with closing(Database(path)) as reopened:
-        assert reopened.claim_next_event(pool="triage") is None
+        assert reopened.claim_next_event(pool="light") is None
         moved = reopened.claim_next_event(pool="work")
         assert moved is not None and moved.delivery_id == "triage"
+
+
+def test_migration_renames_the_triage_pool_without_recalling_moved_runs(tmp_path: Path) -> None:
+    path = tmp_path / "v1.db"
+    with closing(Database(path)) as db:
+        for delivery in ("waiting", "moved", "failed"):
+            db.record_event(
+                delivery_id=delivery, event_type="issues", repo=None, issue_key=None, payload={"action": "opened"}
+            )
+        db.mark_event("failed", "failed")
+    with closing(sqlite3.connect(path)) as raw:
+        raw.execute("UPDATE events SET pool = CASE delivery_id WHEN 'moved' THEN 'work' ELSE 'triage' END")
+        raw.execute("PRAGMA user_version = 1")
+        raw.commit()
+
+    with closing(Database(path)) as db:
+        db.schedule_retry("failed", delay_seconds=0)
+        light = [db.claim_next_event(pool="light") for _ in range(3)]
+        assert {row.delivery_id for row in light if row is not None} == {"waiting", "failed"}
+        moved = db.claim_next_event(pool="work")
+        assert moved is not None and moved.delivery_id == "moved"
 
 
 def test_migration_resumes_legacy_running_delivery_once_and_preserves_other_rows(tmp_path: Path) -> None:
@@ -766,7 +790,7 @@ def test_housekeeping_overtakes_other_issues_but_not_its_own(db: Database) -> No
     assert first is not None and first.delivery_id == "push-3"
     assert db.claim_next_event(pool="housekeeping") is None  # close-1 waits for triage-1
 
-    triage = db.claim_next_event(pool="triage")
+    triage = db.claim_next_event(pool="light")
     assert triage is not None and triage.delivery_id == "triage-1"
     db.mark_event("triage-1", "done")
     close = db.claim_next_event(pool="housekeeping")

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import stat
+import subprocess
 import threading
 from collections.abc import Callable
 from functools import partial
@@ -260,7 +261,8 @@ def _triage_run(
     inputs, _bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False)
     issue_row = SimpleNamespace(classification=verdict)
     inputs.db = SimpleNamespace(set_event_model=lambda _did, _model: None, get_issue=lambda _key: issue_row)  # type: ignore[assignment]
-    inputs.triage_only = True
+    inputs.light = True
+    settings.toolchains_root = tmp_path / "toolchains"
     builds: list[str] = []
     monkeypatch.setattr(worker, "_build_prompt", lambda *args, **kwargs: "prompt")
     monkeypatch.setattr(worker, "_capture_artifact_caches", lambda _inputs: None)
@@ -294,6 +296,55 @@ async def test_triage_stops_after_the_turn_that_decides_on_a_pr(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("requested", [True, False])
+async def test_light_review_moves_only_when_it_asks_to_build(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch, requested: bool
+) -> None:
+    # A PR classified like a fix must not count as a triage verdict.
+    inputs, _issue_row, _builds = _triage_run(tmp_path, settings, monkeypatch, verdict="bug")
+    monkeypatch.setattr("robomp.worker.persona.system_append_pr_review", lambda **_kwargs: "SYS")
+    seen: list[worker.ToolBindings] = []
+    monkeypatch.setattr(worker.host_tools, "build", lambda b: seen.append(b) or ())
+
+    def on_prompt(client: _FakeRpcClient, _prompt: str) -> None:
+        if requested:
+            seen[0].abort.build_slot_requested = True
+        client.emit_turn_end()
+        if requested:
+            assert client.stopped.wait(2)
+            raise worker.RpcProcessExitError("stopped")
+        client.emit_host_tool_completed("submit_pr_review")
+
+    _install_prompt_hook(monkeypatch, on_prompt)
+    run = worker.run_task(task_kind="review_pr", inputs=inputs, pr_number=1)
+
+    if requested:
+        with pytest.raises(worker.WorkSlotNeeded):
+            await run
+    else:
+        assert await run == "ok"
+    assert _FakeRpcClient.instances[0].stop_calls == int(requested)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("light", [True, False])
+async def test_native_builds_are_blocked_only_in_light_slots(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch, light: bool
+) -> None:
+    inputs, _issue_row, _builds = _triage_run(tmp_path, settings, monkeypatch, verdict="question")
+    inputs.light = light
+
+    await worker.run_task(task_kind="triage_issue", inputs=inputs)
+
+    wrapper = _FakeRpcClient.instances[0].kwargs["env"].get("RUSTC_WRAPPER")
+    assert (wrapper is not None) is light
+    if wrapper is not None:
+        proc = subprocess.run([wrapper, "rustc", "-vV"], capture_output=True, text=True, check=False)
+        assert proc.returncode != 0
+        assert "request_build_slot" in proc.stderr
+
+
+@pytest.mark.asyncio
 async def test_triage_without_a_pr_finishes_in_its_slot(
     tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -322,6 +373,27 @@ async def test_triage_interrupted_after_the_verdict_moves_without_an_agent(
     assert _FakeRpcClient.instances == []
 
 
+@pytest.mark.parametrize("task_kind", ["triage_issue", "review_pr"])
+def test_moved_session_is_told_to_continue_not_to_start_over(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch, task_kind: str
+) -> None:
+    inputs, _bindings = _make_inputs(tmp_path, settings, session_has_jsonl=True)
+    monkeypatch.setattr("robomp.worker.persona.resume_moved", lambda **_kwargs: "MOVED")
+    inputs.keep_model = "model-b"
+
+    prompt = worker._build_prompt(
+        task_kind,
+        inputs,
+        profile=RepoProfile(),
+        comment=None,
+        pr_number=1,
+        review_payload=None,
+        resuming=True,
+    )
+
+    assert prompt == "MOVED"
+
+
 @pytest.mark.asyncio
 async def test_moved_run_builds_and_keeps_its_model(
     tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
@@ -329,7 +401,7 @@ async def test_moved_run_builds_and_keeps_its_model(
     inputs, _issue_row, builds = _triage_run(tmp_path, settings, monkeypatch, verdict="question")
     monkeypatch.setattr(Settings, "model_pool_for_repo", lambda _self, _repo: ("model-a", "model-b"))
     monkeypatch.setattr(Settings, "pick_model_for_repo", lambda _self, _repo: "model-a")
-    inputs.triage_only = False
+    inputs.light = False
     inputs.keep_model = "model-b"
 
     await worker.run_task(task_kind="triage_issue", inputs=inputs)

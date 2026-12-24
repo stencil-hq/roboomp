@@ -862,6 +862,23 @@ def resume_triage(
     )
 
 
+def resume_moved(
+    *,
+    repo: RepoInfo,
+    issue: IssueInfo,
+    workspace: Workspace,
+    profile: RepoProfile | None = None,
+) -> str:
+    """Prompt that continues a light run's session in a regular slot."""
+    return _prompt(
+        "resume_moved.md",
+        {"repo": repo, "issue": issue, "workspace": workspace},
+        profile=profile,
+        default_branch=_repo_default_branch(repo),
+        issue_number=issue.number,
+    )
+
+
 def completion_reminder(
     *,
     repo: RepoInfo,
@@ -1370,6 +1387,7 @@ __all__ = [
     "kickoff_release",
     "question_autoclose_suffix",
     "render",
+    "resume_moved",
     "resume_triage",
     "review_completion_reminder",
     "seed_phases",

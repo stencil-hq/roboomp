@@ -240,7 +240,7 @@ config/
 ```
 
 - **Lanes.** Each manifest is a lane named by its top-level `name` (default: its directory name). `[runtime].max_concurrency` in a manifest caps that lane's in-flight tasks, so one busy project cannot starve the other; a manifest without it shares the pool uncapped. `ROBOMP_MAX_CONCURRENCY` is the total slot count and must be at least the sum of lane caps.
-- **Triage slots.** New and reopened issues are first looked at in `ROBOMP_TRIAGE_CONCURRENCY` (default 2) extra slots that take no lane capacity and skip artifact cache builds. Labels, answers and closes finish there. When the verdict leads to a PR (`[triage] auto_pr_types`), the event queues for a regular slot and continues the same session with the same model.
+- **Light slots.** Issue triage and PR reviews start in `ROBOMP_LIGHT_CONCURRENCY` (default 2) extra slots that take no lane capacity and block native (Cargo) builds. Labels, answers, closes and most reviews finish there. When a triage verdict leads to a PR (`[triage] auto_pr_types`), or the agent asks for a build with `request_build_slot`, the event queues for a regular slot and continues the same session with the same model.
 - **Scoped per manifest:** `[agent]` `model`/`provider`/`thinking`, `[bot]` `maintainers`/`reviewer_bots`, and every profile/repo table — they apply only to that manifest's repos.
 - **Shared:** every other global key (`[bot]` login, `[github]`, `[paths]`, `[server]`, `[gateway]`, …) is deployment-wide. Manifests that set the same key must agree; startup fails naming both manifests otherwise. A repo may be declared in only one manifest, lane names must be unique, and `home_files` at the same path must have identical content.
 - A single manifest behaves exactly as before.

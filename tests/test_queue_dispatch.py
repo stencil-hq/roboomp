@@ -425,21 +425,21 @@ def _open_issue(db: Database, number: int, *, repo: str = "stencil-hq/tern") -> 
 async def test_triage_runs_beside_a_full_lane_and_moves_to_it_for_a_pr(
     settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    settings.triage_concurrency = 1
+    settings.light_concurrency = 1
     pool = _lanes_setup(settings, db, monkeypatch)
     pool._slot_pool = SlotPool([2001])
-    pool._triage_slots = SlotPool([2002])
+    pool._light_slots = SlotPool([2002])
     monkeypatch.setattr("robomp.queue._reap_slot", lambda _uid: None)
     first, second = _open_issue(db, 1), _open_issue(db, 2)
     tern_1 = next(r for r in await _drain_claims(pool) if r.delivery_id == "tern-1")
-    assert pool._triage == {first}
+    assert pool._light == {first}
     assert db.get_event(second).state == "queued"
 
     runs: list[tuple[int | None, bool]] = []
 
-    async def _triage_issue(*, delivery_id: str, slot_uid: int | None, triage_only: bool, **_kwargs: object) -> None:
-        runs.append((slot_uid, triage_only))
-        if triage_only:
+    async def _triage_issue(*, delivery_id: str, slot_uid: int | None, light: bool, **_kwargs: object) -> None:
+        runs.append((slot_uid, light))
+        if light:
             raise WorkSlotNeeded
 
     monkeypatch.setattr(tasks, "triage_issue", _triage_issue)
@@ -480,7 +480,7 @@ async def test_cancelled_triage_is_not_moved(settings: Settings, db: Database, m
 
 @pytest.mark.asyncio
 async def test_comment_waits_for_the_triage_it_follows(settings: Settings, db: Database) -> None:
-    settings.triage_concurrency = 1
+    settings.light_concurrency = 1
     pool = _make_pool(settings, db)
     _open_issue(db, 1)
     waiting = _open_issue(db, 2)

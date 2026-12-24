@@ -1093,7 +1093,7 @@ async def api_triage(request: Request, body: TriageBody) -> dict[str, Any]:
 
 @router.get("/queue")
 async def api_queue(request: Request) -> dict[str, Any]:
-    """Per lane: running runs and the queued list in claim order (first `QUEUE_LIST_CAP`); plus triage slot use.
+    """Per lane: running runs and the queued list in claim order (first `QUEUE_LIST_CAP`); plus light slot use.
 
     A lane's `running` list has every run of its repos; its count only those holding a lane slot.
     """
@@ -1139,11 +1139,11 @@ async def api_queue(request: Request) -> dict[str, Any]:
                     "queued": console.summaries(queued),
                 }
             )
-        triage = {
-            "running": sum(record.pool == "triage" for record in running_records),
-            "capacity": console.settings.triage_concurrency,
+        light = {
+            "running": sum(record.pool == "light" for record in running_records),
+            "capacity": console.settings.light_concurrency,
         }
-        return {"lanes": out, "triage": triage}
+        return {"lanes": out, "light": light}
 
     return await asyncio.to_thread(collect)
 

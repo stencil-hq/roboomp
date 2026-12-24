@@ -88,8 +88,8 @@ export default function QueuePage() {
         <Show when={queue.data()} fallback="Per-lane capacity, running slots and the queued runs in claim order.">
           {(data) => (
             <>
-              {fmtCount(totals().running)} of {fmtCount(totals().capacity)} slots and {fmtCount(data().triage.running)} of{" "}
-              {fmtCount(data().triage.capacity)} triage slots busy, {fmtCount(totals().queued)} queued across {laneNames().length}{" "}
+              {fmtCount(totals().running)} of {fmtCount(totals().capacity)} slots and {fmtCount(data().light.running)} of{" "}
+              {fmtCount(data().light.capacity)} light slots busy, {fmtCount(totals().queued)} queued across {laneNames().length}{" "}
               lane{laneNames().length === 1 ? "" : "s"}.
             </>
           )}
