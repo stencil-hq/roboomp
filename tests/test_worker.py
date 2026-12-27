@@ -19,11 +19,14 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from omp_rpc import HostToolContext, RpcCommandError
 
 from robomp import worker
 from robomp.config import Settings, load_settings
+from robomp.db import Database
 from robomp.git_ops import DirtyState
 from robomp.github_client import PullRequestInfo
+from robomp.host_tools import build as build_host_tools
 from robomp.repo_config import ArtifactCacheSpec, PrivateCacheSpec, RepoProfile, TriageConfig, WorkspaceConfig
 from robomp.sandbox import _resolve_cache_gid
 
@@ -434,6 +437,70 @@ async def test_moved_run_builds_and_keeps_its_model(
     assert builds == ["build"]
 
 
+@pytest.mark.parametrize(
+    ("task_kind", "forgejo", "pr_number", "allowed"),
+    [
+        ("handle_review", True, 12, True),
+        ("handle_review", True, None, False),
+        ("handle_review", False, 12, False),
+        ("handle_comment", True, 12, False),
+        ("triage_issue", True, None, False),
+        ("review_pr", False, 12, True),
+    ],
+)
+async def test_review_tool_execution_requires_incoming_review_or_forgejo_feedback(
+    db: Database,
+    tmp_path: Path,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    task_kind: str,
+    forgejo: bool,
+    pr_number: int | None,
+    allowed: bool,
+) -> None:
+    inputs, _ = _make_inputs(tmp_path, settings, session_has_jsonl=False)
+    settings.repo_allowlist_raw = "acme/widgets"
+    settings.forgejo_repos_raw = "acme/widgets" if forgejo else ""
+    inputs.db = db
+    inputs.repo.default_branch = "main"
+
+    async def get_pull_request(repo: str, number: int) -> PullRequestInfo:
+        assert (repo, number) == ("acme/widgets", 12)
+        return PullRequestInfo(
+            repo=repo,
+            number=number,
+            html_url="",
+            head_ref="topic",
+            base_ref="main",
+            state="open",
+            title="Scope the fix",
+        )
+
+    async def list_pr_files(repo: str, pr_number: int) -> list:
+        assert (repo, pr_number) == ("acme/widgets", 12)
+        return []
+
+    inputs.github.get_pull_request = get_pull_request
+    inputs.github.list_pr_files = list_pr_files
+    ctx = HostToolContext(tool_call_id="access-test", _cancel_event=threading.Event(), _send_update=lambda _: None)
+
+    def execute(_inputs, *, bindings, **_kwargs) -> None:
+        tools = {tool.name: tool for tool in build_host_tools(bindings)}
+        if allowed:
+            assert "Scope the fix" in tools["fetch_pr"].execute({}, ctx)
+        else:
+            for name in ("fetch_pr", "classify_pr", "pr_review_comment", "submit_pr_review"):
+                with pytest.raises(RpcCommandError, match="only available during a PR review"):
+                    tools[name].execute({}, ctx)
+        if task_kind == "review_pr":
+            with pytest.raises(RpcCommandError, match="read-only"):
+                tools["gh_push_branch"].execute({}, ctx)
+
+    monkeypatch.setattr(worker, "_build_prompt", lambda *_args, **_kwargs: "prompt")
+    monkeypatch.setattr(worker, "_run_rpc_blocking", execute)
+    await worker.run_task(task_kind=task_kind, inputs=inputs, pr_number=pr_number)
+
+
 @pytest.mark.asyncio
 async def test_run_task_preserves_impl_authorized_when_resuming(
     tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
@@ -599,6 +666,7 @@ async def test_run_rpc_omits_continue_when_session_empty(
     assert client_kwargs["max_event_history"] == settings.max_event_history
     assert client_kwargs["env"]["HOME"] == str(agent_home)
     assert client_kwargs["env"]["GITHUB_TOKEN"] == ""
+    assert client_kwargs["env"]["FORGEJO_TOKEN"] == ""
     assert client_kwargs["env"]["GITHUB_WEBHOOK_SECRET"] == ""
     assert client_kwargs["env"]["ROBOMP_REPLAY_TOKEN"] == ""
     assert client_kwargs["env"]["ROBOMP_GH_PROXY_HMAC_KEY"] == ""
@@ -658,6 +726,7 @@ async def test_run_rpc_omits_home_when_agent_home_absent(
     client_kwargs = _FakeRpcClient.instances[0].kwargs
     assert "HOME" not in client_kwargs["env"]
     assert client_kwargs["env"]["GITHUB_TOKEN"] == ""
+    assert client_kwargs["env"]["FORGEJO_TOKEN"] == ""
     assert client_kwargs["env"]["GITHUB_WEBHOOK_SECRET"] == ""
     assert client_kwargs["env"]["ROBOMP_REPLAY_TOKEN"] == ""
     assert client_kwargs["env"]["ROBOMP_GH_PROXY_HMAC_KEY"] == ""

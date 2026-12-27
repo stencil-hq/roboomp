@@ -27,7 +27,7 @@ from robomp import blame, notes, persona
 from robomp.artifact_cache import ArtifactCache, _match_required_files
 from robomp.artifact_cache import compute_key as artifact_compute_key
 from robomp.config import Settings
-from robomp.db import Database, IssueState, issue_key
+from robomp.db import Database, IssueState, StagedReviewComment, issue_key
 from robomp.git_ops import SECRET_ENV_KEYS, GitCommandError, HeadDriftError
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import IMAGE_EXTENSIONS, GitHubError, IssueInfo, PullRequestFileInfo, RepoInfo
@@ -126,9 +126,10 @@ class ToolBindings:
     # — the originating issue has already been classified and the PR
     # itself does not carry triage labels.
     inbound_is_pr: bool = False
-    # True only for incoming-PR review tasks. Review tools require it; mutating
-    # branch/PR publication tools reject when it is set.
+    # Incoming PR reviews run on read-only worktrees. Forgejo review feedback
+    # can use the same review tools on a bot-authored PR and still push fixes.
     review_mode: bool = False
+    review_followup: bool = False
     # Current task is driven by an allowlist/OWNER maintainer directive that
     # authorizes implementation. Gates first-PR creation on non-bug/doc issues.
     impl_authorized: bool = False
@@ -156,6 +157,15 @@ class ToolBindings:
             return self.release.key
         issue = _require_issue(self)
         return issue_key(issue.repo, issue.number)
+
+    @property
+    def review_key(self) -> str:
+        return issue_key(self.repo.full_name, self.default_comment_number)
+
+    def staged_review_comments(self) -> list[StagedReviewComment]:
+        return self.db.list_staged_review_comments(
+            self.review_key, legacy_issue_key=self.issue_key if self.review_followup else None
+        )
 
     @property
     def default_comment_number(self) -> int:
@@ -1950,6 +1960,11 @@ def _build_search_issues(bindings: ToolBindings) -> HostTool[Any, Any]:
             entries = bindings.db.search_issue_index(
                 repo,
                 keywords=parsed.keywords,
+                match_all=(
+                    bindings.settings.platform_for_repo(repo) == "forgejo"
+                    if bindings.settings is not None
+                    else getattr(bindings.github, "platform", "github") == "forgejo"
+                ),
                 is_pr=parsed.is_pr,
                 state=parsed.state,
                 merged=parsed.merged,
@@ -2362,9 +2377,9 @@ def _enforce_impl_authorization(
 
 
 def _require_review_mode(bindings: ToolBindings, name: str, args: Mapping[str, Any]) -> None:
-    if bindings.review_mode:
+    if bindings.review_mode or bindings.review_followup:
         return
-    msg = f"{name} is only available during incoming PR review tasks."
+    msg = f"{name} is only available during a PR review or Forgejo review follow-up."
     _audit(bindings, name, args, error=msg)
     _raise_command(msg)
 
@@ -2492,7 +2507,8 @@ def _build_classify_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
         except GitHubError as exc:
             _audit(bindings, "classify_pr", args, error=str(exc))
             _raise_command(f"GitHub rejected labels: {exc.status} {exc.message}")
-        bindings.db.set_issue_classification(bindings.issue_key, classification)
+        if not bindings.review_followup:
+            bindings.db.set_issue_classification(bindings.issue_key, classification)
         _audit(
             bindings,
             "classify_pr",
@@ -2591,7 +2607,7 @@ def _build_pr_review_comment(bindings: ToolBindings) -> HostTool[Any, Any]:
             _audit(bindings, "pr_review_comment", args, error=msg)
             _raise_command(msg)
         staged = bindings.db.stage_review_comment(
-            issue_key=bindings.issue_key,
+            issue_key=bindings.review_key,
             path=path.strip(),
             line=line,
             side=side,
@@ -2599,7 +2615,7 @@ def _build_pr_review_comment(bindings: ToolBindings) -> HostTool[Any, Any]:
             start_side=start_side,
             body=body.strip(),
         )
-        count = len(bindings.db.list_staged_review_comments(bindings.issue_key))
+        count = len(bindings.staged_review_comments())
         _audit(bindings, "pr_review_comment", args, result={"id": staged.id, "staged": count})
         return f"staged review comment #{staged.id}; staged_count={count}"
 
@@ -2738,7 +2754,7 @@ def _pr_head_moved(bindings: ToolBindings, reviewed_sha: str) -> bool:
 def _build_submit_pr_review(bindings: ToolBindings) -> HostTool[Any, Any]:
     def execute(args: dict[str, Any], _ctx: HostToolContext[Any]) -> str:
         _require_review_mode(bindings, "submit_pr_review", args)
-        if not bindings.db.has_successful_tool_call(bindings.issue_key, "classify_pr"):
+        if not bindings.review_followup and not bindings.db.has_successful_tool_call(bindings.issue_key, "classify_pr"):
             msg = "submit_pr_review requires a prior successful classify_pr for this PR; call classify_pr first."
             _audit(bindings, "submit_pr_review", args, error=msg)
             _raise_command(msg)
@@ -2747,14 +2763,25 @@ def _build_submit_pr_review(bindings: ToolBindings) -> HostTool[Any, Any]:
             msg = "submit_pr_review requires a non-empty 'body'."
             _audit(bindings, "submit_pr_review", args, error=msg)
             _raise_command(msg)
-        staged = bindings.db.list_staged_review_comments(bindings.issue_key)
+        staged = bindings.staged_review_comments()
         comments = [_review_comment_to_payload(comment) for comment in staged]
-        # Pin the review to the commit the agent reviewed: the worktree HEAD.
-        # Without commit_id GitHub records the review against the PR head at
-        # submit time, so a push mid-review moves the findings onto a commit
-        # they don't describe. Forgejo also needs it to anchor inline comments.
-        head = _run_repo_command(bindings, ["git", "rev-parse", "HEAD"])
-        commit_id = (head.stdout.strip() if head.returncode == 0 else "") or None
+        # Reviews of contributor code pin the checked-out commit. A follow-up
+        # can have unpushed local commits, so it reviews the published PR diff.
+        if bindings.review_followup:
+            commit_id = None
+            if staged:
+                try:
+                    pr = _run_coro(
+                        bindings.loop,
+                        bindings.github.get_pull_request(bindings.repo.full_name, bindings.default_comment_number),
+                    )
+                except GitHubError:
+                    pass  # Forgejo can anchor to its current PR head.
+                else:
+                    commit_id = pr.head_sha or None
+        else:
+            head = _run_repo_command(bindings, ["git", "rev-parse", "HEAD"])
+            commit_id = (head.stdout.strip() if head.returncode == 0 else "") or None
         body = body.strip()
         dropped: list[Any] = []
         # The PR files describe the current head's diff; once the head has moved
@@ -2838,7 +2865,7 @@ def _build_submit_pr_review(bindings: ToolBindings) -> HostTool[Any, Any]:
                     f"Review rejected ({exc.status}) and fallback comment posting failed: {fexc.status} {fexc.message}"
                 )
 
-            cleared = bindings.db.clear_staged_review_comments(bindings.issue_key)
+            cleared = bindings.db.clear_staged_review_comments(staged)
             _audit(
                 bindings,
                 "submit_pr_review",
@@ -2854,7 +2881,7 @@ def _build_submit_pr_review(bindings: ToolBindings) -> HostTool[Any, Any]:
             return (
                 f"review rejected ({exc.status}); posted summary + {posted_inline} inline comment(s) as issue comments"
             )
-        cleared = bindings.db.clear_staged_review_comments(bindings.issue_key)
+        cleared = bindings.db.clear_staged_review_comments(staged)
         _audit(
             bindings,
             "submit_pr_review",

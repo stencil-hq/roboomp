@@ -1148,6 +1148,7 @@ def followup_review(
     comment_path: str,
     comment_line_range: str,
     speaker: Speaker = Speaker(),
+    thread: tuple = (),
     profile: RepoProfile | None = None,
 ) -> str:
     return _prompt(
@@ -1155,6 +1156,7 @@ def followup_review(
         {
             "repo": repo,
             "workspace": workspace,
+            "thread": _render_thread(thread) if thread else "",
             "pr": {"number": pr_number},
             "comment": {
                 "author": comment_author,

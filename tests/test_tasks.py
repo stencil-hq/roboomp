@@ -3,11 +3,12 @@ import logging
 import threading
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from robomp import tasks
 from robomp.db import Database, issue_key
-from robomp.github_client import IssueInfo, RepoInfo
+from robomp.github_client import GitHubClient, IssueInfo, RepoInfo
 from robomp.github_events import RouteDecision
 
 
@@ -68,6 +69,84 @@ def test_pickup_reaction_target_follows_the_handler_that_will_act(
     )
 
     assert tasks.pickup_reaction_target(decision, payload, db) == expected
+
+
+async def test_minimal_native_issue_uses_live_repository_metadata() -> None:
+    def upstream(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/v1/repos/octo/widget"
+        return httpx.Response(
+            200,
+            json={
+                "full_name": "octo/widget",
+                "default_branch": "develop",
+                "clone_url": "https://forge.example/octo/widget.git",
+            },
+        )
+
+    client = GitHubClient(
+        "test", base_url="https://forge.example/api/v1", platform="forgejo", transport=httpx.MockTransport(upstream)
+    )
+    repo, issue = await tasks._resolve_repo_and_issue(
+        client, {"repository": {"full_name": "octo/widget"}, "issue": {"number": 7, "body": "Reproduction supplied"}}
+    )
+    assert (repo.clone_url, repo.default_branch, issue.number) == (
+        "https://forge.example/octo/widget.git",
+        "develop",
+        7,
+    )
+
+
+async def test_forgejo_review_task_receives_canonical_inline_feedback(db, settings, monkeypatch, tmp_path):
+    settings.forge_platform = "forgejo"
+    db.upsert_issue(key="octo/widget#7", repo="octo/widget", number=7, state="opened", pr_number=12, branch="fix/issue")
+    review = {"id": 13, "user": {"login": "reviewer"}, "comments_count": 1}
+
+    def upstream(req):
+        endpoint = req.url.path.removeprefix("/api/v1/repos/octo/widget")
+        responses = {
+            "": {
+                "full_name": "octo/widget",
+                "default_branch": "main",
+                "clone_url": "https://forge.example/octo/widget.git",
+            },
+            "/issues/7": {"number": 7, "title": "Report", "state": "open"},
+            "/issues/12": {"number": 12, "title": "Fix", "body": "Proposed change", "state": "open"},
+            "/issues/12/comments": [{"id": 8, "body": "Earlier discussion"}],
+            "/pulls/12/reviews": [review],
+            "/pulls/12/reviews/13/comments": [{"id": 16, "path": "src/item.py", "position": 5, "body": "Handle EOF"}],
+        }
+        assert endpoint in responses, endpoint
+        return httpx.Response(200, json=responses[endpoint])
+
+    github = GitHubClient(
+        "test", base_url="https://forge.example/api/v1", platform="forgejo", transport=httpx.MockTransport(upstream)
+    )
+    captured = {}
+
+    async def run_task(**kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(tasks, "run_task", run_task)
+    sandbox = SimpleNamespace(
+        artifact_cache=None, ensure_workspace=lambda **_: SimpleNamespace(branch="fix/issue", session_dir=tmp_path)
+    )
+    await tasks.handle_review(
+        settings=settings,
+        db=db,
+        github=github,
+        sandbox=sandbox,
+        git_transport=SimpleNamespace(),
+        payload={
+            "repository": {"full_name": "octo/widget"},
+            "pull_request": {"number": 12},
+            "review": {"type": "pull_request_review_comment"},
+            "comment": {"user": {"login": "reviewer"}},
+        },
+        delivery_id="review-empty-native-text",
+    )
+    feedback = captured["review_payload"]
+    assert (feedback["body"], feedback["path"], feedback["line"]) == ("Handle EOF", "src/item.py", 5)
+    assert {message.body for message in captured["thread"]} == {"Proposed change", "Earlier discussion", "Handle EOF"}
 
 
 async def test_triage_issue_keeps_event_loop_live_while_workspace_setup_blocks(db, settings, monkeypatch, tmp_path):

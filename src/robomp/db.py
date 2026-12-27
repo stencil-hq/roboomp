@@ -79,6 +79,7 @@ PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS events (
   delivery_id   TEXT PRIMARY KEY,
   event_type    TEXT NOT NULL,
+  platform      TEXT,
   repo          TEXT,
   issue_key     TEXT,
   payload_json  TEXT NOT NULL,
@@ -326,6 +327,7 @@ class EventRow:
     state: EventState
     attempts: int
     last_error: str | None
+    platform: str | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -422,7 +424,7 @@ _RUN_SELECT = f"""
            e.attempts, e.started_at, e.finished_at, e.model, e.priority, e.pool,
            substr(e.last_error, 1, {_ERROR_HEAD_CHARS}) AS error_head,
            json_extract(e.payload_json, {", ".join(f"'{path}'" for path in _RUN_META_PATHS)}) AS meta,
-           json_type(e.payload_json, '$.issue.pull_request') IS NOT NULL AS on_pr,
+           json_extract(e.payload_json, '$.issue.pull_request') IS NOT NULL AS on_pr,
            i.state AS issue_state, i.classification, i.pr_number
     FROM events AS e LEFT JOIN issues AS i ON i.key = e.issue_key COLLATE NOCASE
 """
@@ -571,6 +573,7 @@ def _event_row_from_db_row(row: sqlite3.Row) -> EventRow:
         state=row["state"],
         attempts=int(row["attempts"]),
         last_error=row["last_error"],
+        platform=row["platform"] or None,
     )
 
 
@@ -668,6 +671,8 @@ class Database:
         if "pull_request" not in submission_cols:
             self._conn.execute("ALTER TABLE submissions ADD COLUMN pull_request TEXT")
         event_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(events)").fetchall()}
+        if "platform" not in event_cols:
+            self._conn.execute("ALTER TABLE events ADD COLUMN platform TEXT")
         if "model" not in event_cols:
             self._conn.execute("ALTER TABLE events ADD COLUMN model TEXT")
         if "available_at" not in event_cols:
@@ -760,6 +765,7 @@ class Database:
         payload: Mapping[str, Any],
         state: EventState = "queued",
         last_error: str | None = None,
+        platform: str | None = None,
     ) -> bool:
         """Insert a webhook event. Returns False if duplicate (by delivery id).
 
@@ -771,8 +777,8 @@ class Database:
             cur = self._conn.execute(
                 """
                 INSERT OR IGNORE INTO events
-                  (delivery_id, event_type, repo, issue_key, payload_json, received_at, state, last_error, pool)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  (delivery_id, event_type, repo, issue_key, payload_json, received_at, state, last_error, platform, pool)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     delivery_id,
@@ -783,6 +789,7 @@ class Database:
                     now,
                     state,
                     last_error,
+                    platform or "",
                     event_pool(event_type, payload),
                 ),
             )
@@ -830,7 +837,7 @@ class Database:
                 """
                 SELECT queued.delivery_id, queued.event_type, queued.repo, queued.issue_key,
                        queued.payload_json, queued.received_at, queued.state, queued.attempts,
-                       queued.last_error
+                       queued.last_error, queued.platform
                 FROM events AS queued
                 WHERE queued.state = 'queued'
                   AND (queued.available_at IS NULL OR queued.available_at <= ?)
@@ -866,6 +873,7 @@ class Database:
                 state="running",
                 attempts=int(row["attempts"]) + 1,
                 last_error=row["last_error"],
+                platform=row["platform"] or None,
             )
 
     def mark_event(self, delivery_id: str, state: EventState, *, error: str | None = None) -> None:
@@ -939,7 +947,7 @@ class Database:
             rows = self._conn.execute(
                 """
                 SELECT delivery_id, event_type, repo, issue_key, payload_json, received_at,
-                       state, attempts, last_error
+                       state, attempts, last_error, platform
                 FROM events
                 ORDER BY received_at DESC
                 LIMIT ?
@@ -957,6 +965,7 @@ class Database:
                 state=row["state"],
                 attempts=int(row["attempts"]),
                 last_error=row["last_error"],
+                platform=row["platform"] or None,
             )
             for row in rows
         ]
@@ -976,6 +985,7 @@ class Database:
         payload: Mapping[str, Any],
         state: EventState = "queued",
         allowed_existing_states: tuple[EventState, ...],
+        platform: str | None = None,
     ) -> bool:
         """Replace an existing event only when its current state is permitted."""
         now = _utcnow()
@@ -991,8 +1001,8 @@ class Database:
             conn.execute(
                 """
                 INSERT INTO events
-                  (delivery_id, event_type, repo, issue_key, payload_json, received_at, state, pool)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                  (delivery_id, event_type, repo, issue_key, payload_json, received_at, state, platform, pool)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     delivery_id,
@@ -1002,6 +1012,7 @@ class Database:
                     json.dumps(payload, separators=(",", ":")),
                     now,
                     state,
+                    platform or "",
                     event_pool(event_type, payload),
                 ),
             )
@@ -1019,7 +1030,7 @@ class Database:
             row = self._conn.execute(
                 f"""
                 SELECT delivery_id, event_type, repo, issue_key, payload_json, received_at,
-                       state, attempts, last_error
+                       state, attempts, last_error, platform
                 FROM events
                 WHERE issue_key = ? COLLATE NOCASE
                   {state_filter}
@@ -1032,12 +1043,17 @@ class Database:
             return None
         return _event_row_from_db_row(row)
 
+    def get_event_state(self, delivery_id: str) -> EventState | None:
+        with self._lock:
+            row = self._conn.execute("SELECT state FROM events WHERE delivery_id = ?", (delivery_id,)).fetchone()
+        return row[0] if row is not None else None
+
     def get_event(self, delivery_id: str) -> EventRow | None:
         with self._lock:
             row = self._conn.execute(
                 """
                 SELECT delivery_id, event_type, repo, issue_key, payload_json, received_at,
-                       state, attempts, last_error
+                       state, attempts, last_error, platform
                 FROM events WHERE delivery_id = ?
                 """,
                 (delivery_id,),
@@ -1054,6 +1070,7 @@ class Database:
             state=row["state"],
             attempts=int(row["attempts"]),
             last_error=row["last_error"],
+            platform=row["platform"] or None,
         )
 
     def has_authorized_impl_event(self, issue_key: str) -> bool:
@@ -1518,7 +1535,7 @@ class Database:
     ) -> list[tuple[str, int]]:
         """`(updated_at, rowid)` of `issue_index` items of `repo`, newest-updated first."""
         clauses = ["repo = ?"]
-        params: list[Any] = [repo]
+        params: list[Any] = [repo.lower()]
         if open_only:
             clauses.append("state = 'open'")
         if number is not None:
@@ -1937,16 +1954,39 @@ class Database:
             start_side=row["start_side"],
         )
 
-    def list_staged_review_comments(self, issue_key: str) -> list[StagedReviewComment]:
+    def list_staged_review_comments(
+        self, issue_key: str, *, legacy_issue_key: str | None = None
+    ) -> list[StagedReviewComment]:
+        where = "draft.issue_key = ?"
+        params: tuple[object, ...] = (issue_key,)
+        if legacy_issue_key is not None and legacy_issue_key != issue_key:
+            repo, _, pr_number = issue_key.rpartition("#")
+            # An issue may later open a new PR, or a worker may repair a
+            # missing mapping from a branch. Never assign a draft older than
+            # the current mapping or pick among multiple matching issue rows.
+            where += """
+                OR (draft.issue_key = ? AND EXISTS (
+                    SELECT 1 FROM issues AS i
+                    WHERE i.key = draft.issue_key
+                      AND i.repo = ? COLLATE NOCASE AND i.pr_number = ?
+                      AND i.updated_at < draft.created_at
+                      AND NOT EXISTS (
+                          SELECT 1 FROM issues AS other
+                          WHERE other.repo = i.repo COLLATE NOCASE AND other.pr_number = i.pr_number
+                            AND other.key <> i.key
+                      )
+                ))
+            """
+            params += (legacy_issue_key, repo, int(pr_number))
         with self._lock:
             rows = self._conn.execute(
-                """
+                f"""
                 SELECT id, issue_key, path, line, side, start_line, start_side, body, created_at
-                FROM pr_review_comments
-                WHERE issue_key=?
+                FROM pr_review_comments AS draft
+                WHERE {where}
                 ORDER BY id
                 """,
-                (issue_key,),
+                params,
             ).fetchall()
         return [
             StagedReviewComment(
@@ -1963,9 +2003,11 @@ class Database:
             for row in rows
         ]
 
-    def clear_staged_review_comments(self, issue_key: str) -> int:
-        with self._lock:
-            cur = self._conn.execute("DELETE FROM pr_review_comments WHERE issue_key=?", (issue_key,))
+    def clear_staged_review_comments(self, notes: Sequence[StagedReviewComment]) -> int:
+        if not notes:
+            return 0
+        with self._txn() as conn:
+            cur = conn.executemany("DELETE FROM pr_review_comments WHERE id = ?", ((note.id,) for note in notes))
             return int(cur.rowcount or 0)
 
     # ---- submissions (per-user rate limiting) ----
@@ -2223,7 +2265,7 @@ class Database:
                   html_url = excluded.html_url
                 """,
                 (
-                    entry.repo,
+                    entry.repo.lower(),
                     entry.number,
                     1 if entry.is_pull_request else 0,
                     entry.title,
@@ -2245,6 +2287,7 @@ class Database:
         repo: str,
         *,
         keywords: Iterable[str] = (),
+        match_all: bool = False,
         is_pr: bool | None = None,
         state: str | None = None,
         merged: bool | None = None,
@@ -2255,11 +2298,11 @@ class Database:
         """Query the local index. Keywords go through FTS5 with OR semantics,
         bm25-ranked with title hits weighted 3x, so rows matching more and
         rarer terms come first and one absent synonym never empties the
-        result; the remaining filters are exact. With no keywords, results
+        result; use `match_all` to require every term. The other filters are exact. With no keywords, results
         order by `updated_at` descending.
         """
         conds = ["i.repo = ?"]
-        params: list[Any] = [repo]
+        params: list[Any] = [repo.lower()]
         if is_pr is not None:
             conds.append("i.is_pr = ?")
             params.append(1 if is_pr else 0)
@@ -2279,7 +2322,8 @@ class Database:
         with self._lock:
             if terms:
                 # Quote every term so reporter text can never inject FTS5 syntax.
-                match = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
+                operator = " AND " if match_all else " OR "
+                match = operator.join('"' + t.replace('"', '""') + '"' for t in terms)
                 sql = (
                     "SELECT i.* FROM issue_index_fts f JOIN issue_index i ON i.rowid = f.rowid "
                     f"WHERE issue_index_fts MATCH ? AND {' AND '.join(conds)} "
@@ -2294,7 +2338,9 @@ class Database:
     def issue_index_watermark(self, repo: str) -> str | None:
         """Max `updated_at` fully ingested for `repo`; None = never backfilled."""
         with self._lock:
-            row = self._conn.execute("SELECT last_synced FROM issue_index_sync WHERE repo = ?", (repo,)).fetchone()
+            row = self._conn.execute(
+                "SELECT last_synced FROM issue_index_sync WHERE repo = ?", (repo.lower(),)
+            ).fetchone()
         return str(row["last_synced"]) if row is not None else None
 
     def missed_numbers(self, repo: str, *, created_before: str) -> tuple[int | None, list[int]]:
@@ -2303,6 +2349,7 @@ class Database:
         Nothing is missed on a repo's first scan. Record the first value with
         `set_scanned_number` once the numbers are dealt with.
         """
+        repo = repo.lower()
         with self._lock:
             upto = self._conn.execute(
                 "SELECT MAX(number) FROM issue_index WHERE repo = ? AND created_at <= ?", (repo, created_before)
@@ -2329,17 +2376,19 @@ class Database:
     def resent_to(self, repo: str) -> str | None:
         """Time up to which every failed webhook delivery of `repo` was dealt with, if ever checked."""
         with self._lock:
-            row = self._conn.execute("SELECT resent_to FROM issue_index_sync WHERE repo = ?", (repo,)).fetchone()
+            row = self._conn.execute(
+                "SELECT resent_to FROM issue_index_sync WHERE repo = ?", (repo.lower(),)
+            ).fetchone()
         return None if row is None else row["resent_to"]
 
     def set_resent_to(self, repo: str, time: str) -> None:
         with self._lock:
-            self._conn.execute("UPDATE issue_index_sync SET resent_to = ? WHERE repo = ?", (time, repo))
+            self._conn.execute("UPDATE issue_index_sync SET resent_to = ? WHERE repo = ?", (time, repo.lower()))
 
     def set_scanned_number(self, repo: str, number: int) -> None:
         """Record that every number of `repo` up to `number` was checked for a missed delivery."""
         with self._lock:
-            self._conn.execute("UPDATE issue_index_sync SET scanned_to = ? WHERE repo = ?", (number, repo))
+            self._conn.execute("UPDATE issue_index_sync SET scanned_to = ? WHERE repo = ?", (number, repo.lower()))
 
     def set_issue_index_watermark(self, repo: str, last_synced: str) -> None:
         with self._lock:
@@ -2348,7 +2397,7 @@ class Database:
                 INSERT INTO issue_index_sync (repo, last_synced) VALUES (?, ?)
                 ON CONFLICT(repo) DO UPDATE SET last_synced = excluded.last_synced
                 """,
-                (repo, last_synced),
+                (repo.lower(), last_synced),
             )
 
     def get_issue_index_entry(self, repo: str, number: int) -> IssueIndexEntry | None:

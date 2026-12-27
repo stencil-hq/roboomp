@@ -641,6 +641,7 @@ def _build_prompt(
             comment_path=path,
             comment_line_range=line_range,
             speaker=inputs.speaker,
+            thread=thread,
             profile=profile,
         )
     raise ValueError(f"unknown task kind: {task_kind!r}")
@@ -1055,6 +1056,13 @@ async def run_task(
         inbound_thread_number=pr_number,
         inbound_is_pr=pr_number is not None,
         review_mode=review_mode,
+        review_followup=(
+            task_kind == "handle_review"
+            and not review_mode
+            and pr_number is not None
+            and inputs.settings.allows(inputs.repo.full_name)
+            and inputs.settings.platform_for_repo(inputs.repo.full_name) == "forgejo"
+        ),
         impl_authorized=bool(directive is not None and directive.authorizes_impl),
         slot_uid=inputs.slot_uid,
         light=inputs.light,

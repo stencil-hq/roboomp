@@ -20,8 +20,9 @@ from contextvars import ContextVar
 from functools import cache
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
-from pydantic import Field, PrivateAttr, SecretStr, field_validator, model_validator
+from pydantic import AfterValidator, BeforeValidator, Field, PrivateAttr, SecretStr, field_validator, model_validator
 from pydantic.fields import FieldInfo
 from pydantic_settings import BaseSettings, NoDecode, PydanticBaseSettingsSource, SettingsConfigDict
 
@@ -120,9 +121,31 @@ def _coerce_config_paths(value: object) -> object:
 
 def _normalize_forge_url(value: str) -> str:
     cleaned = value.strip().rstrip("/")
-    if not cleaned.startswith(("http://", "https://")):
-        raise ValueError(f"forge URL must start with http:// or https://: {value!r}")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("forge URL must start with http:// or https:// and have a host")
+    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+        raise ValueError("forge URL must not contain credentials, a query, or a fragment")
+    _ = parsed.port
     return cleaned
+
+
+def _resolve_forge_web_url(platform: ForgePlatform, api_url: str, web_url: str) -> str:
+    if platform != "forgejo" or web_url != "https://github.com":
+        return web_url
+    if urlsplit(api_url).path.endswith("/api/v1"):
+        return api_url.removesuffix("/api/v1")
+    raise ValueError("Set ROBOMP_FORGE_WEB_URL for Forgejo when the API URL does not end in /api/v1")
+
+
+def _normalize_optional_forge_api(value: str | None) -> str | None:
+    return _normalize_forge_url(value) if value and value.strip() else None
+
+
+def _normalize_optional_forge_web(value: str | None) -> str | None:
+    if not value or not (url := value.strip()):
+        return None
+    return _normalize_forge_url(url if "://" in url else f"https://{url}")
 
 
 class _TomlDefaultsSource(PydanticBaseSettingsSource):
@@ -163,6 +186,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
+        hide_input_in_errors=True,
     )
 
     # Parsed `robomp.toml` manifests, attached while `load_settings()` builds
@@ -179,6 +203,14 @@ class Settings(BaseSettings):
     forge_platform: ForgePlatform = Field("github", alias="ROBOMP_FORGE_PLATFORM")
     forge_api_url: str = Field("https://api.github.com", alias="ROBOMP_FORGE_API_URL")
     forge_web_url: str = Field("https://github.com", alias="ROBOMP_FORGE_WEB_URL")
+    forgejo_repos_raw: str = Field("", alias="ROBOMP_FORGEJO_REPOS")
+    forgejo_api_url: Annotated[str | None, AfterValidator(_normalize_optional_forge_api)] = Field(
+        None, alias="ROBOMP_API_BASE"
+    )
+    forgejo_web_url: Annotated[str | None, AfterValidator(_normalize_optional_forge_web)] = Field(
+        None, alias="ROBOMP_GIT_HOST"
+    )
+    forgejo_token: Annotated[SecretStr | None, BeforeValidator(_blank_to_none)] = Field(None, alias="FORGEJO_TOKEN")
 
     # GitHub
     # `github_token` is REQUIRED on the gh-proxy side (it holds the PAT) and
@@ -472,6 +504,14 @@ class Settings(BaseSettings):
           would either be unauthenticated or unreachable).
         - Neither set → also reject; SOMETHING needs to talk to GitHub.
         """
+        web_url = _resolve_forge_web_url(self.forge_platform, self.forge_api_url, self.forge_web_url)
+        if web_url != self.forge_web_url:
+            self.forge_web_url = web_url
+        self.validate_mixed_forge()
+        if self.forgejo_token is not None:
+            raise ValueError("FORGEJO_TOKEN belongs to gh-proxy, not the orchestrator")
+        if self.forgejo_repos and self.resolved_github_mode != "proxy":
+            raise ValueError("ROBOMP_FORGEJO_REPOS requires gh-proxy mode")
         has_token = self.github_token is not None
         has_url = bool(self.gh_proxy_url)
         has_key = self.gh_proxy_hmac_key is not None
@@ -682,6 +722,38 @@ class Settings(BaseSettings):
     def maintainer_logins(self) -> frozenset[str]:
         return _parse_logins(self.maintainer_logins_raw.split(","), strip_bot_suffix=True)
 
+    @property
+    def forgejo_repos(self) -> frozenset[str]:
+        return frozenset(repo.strip().lower() for repo in self.forgejo_repos_raw.split(",") if repo.strip())
+
+    def validate_mixed_forge(self) -> None:
+        if not self.forgejo_repos:
+            return
+        if self.forge_platform != "github":
+            raise ValueError("ROBOMP_FORGEJO_REPOS requires a GitHub default forge")
+        if not self.forgejo_repos <= self.repo_allowlist:
+            raise ValueError("ROBOMP_FORGEJO_REPOS must be a subset of the repository allowlist")
+        pools = {repo.replace("/", "__") for repo in self.repo_allowlist}
+        if len(pools) != len(self.repo_allowlist):
+            raise ValueError("The repository allowlist contains conflicting workspace names")
+        if not (self.forgejo_api_url and self.forgejo_web_url):
+            raise ValueError("ROBOMP_FORGEJO_REPOS requires ROBOMP_API_BASE and ROBOMP_GIT_HOST")
+        github_hosts = {urlsplit(url).hostname for url in (self.forge_api_url, self.forge_web_url)}
+        forgejo_hosts = {urlsplit(url).hostname for url in (self.forgejo_api_url, self.forgejo_web_url)}
+        if github_hosts & forgejo_hosts:
+            raise ValueError("Mixed GitHub and Forgejo must use separate hosts")
+        if urlsplit(self.forgejo_web_url).scheme != "https":
+            raise ValueError("ROBOMP_GIT_HOST must use HTTPS for authenticated Git")
+
+    def platform_for_repo(self, repo: str) -> ForgePlatform:
+        """The configured forge for a repo; callers enforce the allowlist before use."""
+        return "forgejo" if repo.lower() in self.forgejo_repos else self.forge_platform
+
+    def web_url_for_repo(self, repo: str) -> str:
+        if self.forgejo_web_url and repo.lower() in self.forgejo_repos:
+            return self.forgejo_web_url
+        return self.forge_web_url
+
     def allows(self, full_name: str) -> bool:
         return full_name.lower() in self.repo_allowlist
 
@@ -750,6 +822,7 @@ class _ConfigLocator(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
+        hide_input_in_errors=True,
     )
 
     config_files: Annotated[tuple[Path, ...], NoDecode] = Field((), alias="ROBOMP_CONFIG")
@@ -812,6 +885,7 @@ class _ProxyEnvLoader(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
+        hide_input_in_errors=True,
     )
 
     github_token: SecretStr = Field(..., alias="GITHUB_TOKEN")
@@ -825,6 +899,14 @@ class _ProxyEnvLoader(BaseSettings):
     forge_platform: ForgePlatform = Field("github", alias="ROBOMP_FORGE_PLATFORM")
     forge_api_url: str = Field("https://api.github.com", alias="ROBOMP_FORGE_API_URL")
     forge_web_url: str = Field("https://github.com", alias="ROBOMP_FORGE_WEB_URL")
+    forgejo_repos_raw: str = Field("", alias="ROBOMP_FORGEJO_REPOS")
+    forgejo_api_url: Annotated[str | None, AfterValidator(_normalize_optional_forge_api)] = Field(
+        None, alias="ROBOMP_API_BASE"
+    )
+    forgejo_web_url: Annotated[str | None, AfterValidator(_normalize_optional_forge_web)] = Field(
+        None, alias="ROBOMP_GIT_HOST"
+    )
+    forgejo_token: Annotated[SecretStr | None, BeforeValidator(_blank_to_none)] = Field(None, alias="FORGEJO_TOKEN")
     repo_allowlist_raw: str = Field("", alias="ROBOMP_REPO_ALLOWLIST")
     # Optional: token with webhook access, used only to read and resend the
     # deliveries of robomp's own webhook. The bot's PAT needs no such access.
@@ -909,7 +991,14 @@ def load_proxy_settings(*config_paths: Path) -> Settings:
         gh_proxy_git_timeout_seconds=loader.gh_proxy_git_timeout_seconds,
         forge_platform=loader.forge_platform,
         forge_api_url=loader.forge_api_url,
-        forge_web_url=loader.forge_web_url,
+        forge_web_url=_resolve_forge_web_url(loader.forge_platform, loader.forge_api_url, loader.forge_web_url),
+        forgejo_repos_raw=loader.forgejo_repos_raw,
+        forgejo_token=loader.forgejo_token,
+        forgejo_api_url=loader.forgejo_api_url,
+        forgejo_web_url=loader.forgejo_web_url,
     )
     settings._manifests = manifests
+    settings.validate_mixed_forge()
+    if settings.forgejo_repos and settings.forgejo_token is None:
+        raise ValueError("ROBOMP_FORGEJO_REPOS requires FORGEJO_TOKEN on gh-proxy")
     return settings

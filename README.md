@@ -247,6 +247,24 @@ config/
 - **Shared:** every other global key (`[bot]` login, `[github]`, `[paths]`, `[server]`, `[gateway]`, …) is deployment-wide. Manifests that set the same key must agree; startup fails naming both manifests otherwise. A repo may be declared in only one manifest, lane names must be unique, and `home_files` at the same path must have identical content.
 - A single manifest behaves exactly as before.
 
+### GitHub and Forgejo in one deployment
+
+GitHub stays the default. To add repositories from one Forgejo instance, use `gh-proxy` mode and add those repositories to the normal allowlist (for example, with `[repos."example/project"]`). Set these variables on both services:
+
+```dotenv
+ROBOMP_FORGEJO_REPOS=example/project
+ROBOMP_API_BASE=https://forge.example/api/v1
+ROBOMP_GIT_HOST=https://forge.example
+```
+
+`ROBOMP_FORGEJO_REPOS` is a comma-separated list of `owner/repo` names. Each name must be unique across the two forges. Use separate hosts and HTTPS for authenticated Git. If Forgejo runs under a URL prefix, include it in both URLs.
+
+Set `FORGEJO_TOKEN` only on `gh-proxy`, alongside its existing `GITHUB_TOKEN`. The supplied Compose files pass both tokens only to the proxy. Use accounts with the same login on both forges: `[bot] login` is shared across the deployment. For Forgejo-only deployments, set `[github] platform = "forgejo"`, configure its API and web URLs, and use `GITHUB_TOKEN` for the Forgejo token.
+
+Point both forges' JSON webhooks at `/webhook/github` and use the same `GITHUB_WEBHOOK_SECRET`. With `ROBOMP_PUBLIC_URL` set, the console can create or repair the hook for each forge. Native Forgejo and Gitea delivery headers are supported. A Forgejo delivery sent with GitHub-only headers must include the configured repository URL in the signed body.
+
+Forgejo issues and PRs share the local index, and RoboMP can recover missed openings. You can replay deliveries that RoboMP has already received. Automatic upstream redelivery with `ROBOMP_WEBHOOK_TOKEN` is GitHub-only. GitHub image attachments and collaborator invitations are unavailable on Forgejo.
+
 ## Repository-owned build recipes
 
 Keep commands and artifact paths in the target repo's `.omp/robo/build.toml`:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import os
 import subprocess
 from pathlib import Path
@@ -119,6 +120,32 @@ def test_token_config_never_blanks_ca_locations() -> None:
     blob = " ".join((*_TOKEN_SAFE_CONFIG, *_token_url_safe_config(_AUTH_URL))).lower()
     assert "sslcainfo=" not in blob
     assert "sslcapath=" not in blob
+
+
+def test_staged_forgejo_push_uses_the_scoped_pool_credential(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    url = "https://forge.example/git/team/widget.git"
+    token = "forgejo-test-token"
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+    monkeypatch.setattr(git_ops.subprocess, "run", run)
+    git_ops.push_staged(
+        tmp_path,
+        "farm/test/branch",
+        git_ops.StagedPush(head="a" * 40, lease=""),
+        token=token,
+        remote_url=url,
+        auth_url=url,
+        git_auth_username="git",
+    )
+
+    push, track = run.call_args_list
+    cmd = push.args[0]
+    assert f"http.{url}.extraHeader={git_ops.AUTH_ENV_VAR}" in cmd
+    assert all(token not in arg for arg in cmd)
+    header = push.kwargs["env"][git_ops.AUTH_ENV_VAR]
+    assert base64.b64decode(header.removeprefix("Authorization: Basic ")) == f"git:{token}".encode()
+    assert push.kwargs["env"]["GIT_ALLOW_PROTOCOL"] == "https"
+    assert push.kwargs["cwd"] == str(tmp_path)
+    assert git_ops.AUTH_ENV_VAR not in track.kwargs["env"]
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> str:

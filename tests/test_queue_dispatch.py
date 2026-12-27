@@ -143,6 +143,50 @@ def _issue_row(action: str, *, delivery: str = "is1") -> EventRow:
     )
 
 
+@pytest.mark.parametrize(
+    ("platform", "reviewer"), [(None, True), ("forgejo", True), ("forgejo", False), ("github", True)]
+)
+async def test_recovered_native_review_respects_repository_forge(
+    settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch, platform: str | None, reviewer: bool
+) -> None:
+    settings.forge_platform = "forgejo"
+    settings.reviewer_bots_raw = "reviewer" if reviewer else ""
+    seen = []
+
+    async def handle_review(**kwargs):
+        payload = kwargs["payload"]
+        seen.append((payload["comment"]["body"], payload["_robomp_speaker"]["role"]))
+
+    monkeypatch.setattr(tasks, "handle_review", handle_review)
+    assert db.record_event(
+        delivery_id="review-before-upgrade",
+        event_type="pull_request_approved",
+        repo="octo/widget",
+        issue_key="octo/widget#7",
+        payload={
+            "action": "reviewed",
+            "repository": {"full_name": "octo/widget"},
+            "pull_request": {"number": 7, "user": {"login": settings.bot_login}},
+            "sender": {"login": "reviewer"},
+            "review": {"content": "Please use the checked interface"},
+        },
+        platform=platform,
+    )
+    row = db.claim_next_event()
+    assert row is not None
+    db.mark_event_for_resume(row.delivery_id)
+    assert db.reset_stuck_running(max_retries=0, retry_delay_seconds=lambda _: 0) == 1
+    recovered = db.claim_next_event()
+    assert recovered is not None
+    if platform == "github":
+        with pytest.raises(ValueError, match="does not match the configured repository forge"):
+            await _make_pool(settings, db)._dispatch(recovered)
+        assert seen == []
+    else:
+        await _make_pool(settings, db)._dispatch(recovered)
+        assert seen == ([("Please use the checked interface", "reviewer")] if reviewer else [])
+
+
 @pytest.mark.parametrize("action", ["opened", "reopened"])
 @pytest.mark.asyncio
 async def test_dispatch_routes_issue_triage_actions_to_triage_issue(

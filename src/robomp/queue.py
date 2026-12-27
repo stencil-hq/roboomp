@@ -8,9 +8,10 @@ import os
 import traceback
 from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import asdict
 from typing import TYPE_CHECKING
 
-from robomp import tasks
+from robomp import steering, tasks
 
 if TYPE_CHECKING:
     from robomp.retro import RetroService
@@ -19,6 +20,7 @@ from robomp.config import Settings
 from robomp.db import Database, EventRow
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import ReactionSubject
+from robomp.github_events import delivery_repository, normalize_forgejo_delivery, route_with_policy
 from robomp.provision import trim_slot_caches
 from robomp.sandbox import GitTransport, SandboxManager, _reap_slot, _slot_permissions_active
 from robomp.slot_pool import SlotPool
@@ -481,9 +483,34 @@ class WorkerPool:
         else:
             self.db.mark_event(row.delivery_id, "done")
 
+    def _resolve_pr_issue(self, repo: str, pr_number: int) -> str | None:
+        issue = self.db.find_issue_by_pr(repo, pr_number)
+        return issue.key if issue is not None else None
+
     async def _dispatch(self, row: EventRow, *, slot_uid: int | None = None) -> None:
         event = row.event_type
-        action = str(row.payload.get("action") or "")
+        payload = row.payload
+        source = delivery_repository(event, payload)
+        repo = source.get("repository") or {}
+        repo_full = repo.get("full_name")
+        if repo_full and (
+            not self.settings.allows(repo_full)
+            or (row.repo is not None and row.repo.lower() != repo_full.lower())
+            or (row.platform is not None and row.platform != self.settings.platform_for_repo(repo_full))
+        ):
+            raise ValueError("Stored delivery does not match the configured repository forge")
+        if repo_full and self.settings.platform_for_repo(repo_full) == "forgejo":
+            event, payload = normalize_forgejo_delivery(event, payload)
+            if event in ("issue_comment", "pull_request_review_comment") and not payload.get("_robomp_speaker"):
+                decision = route_with_policy(
+                    event, payload, self.settings, resolve_issue_from_pr=self._resolve_pr_issue
+                )
+                followup = steering.follow_up(decision, payload, self.db, self.settings)
+                if not decision.should_queue or (followup is not None and followup.refused):
+                    return
+                if followup is not None:
+                    payload = {**payload, "_robomp_speaker": asdict(steering.Speaker(followup.role))}
+        action = str(payload.get("action") or "")
         log.info(
             "dispatch",
             extra={
@@ -502,7 +529,7 @@ class WorkerPool:
                 github=self.github,
                 sandbox=self.sandbox,
                 git_transport=self.git_transport,
-                payload=row.payload,
+                payload=payload,
                 delivery_id=row.delivery_id,
                 attempts=row.attempts,
                 slot_uid=slot_uid,
@@ -515,21 +542,21 @@ class WorkerPool:
                 github=self.github,
                 sandbox=self.sandbox,
                 git_transport=self.git_transport,
-                payload=row.payload,
+                payload=payload,
                 delivery_id=row.delivery_id,
                 attempts=row.attempts,
                 slot_uid=slot_uid,
             )
         elif event == "issue_comment" and action == "created":
-            issue = row.payload.get("issue") or {}
-            if "pull_request" in issue:
+            issue = payload.get("issue") or {}
+            if issue.get("pull_request") is not None:
                 await tasks.handle_pr_conversation(
                     settings=self.settings,
                     db=self.db,
                     github=self.github,
                     sandbox=self.sandbox,
                     git_transport=self.git_transport,
-                    payload=row.payload,
+                    payload=payload,
                     delivery_id=row.delivery_id,
                     attempts=row.attempts,
                     slot_uid=slot_uid,
@@ -541,7 +568,7 @@ class WorkerPool:
                     github=self.github,
                     sandbox=self.sandbox,
                     git_transport=self.git_transport,
-                    payload=row.payload,
+                    payload=payload,
                     delivery_id=row.delivery_id,
                     attempts=row.attempts,
                     slot_uid=slot_uid,
@@ -557,7 +584,7 @@ class WorkerPool:
                 github=self.github,
                 sandbox=self.sandbox,
                 git_transport=self.git_transport,
-                payload=row.payload,
+                payload=payload,
                 delivery_id=row.delivery_id,
                 attempts=row.attempts,
                 slot_uid=slot_uid,
@@ -569,7 +596,7 @@ class WorkerPool:
                 github=self.github,
                 sandbox=self.sandbox,
                 git_transport=self.git_transport,
-                payload=row.payload,
+                payload=payload,
                 delivery_id=row.delivery_id,
                 attempts=row.attempts,
                 slot_uid=slot_uid,
@@ -579,22 +606,22 @@ class WorkerPool:
                 settings=self.settings,
                 db=self.db,
                 sandbox=self.sandbox,
-                payload=row.payload,
+                payload=payload,
                 target_state="closed",
             )
         elif event == "pull_request" and action == "closed":
-            pr = row.payload.get("pull_request") or {}
+            pr = payload.get("pull_request") or {}
             merged = bool(pr.get("merged"))
             target_state = "merged" if merged else "closed"
             await tasks.cleanup_workspace(
                 settings=self.settings,
                 db=self.db,
                 sandbox=self.sandbox,
-                payload=row.payload,
+                payload=payload,
                 target_state=target_state,
             )
             if merged and self.retro is not None and row.repo:
-                self.retro.schedule_merged_pr(row.repo, row.payload)
+                self.retro.schedule_merged_pr(row.repo, payload)
         else:
             log.info("no-op dispatch", extra={"event": event, "action": action})
 

@@ -182,6 +182,7 @@ def test_repo_command_env_scrubs_secrets_and_uses_workspace_cache(
     db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("GITHUB_TOKEN", "secret-token")
+    monkeypatch.setenv("FORGEJO_TOKEN", "secret-forge-token")
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "secret-webhook")
     monkeypatch.setenv("ROBOMP_GH_PROXY_HMAC_KEY", "secret-proxy")
     monkeypatch.setenv("BUN_INSTALL_CACHE_DIR", "/data/cache/bun-cache")
@@ -200,6 +201,7 @@ def test_repo_command_env_scrubs_secrets_and_uses_workspace_cache(
         _stop_loop(loop, thread)
 
     assert env["GITHUB_TOKEN"] == ""
+    assert env["FORGEJO_TOKEN"] == ""
     assert env["GITHUB_WEBHOOK_SECRET"] == ""
     assert env["ROBOMP_GH_PROXY_HMAC_KEY"] == ""
     assert env["BUN_INSTALL_CACHE_DIR"] == str(bindings.workspace.root / ".omp-xdg" / "cache" / "bun-install")
@@ -1859,21 +1861,22 @@ def _review_bindings(
     platform: str = "github",
     classified: bool = True,
     repo_profile: RepoProfile | None = None,
+    originating_issue: int = 99,
 ) -> tuple[ToolBindings, asyncio.AbstractEventLoop, threading.Thread]:
     github = GitHubClient("token", transport=transport, platform=platform)
     loop, thread = _make_loop_in_background()
     issue = IssueInfo(
         repo="octo/widget",
-        number=99,
+        number=originating_issue,
         title="contributor PR",
         body="body",
         state="open",
         author="alice",
         labels=(),
-        is_pull_request=True,
+        is_pull_request=originating_issue == 99,
     )
     workspace = _stub_workspace(tmp_path)
-    workspace.issue_number = 99
+    workspace.issue_number = originating_issue
     bindings = ToolBindings(
         db=db,
         github=github,
@@ -1892,8 +1895,8 @@ def _review_bindings(
     db.upsert_issue(
         key=bindings.issue_key,
         repo="octo/widget",
-        number=99,
-        state="reviewing",
+        number=originating_issue,
+        state="reviewing" if originating_issue == 99 else "opened",
         branch=bindings.workspace.branch,
         session_dir=str(bindings.workspace.session_dir),
         pr_number=99,
@@ -2095,6 +2098,84 @@ def test_classify_pr_without_rank_or_type_labels_persists_reviewed(db: Database,
     assert captured["body"]["labels"] == ["triaged"]
     row = db.get_issue(bindings.issue_key)
     assert row is not None and row.classification == "reviewed"
+
+
+def test_forgejo_review_followup_can_review_without_reclassifying_or_blocking_push(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    posts = []
+    labels = []
+    pushed = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/repos/octo/widget")
+        if path == "/labels":
+            return httpx.Response(200, json=[{"id": 7, "name": "review:p1"}])
+        if path == "/issues/99/labels":
+            labels.extend(json.loads(request.content)["labels"])
+            return httpx.Response(200, json=[{"id": 7, "name": "review:p1"}])
+        if path == "/pulls/99":
+            return httpx.Response(
+                200,
+                json={
+                    "number": 99,
+                    "html_url": "https://forge.example/octo/widget/pulls/99",
+                    "head": {"sha": "published-sha"},
+                },
+            )
+        if path == "/pulls/99/files":
+            return _pr_files_response(request)
+        if path == "/pulls/99/reviews":
+            body = json.loads(request.content)
+            posts.append(body)
+            return httpx.Response(200, json={"id": 16, "body": body["body"]})
+        pytest.fail(f"unexpected review API path {request.url.path}")
+
+    def push(bindings, _args, _tool, branch):
+        pushed.append((bindings.repo.full_name, branch))
+        return "new-sha"
+
+    bindings, loop, thread = _review_bindings(
+        db, tmp_path, httpx.MockTransport(upstream), platform="forgejo", classified=False, originating_issue=42
+    )
+    bindings = replace(
+        bindings,
+        review_mode=False,
+        review_followup=True,
+        repo_profile=RepoProfile(
+            pr_review=PrReviewConfig(rank_labels=("review:p1",), type_labels=(), triaged_label=None)
+        ),
+    )
+    db.set_issue_classification(bindings.issue_key, "bug")
+    db.stage_review_comment(
+        issue_key=bindings.issue_key, path="src/app.py", line=10, body="Draft saved before upgrade."
+    )
+    monkeypatch.setattr(host_tools, "_guarded_push_branch", push)
+    try:
+        tools = {tool.name: tool for tool in build(bindings)}
+        tools["pr_review_comment"].execute({"path": "src/app.py", "line": 12, "body": "Rechecked this."}, _ctx())
+        tools["submit_pr_review"].execute({"body": "Verified the boundary fix."}, _ctx())
+        tools["classify_pr"].execute({"rank": "review:p1", "rationale": "Checked the affected path."}, _ctx())
+        tools["gh_push_branch"].execute({}, _ctx())
+    finally:
+        _stop_loop(loop, thread)
+
+    assert posts == [
+        {
+            "body": "Verified the boundary fix.",
+            "event": "COMMENT",
+            "commit_id": "published-sha",
+            "comments": [
+                {"path": "src/app.py", "new_position": 10, "body": "Draft saved before upgrade."},
+                {"path": "src/app.py", "new_position": 12, "body": "Rechecked this."},
+            ],
+        }
+    ]
+    assert pushed == [("octo/widget", bindings.workspace.branch)]
+    assert labels == ["review:p1"]
+    assert db.get_issue(bindings.issue_key).classification == "bug"
+    assert db.list_staged_review_comments(bindings.issue_key) == []
+    assert db.list_staged_review_comments("octo/widget#99") == []
 
 
 def test_submit_pr_review_requires_prior_classify_pr(db: Database, tmp_path: Path) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import logging
 import re
 from collections.abc import Callable, Mapping
@@ -11,6 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 from robomp.db import issue_key
+from robomp.github_client import forgejo_workflow_fields
 from robomp.pragmas import parse_pragmas
 from robomp.repo_config import RepoProfile
 
@@ -48,7 +50,74 @@ def verify_signature(secret: str, body: bytes, signature_header: str | None) -> 
         return False
     expected = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
     provided = signature_header.removeprefix("sha256=")
-    return hmac.compare_digest(expected, provided)
+    return hmac.compare_digest(expected.encode("ascii"), provided.encode("utf-8"))
+
+
+def delivery_repository(event: str, payload: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Return the native Actions run's repository envelope, or the payload itself."""
+    if event in {"action_run_success", "action_run_failure"} and isinstance(run := payload.get("run"), Mapping):
+        return run
+    return payload
+
+
+def _forgejo_workflow_delivery(run: Mapping[str, Any]) -> tuple[str, Mapping[str, Any]]:
+    try:
+        push = json.loads(run.get("event_payload") or "null")
+    except (ValueError, TypeError):
+        push = None
+    repository = run.get("repository") or {}
+    commit = push.get("head_commit") if isinstance(push, Mapping) else None
+    workflow = {
+        **forgejo_workflow_fields(run),
+        "id": run.get("id"),
+        "html_url": run.get("html_url"),
+        "display_title": run.get("title"),
+        "head_commit": {"message": commit.get("message")} if isinstance(commit, Mapping) else None,
+    }
+    return "workflow_run", {"action": "completed", "repository": repository, "workflow_run": workflow}
+
+
+def normalize_forgejo_delivery(event: str, payload: Mapping[str, Any]) -> tuple[str, Mapping[str, Any]]:
+    """Adapt native events to the formats used by routing and worker dispatch."""
+    if event in {"action_run_success", "action_run_failure"} and isinstance(run := payload.get("run"), Mapping):
+        return _forgejo_workflow_delivery(run)
+    action = payload.get("action")
+    if event in {"issue_assign", "issue_label", "issue_milestone"}:
+        return "issues", payload
+    if event in {"pull_request_sync", "pull_request_assign", "pull_request_label", "pull_request_milestone"}:
+        event = "pull_request"
+    if (
+        event in {"pull_request", "pull_request_review"}
+        and action == "reviewed"
+        and isinstance(payload.get("review"), Mapping)
+    ):
+        event = "pull_request_review_comment"
+    if event == "pull_request" and action == "synchronized":
+        return event, {**payload, "action": "synchronize"}
+    if event in {"issue_comment", "pull_request_comment"} and isinstance(payload.get("issue"), Mapping):
+        issue = payload["issue"]
+        pr = payload.get("pull_request")
+        if issue.get("pull_request") is None and (pr or payload.get("is_pull")):
+            payload = {**payload, "issue": {**issue, "pull_request": pr or {}}}
+        return "issue_comment", payload
+    if event in {
+        "pull_request_review_comment",
+        "pull_request_comment",
+        "pull_request_approved",
+        "pull_request_rejected",
+        "pull_request_review_approved",
+        "pull_request_review_rejected",
+        "pull_request_review",
+    } and action in ("reviewed", "submitted", "created", "edited"):
+        review = payload.get("review") or {}
+        comment = payload.get("comment") or {
+            "id": review.get("id"),
+            "body": review.get("content") or review.get("body") or "",
+            "user": review.get("user") or payload.get("sender") or {},
+            "author_association": review.get("author_association"),
+        }
+        return "pull_request_review_comment", {**payload, "action": "created", "comment": comment}
+    return event, payload
 
 
 def _repo_full_name(payload: Mapping[str, Any]) -> str | None:
@@ -372,7 +441,7 @@ def route(
 
     if event_type == "issues":
         issue = payload.get("issue") or {}
-        if "pull_request" in issue:
+        if issue.get("pull_request") is not None:
             return RouteDecision("skip", None, repo, None, "issue is a pull request")
         number = issue.get("number")
         if not isinstance(number, int):
@@ -400,7 +469,7 @@ def route(
         number = issue.get("number")
         if not isinstance(number, int):
             return RouteDecision("skip", None, repo, None, "comment missing issue number")
-        if "pull_request" in issue:
+        if issue.get("pull_request") is not None:
             # Conversation comments on incoming contributor PRs are intentionally
             # ignored for now: the one-shot review runs on open, and re-review
             # directives are not wired yet. Only bot-authored PRs resume a live

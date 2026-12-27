@@ -23,7 +23,6 @@ import asyncio
 import logging
 import re
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from robomp.config import Settings
@@ -36,6 +35,7 @@ from robomp.github_client import (
     index_entry_from_issue_object,
     index_entry_from_pr_object,
 )
+from robomp.search_query import ParsedSearchQuery, parse_search_query
 
 log = logging.getLogger(__name__)
 
@@ -50,64 +50,6 @@ _MAX_PAGES_PER_TICK = 30
 _CANDIDATE_TERM_RE = re.compile(r"\w{3,}")
 _CANDIDATE_BODY_CHARS = 2000
 _CANDIDATE_MAX_TERMS = 32
-
-
-@dataclass(slots=True, frozen=True)
-class ParsedSearchQuery:
-    """Structured form of a GitHub-issue-search style query string."""
-
-    keywords: tuple[str, ...]
-    is_pr: bool | None = None
-    state: str | None = None
-    merged: bool | None = None
-    label: str | None = None
-    author: str | None = None
-
-
-def parse_search_query(query: str) -> ParsedSearchQuery:
-    """Split a GitHub-search style string into keywords + structured filters.
-
-    Supported qualifiers: `is:pr` / `is:issue` / `is:open` / `is:closed` /
-    `is:merged`, `label:<name>`, `author:<login>`. Unrecognized `key:value`
-    qualifiers are dropped rather than fed to FTS5 (a bare `in:title` token
-    would otherwise be a syntax error). Everything else is a keyword.
-    """
-    keywords: list[str] = []
-    is_pr: bool | None = None
-    state: str | None = None
-    merged: bool | None = None
-    label: str | None = None
-    author: str | None = None
-    for token in query.split():
-        key, sep, value = token.partition(":")
-        if not sep or not value or " " in key:
-            keywords.append(token)
-            continue
-        key = key.lower()
-        if key == "is":
-            v = value.lower()
-            if v == "pr":
-                is_pr = True
-            elif v == "issue":
-                is_pr = False
-            elif v in ("open", "closed"):
-                state = v
-            elif v == "merged":
-                is_pr = True
-                merged = True
-        elif key == "label":
-            label = value.strip('"')
-        elif key == "author":
-            author = value.lstrip("@")
-        # Any other qualifier (in:, sort:, created:, …) is intentionally dropped.
-    return ParsedSearchQuery(
-        keywords=tuple(keywords),
-        is_pr=is_pr,
-        state=state,
-        merged=merged,
-        label=label,
-        author=author,
-    )
 
 
 def entry_state(entry: IssueIndexEntry) -> str:
@@ -192,6 +134,7 @@ class IssueIndexSync:
         self._settings = settings
         self._db = db
         self._github = github
+        self._forgejo_sweeps: dict[str, tuple[str | None, int, str]] = {}
         self._task: asyncio.Task[None] | None = None
         self._stop_event: asyncio.Event | None = None
 
@@ -263,20 +206,28 @@ class IssueIndexSync:
         ingested = 0
         exhausted = False
         last_seen = ""
-        for page in range(1, _MAX_PAGES_PER_TICK + 1):
-            batch = await self._github.list_issue_index_entries(repo, since=since, page=page, per_page=_PAGE_SIZE)
+        forgejo = self._settings.platform_for_repo(repo) == "forgejo"
+        page_size = 50 if forgejo else _PAGE_SIZE
+        since, first_page, started_at = self._forgejo_sweeps.get(repo, (since, 1, started_at))
+        for page in range(first_page, first_page + _MAX_PAGES_PER_TICK):
+            batch = await self._github.list_issue_index_entries(repo, since=since, page=page, per_page=page_size)
             for entry in batch:
                 self._db.upsert_issue_index(entry)
                 if entry.updated_at > last_seen:
                     last_seen = entry.updated_at
             ingested += len(batch)
-            if len(batch) < _PAGE_SIZE:
+            if len(batch) < page_size:
                 exhausted = True
                 break
         if exhausted:
             # Everything up to tick start is ingested; later updates are the
             # next tick's problem (or a webhook's).
             self._db.set_issue_index_watermark(repo, started_at)
+            self._forgejo_sweeps.pop(repo, None)
+        elif forgejo:
+            # ListIssues orders by creation, so advancing an updated-at
+            # watermark mid-sweep could skip older issues with new activity.
+            self._forgejo_sweeps[repo] = (since, first_page + _MAX_PAGES_PER_TICK, started_at)
         elif last_seen:
             # Page budget hit mid-backfill: advance the watermark only to the
             # newest updated_at actually ingested, so the next tick resumes there.

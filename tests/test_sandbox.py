@@ -920,6 +920,27 @@ def test_ensure_workspace_ignores_hooks_planted_in_the_pool(
     assert not loot.exists()
 
 
+def test_relative_workspace_root_can_stage_and_push(
+    tmp_path: Path, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    mgr = SandboxManager(Path("workspaces"))
+    ws = mgr.ensure_workspace(
+        repo="octo/widget",
+        number=1,
+        title="relative workspace",
+        clone_url=str(upstream_repo),
+        default_branch="main",
+        author_name="bot",
+        author_email="bot@example.test",
+    )
+    _git(["commit", "--allow-empty", "-m", "new commit"], cwd=ws.repo_dir)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ws.repo_dir, text=True).strip()
+    mgr.transport.push_branch(repo=ws.repo_full_name, repo_dir=ws.repo_dir, branch=ws.branch, expected_head=head)
+    pushed = subprocess.check_output(["git", "rev-parse", ws.branch], cwd=upstream_repo, text=True).strip()
+    assert pushed == head
+
+
 def test_push_uses_the_pool_config_not_the_checkout(tmp_path: Path, upstream_repo: Path) -> None:
     """A slot owns its checkout's config; the push must still go to the pool's origin, and carry the commits there."""
     from robomp.git_ops import push as git_push

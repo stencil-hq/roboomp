@@ -60,6 +60,9 @@ services:
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:?GITHUB_WEBHOOK_SECRET must be set in .env}
       ROBOMP_REPLAY_TOKEN: ${ROBOMP_REPLAY_TOKEN:-}
       ROBOMP_PUBLIC_URL: ${ROBOMP_PUBLIC_URL:-}
+      ROBOMP_FORGEJO_REPOS: ${ROBOMP_FORGEJO_REPOS:-}
+      ROBOMP_API_BASE: ${ROBOMP_API_BASE:-}
+      ROBOMP_GIT_HOST: ${ROBOMP_GIT_HOST:-}
 
       # --- model gateway / LLM provider keys (orchestrator only; consumed by
       # omp, never forwarded to gh-proxy) ---
@@ -130,12 +133,16 @@ services:
       # PAT: lives ONLY here. The orchestrator's compose block refuses to
       # let this var into its container.
       GITHUB_TOKEN: ${GITHUB_TOKEN:?GITHUB_TOKEN must be set in .env}
+      FORGEJO_TOKEN: ${FORGEJO_TOKEN:-}
       ROBOMP_WEBHOOK_TOKEN: ${ROBOMP_WEBHOOK_TOKEN:-}
       # Shared with the orchestrator: HMAC verification key.
       ROBOMP_GH_PROXY_HMAC_KEY: ${ROBOMP_GH_PROXY_HMAC_KEY:?ROBOMP_GH_PROXY_HMAC_KEY must be set in .env}
       # Optional: lets the console create / repair repository webhooks, only
       # ever pointing at <ROBOMP_PUBLIC_URL>/webhook/github.
       ROBOMP_PUBLIC_URL: ${ROBOMP_PUBLIC_URL:-}
+      ROBOMP_FORGEJO_REPOS: ${ROBOMP_FORGEJO_REPOS:-}
+      ROBOMP_API_BASE: ${ROBOMP_API_BASE:-}
+      ROBOMP_GIT_HOST: ${ROBOMP_GIT_HOST:-}
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
       # Slot users must match the orchestrator's (same entrypoint).
       ROBOMP_MAX_CONCURRENCY: ${ROBOMP_MAX_CONCURRENCY:-8}

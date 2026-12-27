@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
+from robomp.config import Settings
 from robomp.db import Database
 from robomp.github_client import IssueIndexEntry, IssueInfo
 from robomp.issue_index import IssueIndexSync, duplicate_candidates, ingest_webhook_payload, parse_search_query
@@ -70,6 +73,14 @@ def test_search_issue_index_ranks_partial_matches_instead_of_dropping_them(db: D
     db.upsert_issue_index(_entry(3, title="docs typo", body="readme"))
     found = db.search_issue_index("octo/widget", keywords=("wait", "hangs", "stalls"))
     assert [e.number for e in found] == [2, 1]
+
+
+def test_forgejo_index_matches_all_terms_across_title_and_body(db: Database) -> None:
+    db.upsert_issue_index(_entry(1, repo="Octo/Widget", title="Resize alert", body="Crashes on second launch"))
+    db.upsert_issue_index(_entry(2, title="Resize overlay", body="Other behavior"))
+    db.upsert_issue_index(_entry(3, title="Login crashes", body="Opening the account page"))
+    results = db.search_issue_index("OCTO/widget", keywords=("resize", "crashes"), match_all=True)
+    assert [item.number for item in results] == [1]
 
 
 def test_duplicate_candidates_rank_original_first_and_skip_self(db: Database) -> None:
@@ -200,6 +211,9 @@ class _SyncSettings:
     issue_index_sync_seconds = 900.0
     repo_allowlist = frozenset({"octo/widget"})
 
+    def platform_for_repo(self, repo: str) -> str:
+        return "github"
+
 
 async def test_sync_repo_backfills_pages_and_sets_watermark(db: Database, tmp_path: Path) -> None:
     full_page = [_entry(n, updated_at=f"2026-06-{n:02d}T00:00:00Z") for n in range(1, 101)]
@@ -220,3 +234,19 @@ async def test_sync_repo_backfills_pages_and_sets_watermark(db: Database, tmp_pa
     backend.pages = {1: []}
     await sync.sync_repo("octo/widget")
     assert backend.calls and backend.calls[0][0] is not None
+
+
+async def test_forgejo_sync_resumes_pages_before_advancing_watermark(
+    db: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("robomp.issue_index._MAX_PAGES_PER_TICK", 1)
+    settings.forge_platform = "forgejo"
+    backend = _FakeBackend({1: [_entry(n) for n in range(1, 51)], 2: [_entry(51, title="Older with a new edit")]})
+    sync = IssueIndexSync(settings=settings, db=db, github=backend)
+    assert await sync.sync_repo("octo/widget") == 50
+    assert db.issue_index_watermark("octo/widget") is None
+    assert await sync.sync_repo("octo/widget") == 1
+    assert db.issue_index_watermark("octo/widget") is not None
+    assert backend.calls == [(None, 1), (None, 2)]
+    results = db.search_issue_index("octo/widget", keywords=("older", "edit"), match_all=True)
+    assert [item.number for item in results] == [51]

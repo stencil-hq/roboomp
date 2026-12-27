@@ -1,9 +1,8 @@
 """gh-proxy FastAPI app: HMAC-gated GitHub REST + git proxy.
 
 Robomp calls every endpoint with HMAC headers (see `robomp.proxy_hmac`).
-Authenticated requests dispatch to a single `GitHubClient` instance holding
-the PAT, or to `robomp.git_ops` for git transport. The PAT never leaves
-this process.
+Authenticated requests dispatch to the configured forge client or to
+`robomp.git_ops` for git transport. Forge tokens stay in this process.
 
 Endpoint payloads are deliberately typed (no generic GitHub passthrough):
 each one names exactly one operation robomp performs.
@@ -280,7 +279,7 @@ _ORIGIN_READ_TIMEOUT_SECONDS = 5.0
 
 _REMOTE_HELPER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*::")
 _FORBIDDEN_URL_BYTES_RE = re.compile(r"[\x00-\x1f\x7f]|%(?:00|0a|0d)", re.IGNORECASE)
-_GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]+$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9._-]+$")
 
 
 @dataclass(slots=True, frozen=True)
@@ -288,10 +287,11 @@ class _RemoteAuth:
     url: str
     token: str | None
     auth_url: str | None
+    auth_username: str | None = None
 
 
 def _validate_repo_name(repo: str) -> None:
-    if not _GITHUB_REPO_RE.fullmatch(repo) or "/.." in repo or "../" in repo:
+    if not _REPO_RE.fullmatch(repo) or "/.." in repo or "../" in repo:
         raise HTTPException(400, f"invalid repo {repo!r}")
 
 
@@ -421,56 +421,36 @@ def _remote_auth_for_url(
     return _RemoteAuth(url=raw, token=None, auth_url=None)
 
 
-def _clone_remote_auth(
-    clone_url: str,
-    expected_repo: str,
-    token: str,
-    forge_web_url: str = "https://github.com",
-) -> _RemoteAuth:
-    try:
-        return _remote_auth_for_url(clone_url, expected_repo, token, forge_web_url)
-    except HTTPException:
-        log.warning(
-            "gh-proxy: refusing clone — clone_url is not permitted",
-            extra={"expected_repo": expected_repo},
-        )
-        raise
-
-
-def _origin_remote_auth(
-    pool_dir: Path,
-    expected_repo: str,
-    token: str,
-    *,
-    push: bool = False,
-    forge_web_url: str = "https://github.com",
-) -> _RemoteAuth:
-    url = _read_single_remote_url(pool_dir, expected_repo, push=push)
-    try:
-        return _remote_auth_for_url(url, expected_repo, token, forge_web_url)
-    except HTTPException:
-        log.warning(
-            "gh-proxy: refusing git op — origin url is not permitted",
-            extra={"expected_repo": expected_repo, "push": push},
-        )
-        raise
-
-
 def create_proxy_app(settings: Settings) -> FastAPI:
     """Build the gh-proxy FastAPI app bound to `settings`."""
 
     # Fail fast on an unusable forge URL rather than on the first git op.
+    settings.validate_mixed_forge()
     _forge_origin(settings.forge_web_url)
-    forge_web_url = settings.forge_web_url
+    forgejo_token = settings.forgejo_token
+    if settings.forgejo_repos:
+        if forgejo_token is None or not forgejo_token.get_secret_value():
+            raise ValueError("ROBOMP_FORGEJO_REPOS requires FORGEJO_TOKEN on gh-proxy")
+        assert settings.forgejo_web_url is not None
+        _forge_origin(settings.forgejo_web_url)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        secret = settings.github_webhook_secret.get_secret_value() or None
         app.state.github = GitHubClient(
             _resolve_token(settings),
             base_url=settings.forge_api_url,
             platform=settings.forge_platform,
-            webhook_secret=settings.github_webhook_secret.get_secret_value() or None,
+            webhook_secret=secret,
         )
+        if settings.forgejo_repos:
+            assert forgejo_token is not None and settings.forgejo_api_url is not None
+            app.state.forgejo = GitHubClient(
+                forgejo_token.get_secret_value(),
+                base_url=settings.forgejo_api_url,
+                platform="forgejo",
+                webhook_secret=secret,
+            )
         app.state.hooks = (
             GitHubClient(
                 settings.webhook_token.get_secret_value(),
@@ -484,6 +464,33 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         yield
 
     app = FastAPI(title="roboomp-gh-proxy", version=__version__, lifespan=lifespan, openapi_url=None)
+
+    def _github_for_repo(request: Request, repo: str) -> GitHubClient:
+        _validate_repo_name(repo)
+        _enforce_repo_allowlist(settings, repo)
+        if settings.platform_for_repo(repo) != settings.forge_platform:
+            return request.app.state.forgejo
+        return request.app.state.github
+
+    def _git_remote_auth(url: str, repo: str) -> _RemoteAuth:
+        platform = settings.platform_for_repo(repo)
+        token = (
+            forgejo_token.get_secret_value()
+            if forgejo_token is not None and platform != settings.forge_platform
+            else _resolve_token(settings)
+        )
+        remote = _remote_auth_for_url(url, repo, token, settings.web_url_for_repo(repo))
+        if settings.forgejo_repos and remote.auth_url is None:
+            raise HTTPException(400, "remote URL must match the configured forge in a mixed deployment")
+        return _RemoteAuth(remote.url, remote.token, remote.auth_url, "git" if platform == "forgejo" else None)
+
+    def _origin_remote_auth(pool_dir: Path, repo: str, *, push: bool = False) -> _RemoteAuth:
+        url = _read_single_remote_url(pool_dir, repo, push=push)
+        try:
+            return _git_remote_auth(url, repo)
+        except HTTPException:
+            log.warning("gh-proxy: refusing git op: origin URL is not permitted", extra={"repo": repo, "push": push})
+            raise
 
     def _request_target(request: Request) -> str:
         """Canonical signing target: `path` plus raw query string if any.
@@ -562,9 +569,9 @@ def create_proxy_app(settings: Settings) -> FastAPI:
 
     # ---- reads ----
     @app.get("/gh/v1/authenticated_login")
-    async def authenticated_login(request: Request) -> dict[str, str]:
+    async def authenticated_login(request: Request, repo: str | None = None) -> dict[str, str]:
         await _authenticate(request)
-        github: GitHubClient = request.app.state.github
+        github = request.app.state.github if repo is None else _github_for_repo(request, repo)
         try:
             login = await github.get_authenticated_login()
         except GitHubError as exc:
@@ -574,7 +581,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
     @app.get("/gh/v1/repo")
     async def get_repo(request: Request, repo: str) -> JSONResponse:
         await _authenticate(request)
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             info = await github.get_repo(repo)
         except GitHubError as exc:
@@ -585,7 +592,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
     async def get_repo_prompt_fragments(request: Request, repo: str) -> JSONResponse:
         await _authenticate(request)
         _validate_repo_name(repo)
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             fragments = await github.get_repo_prompt_fragments(repo)
         except GitHubError as exc:
@@ -596,7 +603,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
     async def get_repo_build_config(request: Request, repo: str) -> JSONResponse:
         await _authenticate(request)
         _validate_repo_name(repo)
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             text = await github.get_repo_build_config(repo)
         except GitHubError as exc:
@@ -607,7 +614,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
     async def list_workflow_runs(request: Request, repo: str, head_sha: str) -> JSONResponse:
         await _authenticate(request)
         _validate_repo_name(repo)
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             items = await github.list_workflow_runs(repo, head_sha=head_sha)
         except GitHubError as exc:
@@ -618,7 +625,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
     async def list_workflow_jobs(request: Request, repo: str, run_id: int) -> JSONResponse:
         await _authenticate(request)
         _validate_repo_name(repo)
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             items = await github.list_workflow_jobs(repo, run_id)
         except GitHubError as exc:
@@ -629,7 +636,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
     async def get_job_log_tail(request: Request, repo: str, job_id: int, tail: int = 200) -> JSONResponse:
         await _authenticate(request)
         _validate_repo_name(repo)
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             text = await github.get_job_log_tail(repo, job_id, tail_lines=max(1, min(tail, 1000)))
         except GitHubError as exc:
@@ -640,7 +647,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
     async def get_tag_ref(request: Request, repo: str, tag: str) -> JSONResponse:
         await _authenticate(request)
         _validate_repo_name(repo)
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             sha = await github.get_tag_sha(repo, tag)
         except GitHubError as exc:
@@ -651,7 +658,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
     async def get_release_by_tag(request: Request, repo: str, tag: str) -> JSONResponse:
         await _authenticate(request)
         _validate_repo_name(repo)
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             release = await github.get_release_by_tag(repo, tag)
         except GitHubError as exc:
@@ -661,7 +668,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
     @app.get("/gh/v1/issue")
     async def get_issue(request: Request, repo: str, number: int) -> JSONResponse:
         await _authenticate(request)
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             info = await github.get_issue(repo, number)
         except GitHubError as exc:
@@ -671,7 +678,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
     @app.get("/gh/v1/closing_prs")
     async def list_closing_prs(request: Request, repo: str, number: int) -> JSONResponse:
         await _authenticate(request)
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             prs = await github.list_closing_pull_requests(repo, number)
         except GitHubError as exc:
@@ -681,7 +688,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
     @app.get("/gh/v1/pull_request")
     async def get_pull_request(request: Request, repo: str, number: int) -> JSONResponse:
         await _authenticate(request)
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             info = await github.get_pull_request(repo, number)
         except GitHubError as exc:
@@ -691,7 +698,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
     @app.get("/gh/v1/open_pull_requests")
     async def list_open_pull_requests(request: Request, repo: str) -> JSONResponse:
         await _authenticate(request)
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             prs = await github.list_open_pull_requests(repo)
         except GitHubError as exc:
@@ -701,7 +708,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
     @app.get("/gh/v1/pr_files")
     async def list_pr_files(request: Request, repo: str, pr_number: int) -> JSONResponse:
         await _authenticate(request)
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             items = await github.list_pr_files(repo, pr_number)
         except GitHubError as exc:
@@ -711,7 +718,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
     @app.get("/gh/v1/search_issues")
     async def search_issues(request: Request, repo: str, q: str, limit: int = 10) -> JSONResponse:
         await _authenticate(request)
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             items = await github.search_issues(repo, q, limit=limit)
         except GitHubError as exc:
@@ -730,7 +737,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         await _authenticate(request)
         if state not in ("open", "closed", "all"):
             raise HTTPException(400, "invalid 'state'")
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             items = await github.list_issue_index_entries(repo, state=state, since=since, page=page, per_page=per_page)
         except GitHubError as exc:
@@ -740,7 +747,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
     @app.get("/gh/v1/comments")
     async def list_comments(request: Request, repo: str, number: int) -> JSONResponse:
         await _authenticate(request)
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             items = await github.list_comments(repo, number)
         except GitHubError as exc:
@@ -750,7 +757,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
     @app.get("/gh/v1/review_comments")
     async def list_review_comments(request: Request, repo: str, pr_number: int) -> JSONResponse:
         await _authenticate(request)
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             items = await github.list_review_comments(repo, pr_number)
         except GitHubError as exc:
@@ -760,7 +767,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
     @app.get("/gh/v1/pr_reviews")
     async def list_pr_reviews(request: Request, repo: str, pr_number: int) -> JSONResponse:
         await _authenticate(request)
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             items = await github.list_pr_reviews(repo, pr_number)
         except GitHubError as exc:
@@ -772,7 +779,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
     async def get_repo_access(request: Request, repo: str) -> JSONResponse:
         await _authenticate(request)
         _validate_repo_name(repo)
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             info = await github.get_repo_access(repo)
         except GitHubError as exc:
@@ -791,15 +798,17 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         configured = _public_webhook_url(settings)
         if configured is None:
             return JSONResponse({"items": []})
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             hooks = await github.list_hooks(repo)
         except GitHubError as exc:
             return _gh_error_response(exc)
         return JSONResponse({"items": [_serialize(hook) for hook in hooks if hook.url == configured]})
 
-    def _delivery_client(request: Request, url: str) -> GitHubClient:
-        """Client for robomp's own webhook, or the refusal: no access, or someone else's hook."""
+    def _delivery_client(request: Request, repo: str, url: str) -> GitHubClient:
+        """Use the dedicated credential only for the default forge's own robomp webhook."""
+        if settings.platform_for_repo(repo) != "github":
+            raise HTTPException(status.HTTP_501_NOT_IMPLEMENTED, "Forgejo webhook redelivery is not supported")
         client: GitHubClient | None = request.app.state.hooks
         if client is None:
             raise HTTPException(status.HTTP_501_NOT_IMPLEMENTED, "gh-proxy has no ROBOMP_WEBHOOK_TOKEN")
@@ -815,7 +824,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         _validate_repo_name(repo)
         _enforce_repo_allowlist(settings, repo)
         try:
-            page = await _delivery_client(request, url).list_hook_deliveries(repo, url=url, cursor=cursor)
+            page = await _delivery_client(request, repo, url).list_hook_deliveries(repo, url=url, cursor=cursor)
         except GitHubError as exc:
             return _gh_error_response(exc)
         return JSONResponse({"items": [_serialize(item) for item in page.items], "next_cursor": page.next_cursor})
@@ -829,7 +838,12 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         except GitHubError as exc:
             return _gh_error_response(exc)
         allowlist = settings.repo_allowlist
-        visible = [inv for inv in invitations if not allowlist or inv.repo.lower() in allowlist]
+        visible = [
+            inv
+            for inv in invitations
+            if (not allowlist or inv.repo.lower() in allowlist)
+            and settings.platform_for_repo(inv.repo) == settings.forge_platform
+        ]
         return JSONResponse({"items": [_serialize(inv) for inv in visible]})
 
     # ---- writes ----
@@ -846,6 +860,40 @@ def create_proxy_app(settings: Settings) -> FastAPI:
             _enforce_repo_allowlist(settings, body_repo)
         return data
 
+    @app.get("/gh/v1/issue_comment")
+    async def get_issue_comment(request: Request, repo: str, comment_id: int) -> JSONResponse:
+        await _authenticate(request)
+        github = _github_for_repo(request, repo)
+        try:
+            item = await github.get_issue_comment(repo, comment_id)
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        return JSONResponse(_serialize(item))
+
+    @app.post("/gh/v1/review_feedback")
+    async def get_review_feedback(request: Request) -> JSONResponse:
+        data = await _json_body(request)
+        repo = _require_str(data.get("repo"), "repo")
+        pr_number = _require_int(data.get("pr_number"), "pr_number")
+        review_id = data.get("review_id")
+        if review_id is not None:
+            review_id = _require_int(review_id, "review_id")
+        comment_id = data.get("comment_id")
+        if comment_id is not None:
+            comment_id = _require_int(comment_id, "comment_id")
+        author = _require_str(data.get("author"), "author")
+        body = data.get("body")
+        if not isinstance(body, str):
+            raise HTTPException(400, "missing/invalid 'body'")
+        github = _github_for_repo(request, repo)
+        try:
+            item = await github.get_review_feedback(
+                repo, pr_number, review_id=review_id, author=author, body=body, comment_id=comment_id
+            )
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        return JSONResponse(_serialize(item))
+
     @app.post("/gh/v1/ensure_webhook")
     async def ensure_webhook(request: Request) -> JSONResponse:
         """Create / repair robomp's webhook, only ever pointing at the proxy's own configured URL."""
@@ -861,7 +909,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
             )
         if url != configured:
             raise HTTPException(status.HTTP_403_FORBIDDEN, f"webhook url must be {configured}")
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             hook = await github.ensure_webhook(repo, url=configured)
         except GitHubError as exc:
@@ -879,7 +927,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         if not isinstance(delivery_id, int):
             raise HTTPException(400, "delivery_id must be an integer")
         try:
-            await _delivery_client(request, url).redeliver_hook(repo, url=url, delivery_id=delivery_id)
+            await _delivery_client(request, repo, url).redeliver_hook(repo, url=url, delivery_id=delivery_id)
         except GitHubError as exc:
             return _gh_error_response(exc)
         return JSONResponse({"resent": delivery_id})
@@ -890,7 +938,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         data = await _json_body(request)
         repo = _require_str(data.get("repo"), "repo")
         _validate_repo_name(repo)
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             accepted = await github.accept_invitation_for_repo(repo)
         except GitHubError as exc:
@@ -901,7 +949,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
     async def list_repo_labels(request: Request) -> JSONResponse:
         data = await _json_body(request)
         repo = _require_str(data.get("repo"), "repo")
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             items = await github.list_repo_labels(repo)
         except GitHubError as exc:
@@ -917,7 +965,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         description = data.get("description") or ""
         if not isinstance(description, str):
             raise HTTPException(400, "description must be a string")
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             result = await github.ensure_repo_label(repo, name=name, color=color, description=description)
         except GitHubError as exc:
@@ -930,7 +978,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         repo = _require_str(data.get("repo"), "repo")
         number = _require_int(data.get("number"), "number")
         body = _require_str(data.get("body"), "body")
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             info = await github.post_comment(repo, number, body)
         except GitHubError as exc:
@@ -944,7 +992,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         _validate_repo_name(repo)
         name = _require_image_name(data.get("name"))
         content = _require_base64(data.get("content_b64"), "content_b64")
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             url = await github.upload_image(repo, name=name, content=content)
         except GitHubError as exc:
@@ -961,7 +1009,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         body = _require_str(data.get("body"), "body")
         draft = bool(data.get("draft", False))
         mcm = bool(data.get("maintainer_can_modify", True))
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             pr = await github.open_pull_request(
                 repo=repo,
@@ -983,7 +1031,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         pr_number = _require_int(data.get("pr_number"), "pr_number")
         reviewers = _optional_str_list(data.get("reviewers"), "reviewers")
         team_reviewers = _optional_str_list(data.get("team_reviewers"), "team_reviewers")
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             await github.request_reviewers(
                 repo=repo,
@@ -1001,7 +1049,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         repo = _require_str(data.get("repo"), "repo")
         number = _require_int(data.get("number"), "number")
         labels = _optional_str_list(data.get("labels"), "labels") or []
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             applied = await github.add_issue_labels(repo, number, labels)
         except GitHubError as exc:
@@ -1014,7 +1062,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         repo = _require_str(data.get("repo"), "repo")
         number = _require_int(data.get("number"), "number")
         label = _require_str(data.get("label"), "label")
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             await github.remove_issue_label(repo, number, label)
         except GitHubError as exc:
@@ -1031,7 +1079,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         comments = _require_review_comments(data.get("comments"))
         commit_id_raw = data.get("commit_id")
         commit_id = commit_id_raw if isinstance(commit_id_raw, str) and commit_id_raw else None
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             review = await github.submit_pr_review(
                 repo=repo,
@@ -1051,7 +1099,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         repo = _require_str(data.get("repo"), "repo")
         number = _require_int(data.get("number"), "number")
         assignees = _optional_str_list(data.get("assignees"), "assignees") or []
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             await github.add_assignees(repo, number, assignees)
         except GitHubError as exc:
@@ -1061,7 +1109,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
     @app.get("/gh/v1/comment_reactions")
     async def list_comment_reactions(request: Request, repo: str, comment_id: int) -> JSONResponse:
         await _authenticate(request)
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             reactions = await github.list_comment_reactions(repo, comment_id)
         except GitHubError as exc:
@@ -1079,7 +1127,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         content = data.get("content")
         if content not in REACTION_CONTENTS:
             raise HTTPException(400, "missing/invalid 'content'")
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             await github.add_reaction(repo, subject=subject, subject_id=subject_id, content=content)
         except GitHubError as exc:
@@ -1093,7 +1141,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         number = _require_int(data.get("number"), "number")
         reason_raw = data.get("reason")
         reason = reason_raw if isinstance(reason_raw, str) and reason_raw else "completed"
-        github: GitHubClient = request.app.state.github
+        github = _github_for_repo(request, repo)
         try:
             await github.close_issue(repo, number, reason=reason)
         except GitHubError as exc:
@@ -1127,8 +1175,12 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         repo = _require_str(data.get("repo"), "repo")
         clone_url = _require_str(data.get("clone_url"), "clone_url")
         default_branch = _require_str(data.get("default_branch"), "default_branch")
-        remote = _clone_remote_auth(clone_url, repo, _resolve_token(settings), forge_web_url)
         target = _pool_dir(settings, repo)
+        try:
+            remote = _git_remote_auth(clone_url, repo)
+        except HTTPException:
+            log.warning("gh-proxy: refusing clone: clone URL is not permitted", extra={"repo": repo})
+            raise
         try:
             await _run_git_op(
                 git_clone,
@@ -1139,6 +1191,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
                 default_branch=default_branch,
                 token=remote.token,
                 auth_url=remote.auth_url,
+                git_auth_username=remote.auth_username,
             )
         except GitCommandError as exc:
             return _git_error_response(exc)
@@ -1149,9 +1202,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         data = await _json_body(request)
         repo = _require_str(data.get("repo"), "repo")
         target = _pool_dir(settings, repo)
-        remote = await asyncio.to_thread(
-            _origin_remote_auth, target, repo, _resolve_token(settings), forge_web_url=forge_web_url
-        )
+        remote = await asyncio.to_thread(_origin_remote_auth, target, repo)
         try:
             await _run_git_op(
                 git_fetch_prune,
@@ -1159,6 +1210,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
                 token=remote.token,
                 remote_url=remote.url,
                 auth_url=remote.auth_url,
+                git_auth_username=remote.auth_username,
             )
         except GitCommandError as exc:
             return _git_error_response(exc)
@@ -1170,9 +1222,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         repo = _require_str(data.get("repo"), "repo")
         ref = _require_fetch_ref(data.get("ref"))
         target = _pool_dir(settings, repo)
-        remote = await asyncio.to_thread(
-            _origin_remote_auth, target, repo, _resolve_token(settings), forge_web_url=forge_web_url
-        )
+        remote = await asyncio.to_thread(_origin_remote_auth, target, repo)
         # fetch_ref is intentionally best-effort; never surfaces a 5xx.
         await _run_git_op(
             git_fetch_ref,
@@ -1181,6 +1231,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
             token=remote.token,
             remote_url=remote.url,
             auth_url=remote.auth_url,
+            git_auth_username=remote.auth_username,
         )
         return JSONResponse({"pool_dir": str(target)})
 
@@ -1199,9 +1250,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         if not isinstance(same_repo, bool):
             raise HTTPException(400, "invalid 'same_repo'")
         target = _pool_dir(settings, repo)
-        remote = await asyncio.to_thread(
-            _origin_remote_auth, target, repo, _resolve_token(settings), forge_web_url=forge_web_url
-        )
+        remote = await asyncio.to_thread(_origin_remote_auth, target, repo)
         try:
             await _run_git_op(
                 git_fetch_pr_head,
@@ -1213,6 +1262,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
                 token=remote.token,
                 remote_url=remote.url,
                 auth_url=remote.auth_url,
+                git_auth_username=remote.auth_username,
             )
         except GitCommandError as exc:
             return _git_error_response(exc)
@@ -1232,14 +1282,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         staged = StagedPush(head=head, lease="" if lease == "" else _require_commit(lease, "lease"))
         pool_dir = _pool_dir(settings, repo)
         _require_bot_branch(settings, repo, branch)
-        remote = await asyncio.to_thread(
-            _origin_remote_auth,
-            pool_dir,
-            repo,
-            _resolve_token(settings),
-            push=True,
-            forge_web_url=forge_web_url,
-        )
+        remote = await asyncio.to_thread(_origin_remote_auth, pool_dir, repo, push=True)
         try:
             await _run_git_op(
                 push_staged,
@@ -1249,6 +1292,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
                 token=remote.token,
                 remote_url=remote.url,
                 auth_url=remote.auth_url,
+                git_auth_username=remote.auth_username,
             )
         except GitCommandError as exc:
             return _git_error_response(exc)
@@ -1264,14 +1308,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         head = _require_commit(data.get("head"), "head")
         _require_releases_enabled(settings, repo)
         pool_dir = _pool_dir(settings, repo)
-        remote = await asyncio.to_thread(
-            _origin_remote_auth,
-            pool_dir,
-            repo,
-            _resolve_token(settings),
-            push=True,
-            forge_web_url=forge_web_url,
-        )
+        remote = await asyncio.to_thread(_origin_remote_auth, pool_dir, repo, push=True)
         try:
             await _run_git_op(
                 push_release_staged,
@@ -1282,6 +1319,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
                 token=remote.token,
                 remote_url=remote.url,
                 auth_url=remote.auth_url,
+                git_auth_username=remote.auth_username,
             )
         except GitCommandError as exc:
             return _git_error_response(exc, client_error=True)

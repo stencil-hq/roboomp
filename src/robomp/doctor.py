@@ -320,19 +320,21 @@ async def _check_forge(settings: Settings, github: GitHubBackend | None) -> list
         except (SystemExit, Exception) as exc:
             return [CheckResult("forge", "error", f"cannot build forge client: {exc}")]
     checks: list[CheckResult] = []
-    try:
-        login = await github.get_authenticated_login()
-    except Exception as exc:
-        checks.append(CheckResult("forge:auth", "error", f"authenticated user lookup failed: {exc}"))
-    else:
-        if _same_login(login, settings.bot_login):
-            checks.append(CheckResult("forge:auth", "ok", f"authenticated as {login}"))
+    forge_auth: list[tuple[str, str | None]] = [("forge:auth", None)]
+    if settings.forgejo_repos:
+        forge_auth.append(("forge:forgejo-auth", min(settings.forgejo_repos)))
+    for check, repo in forge_auth:
+        try:
+            login = await (github.get_authenticated_login() if repo is None else github.get_authenticated_login(repo))
+        except Exception as exc:
+            checks.append(CheckResult(check, "error", f"authenticated user lookup failed: {exc}"))
         else:
-            checks.append(
-                CheckResult(
-                    "forge:auth", "warn", f"authenticated as {login!r}, but bot_login is {settings.bot_login!r}"
+            if _same_login(login, settings.bot_login):
+                checks.append(CheckResult(check, "ok", f"authenticated as {login}"))
+            else:
+                checks.append(
+                    CheckResult(check, "warn", f"authenticated as {login!r}, but bot_login is {settings.bot_login!r}")
                 )
-            )
     for repo in sorted(settings.repo_allowlist):
         try:
             profile = settings.for_repo(repo)

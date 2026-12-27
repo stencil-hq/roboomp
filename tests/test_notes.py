@@ -334,6 +334,7 @@ def test_worker_kickoff_injects_notes_for_pr_review_and_triage(tmp_path: Path, d
             ROBOMP_SQLITE_PATH=str(db.path),
             ROBOMP_LOG_DIR=str(tmp_path / "logs"),
             GITHUB_TOKEN="",
+            FORGEJO_TOKEN="",
         )
         inputs = worker.TaskInputs(
             settings=cfg,

@@ -419,9 +419,30 @@ def test_pr_review_comment_staging_round_trip(db: Database) -> None:
     assert rows[0].start_side == "RIGHT"
     assert rows[1].side == "RIGHT"
 
-    assert db.clear_staged_review_comments("octo/widget#9") == 2
-    assert db.list_staged_review_comments("octo/widget#9") == []
+    untouched = db.stage_review_comment(issue_key="octo/widget#9", path="new.py", line=1, body="later draft")
+    assert db.clear_staged_review_comments(rows) == 2
+    assert db.list_staged_review_comments("octo/widget#9") == [untouched]
     assert len(db.list_staged_review_comments("octo/widget#10")) == 1
+
+
+@pytest.mark.parametrize("mapping", ["missing", "different", "duplicate", "repaired"])
+def test_legacy_draft_requires_existing_unambiguous_mapping(db: Database, mapping: str) -> None:
+    origin = "octo/widget#8"
+    target = "octo/widget#9"
+    if mapping != "missing":
+        old_pr = 9 if mapping == "duplicate" else 10 if mapping == "different" else None
+        db.upsert_issue(key=origin, repo="octo/widget", number=8, state="opened", pr_number=old_pr)
+    old = db.stage_review_comment(issue_key=origin, path="old.py", line=1, body="legacy draft")
+    current = db.stage_review_comment(issue_key=target, path="new.py", line=1, body="canonical draft")
+    if mapping == "duplicate":
+        db.upsert_issue(key="Octo/Widget#7", repo="Octo/Widget", number=7, state="opened", pr_number=9)
+    elif mapping == "repaired":
+        db.set_issue_pr(origin, 9)
+
+    notes = db.list_staged_review_comments(target, legacy_issue_key=origin)
+    assert notes == [current]
+    assert db.clear_staged_review_comments(notes) == 1
+    assert db.list_staged_review_comments(origin) == [old]
 
 
 def test_classification_roundtrip(db: Database) -> None:

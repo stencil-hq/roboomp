@@ -141,7 +141,7 @@ def workspace_key(repo: str, number: int | str) -> str:
 
 def pool_path(workspace_root: Path, repo: str) -> Path:
     """Where `repo`'s shared clone lives."""
-    return workspace_root / "_pool" / repo.replace("/", "__")
+    return workspace_root.absolute() / "_pool" / repo.replace("/", "__")
 
 
 def _safe_directory_env(repo_dir: Path) -> dict[str, str]:
@@ -289,22 +289,47 @@ class LocalGitTransport:
     transport should be used instead).
     """
 
-    __slots__ = ("_token",)
+    __slots__ = ("_token", "_web_url", "_git_auth_username")
 
-    def __init__(self, token: str | None) -> None:
+    def __init__(self, token: str | None, *, web_url: str | None = None, platform: str = "github") -> None:
         self._token = token
+        self._web_url = web_url
+        self._git_auth_username = "git" if platform == "forgejo" else None
+
+    def _remote(self, repo: str) -> str | None:
+        return f"{self._web_url}/{repo}.git" if self._web_url else None
 
     def clone_pool(self, *, repo: str, clone_url: str, default_branch: str, target: Path) -> None:
-        del repo  # unused; URL identifies the remote
-        git_clone(target, clone_url=clone_url, default_branch=default_branch, token=self._token)
+        remote = self._remote(repo)
+        git_clone(
+            target,
+            clone_url=remote or clone_url,
+            default_branch=default_branch,
+            token=self._token,
+            auth_url=remote,
+            git_auth_username=self._git_auth_username,
+        )
 
     def fetch_pool(self, *, repo: str, pool_dir: Path) -> None:
-        del repo
-        git_fetch_prune(pool_dir, token=self._token)
+        remote = self._remote(repo)
+        git_fetch_prune(
+            pool_dir,
+            token=self._token,
+            remote_url=remote,
+            auth_url=remote,
+            git_auth_username=self._git_auth_username,
+        )
 
     def fetch_base_ref(self, *, repo: str, pool_dir: Path, ref: str) -> None:
-        del repo
-        git_fetch_ref(pool_dir, ref, token=self._token)
+        remote = self._remote(repo)
+        git_fetch_ref(
+            pool_dir,
+            ref,
+            token=self._token,
+            remote_url=remote,
+            auth_url=remote,
+            git_auth_username=self._git_auth_username,
+        )
 
     def fetch_pr_head(
         self,
@@ -316,9 +341,17 @@ class LocalGitTransport:
         head_sha: str | None = None,
         same_repo: bool = False,
     ) -> None:
-        del repo
+        remote = self._remote(repo)
         git_fetch_pr_head(
-            pool_dir, pr_number, token=self._token, head_ref=head_ref, head_sha=head_sha, same_repo=same_repo
+            pool_dir,
+            pr_number,
+            token=self._token,
+            head_ref=head_ref,
+            head_sha=head_sha,
+            same_repo=same_repo,
+            remote_url=remote,
+            auth_url=remote,
+            git_auth_username=self._git_auth_username,
         )
 
     def push_branch(
@@ -330,12 +363,16 @@ class LocalGitTransport:
         expected_head: str,
         slot_uid: int | None = None,
     ) -> PushResult:
+        remote = self._remote(repo)
         return git_push(
             repo_dir,
             pool_dir=pool_path(repo_dir.parent.parent, repo),
             branch=branch,
             expected_head=expected_head,
             token=self._token,
+            remote_url=remote,
+            auth_url=remote,
+            git_auth_username=self._git_auth_username,
             slot_uid=slot_uid,
         )
 
@@ -349,6 +386,7 @@ class LocalGitTransport:
         expected_head: str,
         slot_uid: int | None = None,
     ) -> PushResult:
+        remote = self._remote(repo)
         return git_push_release(
             repo_dir,
             pool_dir=pool_path(repo_dir.parent.parent, repo),
@@ -356,6 +394,9 @@ class LocalGitTransport:
             tag=tag,
             expected_head=expected_head,
             token=self._token,
+            remote_url=remote,
+            auth_url=remote,
+            git_auth_username=self._git_auth_username,
             slot_uid=slot_uid,
         )
 
@@ -886,14 +927,14 @@ class SandboxManager:
         profile_resolver: Callable[[str], RepoProfile] | None = None,
         slot_group: str = "omp",
     ) -> None:
-        self.root = root
-        self.pool = root / "_pool"
+        self.root = root.absolute()
+        self.pool = self.root / "_pool"
         self.transport: GitTransport = transport or LocalGitTransport(token=None)
         self.artifact_cache = artifact_cache
         self._profile_resolver = profile_resolver
         self._slot_group = slot_group
         self._default_profile = RepoProfile()
-        root.mkdir(parents=True, exist_ok=True)
+        self.root.mkdir(parents=True, exist_ok=True)
         self.pool.mkdir(parents=True, exist_ok=True)
         self._repo_locks: dict[str, threading.RLock] = {}
         self._repo_locks_guard = threading.Lock()
@@ -941,8 +982,8 @@ class SandboxManager:
     ) -> Path:
         """Create or refresh the shared clone for `repo`.
 
-        `clone_url` MUST be a plain `https://github.com/<owner>/<repo>.git`
-        (no embedded credentials). Auth is supplied per-call by the transport.
+        The transport supplies credentials for the forge's clone URL. Keep
+        embedded credentials out of `clone_url`.
         """
         target = self.pool_path(repo)
         # Also locked for callers of their own: a fetch overwrites the pool's

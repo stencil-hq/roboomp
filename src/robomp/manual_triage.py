@@ -8,12 +8,15 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from robomp.db import INACTIVE_EVENT_STATES, Database, EventRow, issue_key
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import IssueIndexEntry, IssueInfo, RepoInfo
+
+if TYPE_CHECKING:
+    from robomp.config import Settings
 
 _ISSUE_REF = re.compile(r"^(?P<owner>[^/\s]+)/(?P<repo>[^#\s]+)#(?P<number>\d+)$")
 _ISSUE_PATH = r"(?P<owner>[^/\s]+)/(?P<repo>[^/\s]+)/issues/(?P<number>\d+)(?:[/?#].*)?$"
@@ -64,16 +67,30 @@ class ManualTriageTimeout(TimeoutError):
         super().__init__(f"{delivery_id} did not reach a terminal state within {timeout_seconds:g}s (state={state})")
 
 
-def parse_issue_ref(ref: str, *, web_url: str = "https://github.com") -> tuple[str, int]:
-    """Parse `owner/repo#NN` or a forge issue url into `("owner/repo", NN)`."""
+def parse_issue_ref(
+    ref: str, *, web_url: str = "https://github.com", settings: Settings | None = None
+) -> tuple[str, int]:
+    """Parse `owner/repo#NN` or an issue URL on the repo's configured forge."""
     cleaned = ref.strip()
-    match = _ISSUE_REF.match(cleaned) or _ISSUE_URL.match(cleaned)
+    match = _ISSUE_REF.match(cleaned)
+    if match is None and settings is not None and settings.forgejo_repos:
+        for root in (settings.forge_web_url, settings.forgejo_web_url):
+            pattern = _forge_issue_url(root) if root else None
+            candidate = pattern.match(cleaned) if pattern is not None else None
+            if candidate is not None:
+                repo = f"{candidate.group('owner')}/{candidate.group('repo')}"
+                if settings.web_url_for_repo(repo) == root:
+                    match = candidate
+                    break
+    elif match is None:
+        if settings is None:
+            match = _ISSUE_URL.match(cleaned)
+        forge = _forge_issue_url(settings.forge_web_url if settings is not None else web_url)
+        if match is None and forge is not None:
+            match = forge.match(cleaned)
     if match is None:
-        forge = _forge_issue_url(web_url)
-        match = forge.match(cleaned) if forge is not None else None
-    if match is None:
-        base = web_url.strip().rstrip("/")
-        raise InvalidIssueRef(f"expected owner/repo#NN or {base}/owner/repo/issues/NN, got {ref!r}")
+        base = (settings.forge_web_url if settings is not None else web_url).strip().rstrip("/")
+        raise InvalidIssueRef(f"expected owner/repo#NN or an issue URL on the configured forge ({base}), got {ref!r}")
     return f"{match.group('owner')}/{match.group('repo')}", int(match.group("number"))
 
 
@@ -116,7 +133,9 @@ async def build_issues_opened_payload(github: GitHubBackend, repo_full: str, num
     return issues_opened_payload(issue, await github.get_repo(repo_full))
 
 
-async def enqueue_manual_triage(*, db: Database, github: GitHubBackend, repo_full: str, number: int) -> str:
+async def enqueue_manual_triage(
+    *, db: Database, github: GitHubBackend, repo_full: str, number: int, platform: str | None = None
+) -> str:
     """Fetch the issue from GitHub and queue it for the worker pool.
 
     Returns the delivery_id. A row may already exist from a previous manual
@@ -137,6 +156,7 @@ async def enqueue_manual_triage(*, db: Database, github: GitHubBackend, repo_ful
         payload=payload,
         state="queued",
         allowed_existing_states=INACTIVE_EVENT_STATES,
+        platform=platform,
     )
     if not replaced:
         current = db.get_event(delivery)

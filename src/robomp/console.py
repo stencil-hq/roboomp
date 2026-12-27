@@ -42,7 +42,7 @@ from robomp.config import Settings
 from robomp.db import INACTIVE_EVENT_STATES, Database, EventState, RunRecord
 from robomp.doctor import CheckResult, run_doctor
 from robomp.github_backend import GitHubBackend
-from robomp.github_client import WEBHOOK_EVENTS, GitHubError, RepoInvitation
+from robomp.github_client import GitHubError, RepoInvitation, webhook_events_for_platform
 from robomp.labels_sync import sync_repo_labels
 from robomp.log_reader import LogFilter, LogTail, parse_cursor, parse_level, read_page
 from robomp.manual_triage import (
@@ -1068,13 +1068,19 @@ async def api_triage(request: Request, body: TriageBody) -> dict[str, Any]:
     bag = _bag(request)
     cfg: Settings = bag["settings"]
     try:
-        repo_full, number = parse_issue_ref(body.issue, web_url=cfg.forge_web_url)
+        repo_full, number = parse_issue_ref(body.issue, settings=cfg)
     except InvalidIssueRef as exc:
         raise HTTPException(400, str(exc)) from exc
     if not cfg.allows(repo_full):
         raise HTTPException(403, f"{repo_full} is not served by this instance")
     try:
-        delivery = await enqueue_manual_triage(db=bag["db"], github=bag["github"], repo_full=repo_full, number=number)
+        delivery = await enqueue_manual_triage(
+            db=bag["db"],
+            github=bag["github"],
+            repo_full=repo_full,
+            number=number,
+            platform=cfg.platform_for_repo(repo_full),
+        )
     except ManualTriageConflict as exc:
         raise HTTPException(409, str(exc)) from exc
     except ManualTriageError as exc:
@@ -1542,7 +1548,9 @@ async def _online_repo_checks(
             checks.append(_check("access", "Bot access", "ok", "push and admin"))
 
     # webhook
-    checks.append(await _webhook_check(github, repo, hook_url, can_admin=can_admin))
+    checks.append(
+        await _webhook_check(github, repo, hook_url, can_admin=can_admin, platform=cfg.platform_for_repo(repo))
+    )
 
     # labels
     try:
@@ -1606,7 +1614,9 @@ async def _online_repo_checks(
     return checks
 
 
-async def _webhook_check(github: GitHubBackend, repo: str, hook_url: str | None, *, can_admin: bool) -> dict[str, Any]:
+async def _webhook_check(
+    github: GitHubBackend, repo: str, hook_url: str | None, *, can_admin: bool, platform: str
+) -> dict[str, Any]:
     title = "Webhook"
     if hook_url is None:
         return _check(
@@ -1627,13 +1637,18 @@ async def _webhook_check(github: GitHubBackend, repo: str, hook_url: str | None,
             fix=f"Check the repository's webhooks by hand: one JSON hook to {hook_url}.",
         )
     hook = next((h for h in hooks if h.url == hook_url), None)
+    wanted = webhook_events_for_platform(platform)
+    event_options = webhook_events_for_platform(platform, for_request=True)
     fix = (
         f"Ensure the webhook, or create a JSON webhook to {hook_url} with secret GITHUB_WEBHOOK_SECRET "
-        f"and events: {', '.join(WEBHOOK_EVENTS)}."
+        f"and events: {', '.join(event_options)}."
     )
     if hook is None:
         return _check("webhook", title, "fail", f"no webhook delivers to {hook_url}", fix=fix, action="ensure_webhook")
-    missing = [] if "*" in hook.events else [event for event in WEBHOOK_EVENTS if event not in hook.events]
+    subscribed = set(hook.events)
+    if platform == "forgejo" and "pull_request_review" in subscribed:
+        subscribed.update(event for event in wanted if event.startswith("pull_request_review_"))
+    missing = [] if "*" in subscribed else [event for event in wanted if event not in subscribed]
     if missing or not hook.active:
         problems = ([] if hook.active else ["inactive"]) + (
             [f"missing events: {', '.join(missing)}"] if missing else []

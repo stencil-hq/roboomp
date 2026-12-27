@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -13,6 +14,8 @@ from typing import Any, Literal, TypeVar, get_args
 from urllib.parse import quote
 
 import httpx
+
+from robomp.search_query import parse_search_query
 
 log = logging.getLogger(__name__)
 
@@ -29,6 +32,40 @@ WEBHOOK_EVENTS: tuple[str, ...] = (
     "workflow_run",
 )
 """The events robomp consumes; `ensure_webhook` subscribes exactly these."""
+
+_FORGEJO_REVIEW_EVENTS = (
+    "pull_request_review_approved",
+    "pull_request_review_rejected",
+    "pull_request_review_comment",
+)
+_FORGEJO_WEBHOOK_EVENT_OPTIONS = (
+    "issues_only",
+    "issue_comment",
+    "pull_request_only",
+    "pull_request_comment",
+    "pull_request_review",
+    "pull_request_sync",
+    "action_run_success",
+    "action_run_failure",
+)
+# The API expands the `*_only` and review options in its response.
+_FORGEJO_WEBHOOK_EVENTS = (
+    "issues",
+    "issue_comment",
+    "pull_request",
+    "pull_request_comment",
+    *_FORGEJO_REVIEW_EVENTS,
+    "pull_request_sync",
+    "action_run_success",
+    "action_run_failure",
+)
+
+
+def webhook_events_for_platform(platform: str, *, for_request: bool = False) -> tuple[str, ...]:
+    if platform != "forgejo":
+        return WEBHOOK_EVENTS
+    return _FORGEJO_WEBHOOK_EVENT_OPTIONS if for_request else _FORGEJO_WEBHOOK_EVENTS
+
 
 REPO_CONFIG_DIRECTORY = ".omp/robo"
 """Repository path reserved for default-branch Robomp policy."""
@@ -383,11 +420,12 @@ class GitHubClient:
         self._token = token
         self._base_url = base_url.strip().rstrip("/") or GITHUB_API
         self._headers = {
-            "Authorization": f"Bearer {token}",
-            "Accept": ACCEPT,
-            "X-GitHub-Api-Version": API_VERSION,
+            "Authorization": f"{'token' if platform == 'forgejo' else 'Bearer'} {token}",
+            "Accept": "application/json" if platform == "forgejo" else ACCEPT,
             "User-Agent": "robomp/0.1",
         }
+        if platform == "github":
+            self._headers["X-GitHub-Api-Version"] = API_VERSION
         self._transport = transport
         self._platform = platform
         self._webhook_secret = webhook_secret
@@ -395,6 +433,44 @@ class GitHubClient:
     @property
     def platform(self) -> str:
         return self._platform
+
+    @property
+    def max_page_size(self) -> int:
+        return 50 if self._platform == "forgejo" else 100
+
+    def _page_params(self, page: int = 1, per_page: int | None = None) -> dict[str, Any]:
+        size = max(1, min(per_page or self.max_page_size, self.max_page_size))
+        return {"limit" if self._platform == "forgejo" else "per_page": size, "page": page}
+
+    async def _list_pages(
+        self, path: str, *, max_pages: int = 20, may_ignore_paging: bool = False
+    ) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        seen: set[int] | None = None
+        for page in range(1, max_pages + 1):
+            batch = await self.request("GET", path, params=self._page_params(page)) or []
+            if seen is None:
+                items.extend(batch)
+            else:
+                before = len(items)
+                for item in batch:
+                    item_id = item.get("id")
+                    if isinstance(item_id, int):
+                        if item_id in seen:
+                            continue
+                        seen.add(item_id)
+                    items.append(item)
+                if len(items) == before:
+                    break
+            if len(batch) < self.max_page_size:
+                break
+            if may_ignore_paging and seen is None:
+                # Some Forgejo versions return the entire thread, even with
+                # limit and page set. Keep it intact and avoid duplicate pages.
+                if len(batch) > self.max_page_size:
+                    break
+                seen = {item_id for item in items if isinstance(item_id := item.get("id"), int)}
+        return items
 
     @property
     def base_url(self) -> str:
@@ -619,6 +695,20 @@ class GitHubClient:
 
     async def list_workflow_runs(self, repo: str, *, head_sha: str) -> list[WorkflowRunInfo]:
         """List workflow runs attached to one commit."""
+        if self._platform == "forgejo":
+            path = f"/repos/{repo}/actions/runs"
+            runs = []
+            for page in range(1, 21):
+                data = await self.request("GET", path, params={"head_sha": head_sha, **self._page_params(page)})
+                batch = data.get("workflow_runs") or []
+                runs.extend(
+                    _workflow_run_from_payload({**item, **forgejo_workflow_fields(item)})
+                    for item in batch
+                    if (item.get("commit_sha") or item.get("head_sha")) == head_sha
+                )
+                if len(batch) < self.max_page_size:
+                    break
+            return runs
         data = await self.request(
             "GET",
             f"/repos/{repo}/actions/runs",
@@ -628,6 +718,10 @@ class GitHubClient:
 
     async def list_workflow_jobs(self, repo: str, run_id: int) -> list[WorkflowJobInfo]:
         """List the latest jobs for a workflow run."""
+        if self._platform == "forgejo":
+            data = await self.request("GET", f"/repos/{repo}/actions/runs/{run_id}/jobs")
+            jobs = data if isinstance(data, list) else (data or {}).get("jobs") or []
+            return [_workflow_job_from_payload({**item, **_forgejo_workflow_status(item)}) for item in jobs]
         data = await self.request(
             "GET",
             f"/repos/{repo}/actions/runs/{run_id}/jobs",
@@ -649,12 +743,15 @@ class GitHubClient:
     async def get_tag_sha(self, repo: str, tag: str) -> str | None:
         """Resolve a lightweight or annotated tag to its commit SHA."""
         encoded_tag = quote(tag, safe="")
+        ref_path = "refs" if self._platform == "forgejo" else "ref"
         try:
-            data = await self.request("GET", f"/repos/{repo}/git/ref/tags/{encoded_tag}")
+            data = await self.request("GET", f"/repos/{repo}/git/{ref_path}/tags/{encoded_tag}")
         except GitHubError as exc:
             if exc.status == 404:
                 return None
             raise
+        if isinstance(data, list):
+            data = next((item for item in data if item.get("ref") == f"refs/tags/{tag}"), None)
         obj = (data or {}).get("object") or {}
         sha = str(obj.get("sha") or "")
         if obj.get("type") == "tag" and sha:
@@ -691,6 +788,8 @@ class GitHubClient:
         handful of timeline entries, and the bot only consults this on
         ``issues.opened`` triage.
         """
+        if self._platform == "forgejo":
+            return await self._forgejo_closing_prs(repo, number)
         data = await self.request(
             "GET",
             f"/repos/{repo}/issues/{number}/timeline",
@@ -716,6 +815,26 @@ class GitHubClient:
                 linked.discard(pr_number)
         return tuple(sorted(n for n in linked if states.get(n, "open") == "open"))
 
+    async def _forgejo_closing_prs(self, repo: str, number: int) -> tuple[int, ...]:
+        # Forgejo records closing cross-references, including ones from comments
+        # and obsolete PR bodies. Only a current closing clause in an open PR counts.
+        local = rf"(?:{re.escape(repo)})?\#{number}\b"
+        url = rf"https?://[^\s]+/{re.escape(repo)}/issues/{number}\b"
+        closes = re.compile(rf"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?:{local}|{url})", re.I)
+        linked = set()
+        for entry in await self._list_pages(f"/repos/{repo}/issues/{number}/timeline"):
+            issue = entry.get("ref_issue") or {}
+            pr_number = issue.get("number")
+            if (
+                entry.get("ref_action") == "closes"
+                and isinstance(pr_number, int)
+                and issue.get("pull_request") is not None
+                and issue.get("state") == "open"
+                and closes.search(str(issue.get("body") or ""))
+            ):
+                linked.add(pr_number)
+        return tuple(sorted(linked))
+
     async def get_pull_request(self, repo: str, number: int) -> PullRequestInfo:
         data = await self.request("GET", f"/repos/{repo}/pulls/{number}")
         return _pr_from_payload(repo, data)
@@ -725,11 +844,11 @@ class GitHubClient:
 
         async def page(number: int) -> list[PullRequestInfo]:
             data = await self.request(
-                "GET", f"/repos/{repo}/pulls", params={"state": "open", "per_page": 100, "page": number}
+                "GET", f"/repos/{repo}/pulls", params={"state": "open", **self._page_params(number)}
             )
             return [_pr_from_payload(repo, item) for item in (data or [])]
 
-        return await collect_pages(page, per_page=100)
+        return await collect_pages(page, per_page=self.max_page_size)
 
     async def list_pr_files(self, repo: str, pr_number: int) -> list[PullRequestFileInfo]:
         files: list[PullRequestFileInfo] = []
@@ -738,11 +857,11 @@ class GitHubClient:
             data = await self.request(
                 "GET",
                 f"/repos/{repo}/pulls/{pr_number}/files",
-                params={"per_page": 100, "page": page},
+                params=self._page_params(page),
             )
             batch = [_pr_file_from_payload(item) for item in (data or [])]
             files.extend(batch)
-            if len(batch) < 100:
+            if len(batch) < self.max_page_size:
                 return files
             page += 1
 
@@ -755,6 +874,8 @@ class GitHubClient:
         serves triage lookups (duplicates, prior fixes), not pagination.
         """
         per_page = max(1, min(int(limit), 30))
+        if self._platform == "forgejo":
+            return await self._search_forgejo_issues(repo, query, limit=per_page)
         data = await self.request(
             "GET",
             "/search/issues",
@@ -762,6 +883,43 @@ class GitHubClient:
         )
         items = (data or {}).get("items") or []
         return [_summary_from_item(repo, item) for item in items]
+
+    async def _search_forgejo_issues(self, repo: str, query: str, *, limit: int) -> list[IssueSummary]:
+        parsed = parse_search_query(query)
+        terms = tuple(term.lower() for term in parsed.keywords)
+        params: dict[str, Any] = {"state": parsed.state or "all"}
+        if parsed.keywords:
+            # Forgejo's multi-term search can return rows matching only one term.
+            params["q"] = parsed.keywords[0]
+        if parsed.is_pr is not None:
+            params["type"] = "pulls" if parsed.is_pr else "issues"
+        if parsed.label:
+            params["labels"] = parsed.label
+        if parsed.author:
+            params["created_by"] = parsed.author
+        found: list[IssueSummary] = []
+        seen: set[int] = set()
+        for page in range(1, 11):
+            batch = (
+                await self.request("GET", f"/repos/{repo}/issues", params={**params, **self._page_params(page)}) or []
+            )
+            for item in batch:
+                number = item.get("number")
+                if not isinstance(number, int) or number in seen:
+                    continue
+                pr = item.get("pull_request")
+                if parsed.merged and not (item.get("merged_at") or (pr or {}).get("merged_at")):
+                    continue
+                text = f"{item.get('title') or ''}\n{item.get('body') or ''}".lower()
+                if not all(term in text for term in terms):
+                    continue
+                found.append(_summary_from_item(repo, item))
+                seen.add(number)
+                if len(found) >= limit:
+                    return found
+            if len(batch) < self.max_page_size:
+                break
+        return found
 
     async def list_issue_index_entries(
         self,
@@ -779,72 +937,101 @@ class GitHubClient:
         """
         if state not in ("open", "closed", "all"):
             raise ValueError(f"invalid state: {state!r}")
-        params: dict[str, Any] = {
-            "state": state,
-            "per_page": max(1, min(int(per_page), 100)),
-            "page": max(1, int(page)),
-            "sort": "updated",
-            "direction": "asc",
-        }
+        params = {"state": state, **self._page_params(max(1, page), per_page)}
+        if self._platform == "github":
+            params.update(sort="updated", direction="asc")
         if since:
             params["since"] = since
         data = await self.request("GET", f"/repos/{repo}/issues", params=params)
         return [index_entry_from_issue_object(repo, item) for item in (data or [])]
 
     async def list_comments(self, repo: str, number: int) -> list[CommentInfo]:
-        data = await self.request("GET", f"/repos/{repo}/issues/{number}/comments", params={"per_page": 100})
-        return [_comment_from_payload(item) for item in (data or [])]
+        path = f"/repos/{repo}/issues/{number}/comments"
+        data = await self._list_pages(path, may_ignore_paging=self._platform == "forgejo")
+        return [_comment_from_payload(item) for item in data]
+
+    async def get_issue_comment(self, repo: str, comment_id: int) -> CommentInfo:
+        data = await self.request("GET", f"/repos/{repo}/issues/comments/{comment_id}")
+        return _comment_from_payload(data)
 
     async def list_review_comments(self, repo: str, pr_number: int) -> list[ReviewCommentInfo]:
-        """List inline review comments on a PR (the ones attached to a path:line)."""
-        data = await self.request(
-            "GET",
-            f"/repos/{repo}/pulls/{pr_number}/comments",
-            params={"per_page": 100},
-        )
-        out: list[ReviewCommentInfo] = []
-        for item in data or []:
-            user = item.get("user") or {}
-            line = item.get("line")
-            if not isinstance(line, int):
-                orig = item.get("original_line")
-                line = orig if isinstance(orig, int) else None
-            out.append(
-                ReviewCommentInfo(
-                    id=int(item.get("id") or 0),
-                    author=str(user.get("login") or ""),
-                    body=str(item.get("body") or ""),
-                    path=str(item.get("path") or ""),
-                    line=line,
-                    created_at=str(item.get("created_at") or ""),
-                )
-            )
-        return out
+        """List inline review comments on a PR."""
+        path = f"/repos/{repo}/pulls/{pr_number}"
+        if self._platform == "forgejo":
+            # Forgejo exposes inline comments below each review, not on the PR.
+            comments: list[ReviewCommentInfo] = []
+            for review in await self._list_pages(f"{path}/reviews"):
+                if isinstance(review.get("id"), int) and review.get("comments_count") != 0:
+                    items = await self._list_pages(f"{path}/reviews/{review['id']}/comments", may_ignore_paging=True)
+                    comments.extend(_review_comment_from_payload(item, forgejo=True) for item in items)
+            return comments
+        return [_review_comment_from_payload(item) for item in await self._list_pages(f"{path}/comments")]
 
     async def list_pr_reviews(self, repo: str, pr_number: int) -> list[PullRequestReviewInfo]:
-        """List top-level reviews on a PR. Empty-body reviews are skipped — they
-        carry no novel text beyond what the inline comments + merge state convey."""
-        data = await self.request(
-            "GET",
-            f"/repos/{repo}/pulls/{pr_number}/reviews",
-            params={"per_page": 100},
-        )
-        out: list[PullRequestReviewInfo] = []
-        for item in data or []:
-            user = item.get("user") or {}
-            body = str(item.get("body") or "").strip()
-            if not body:
-                continue
-            out.append(
-                PullRequestReviewInfo(
-                    id=int(item.get("id") or 0),
-                    author=str(user.get("login") or ""),
-                    body=body,
-                    state=str(item.get("state") or ""),
-                    submitted_at=str(item.get("submitted_at") or item.get("created_at") or ""),
-                )
+        """List reviews with summary text; inline-only reviews are listed separately."""
+        items = await self._list_pages(f"/repos/{repo}/pulls/{pr_number}/reviews")
+        return [review for item in items if (review := _pr_review_from_payload(item)).body]
+
+    async def get_review_feedback(
+        self, repo: str, pr_number: int, *, review_id: int | None, author: str, body: str, comment_id: int | None = None
+    ) -> ReviewCommentInfo | None:
+        """Resolve a native Forgejo review delivery or a specific inline comment."""
+        if self._platform != "forgejo":
+            raise GitHubError(501, "native review feedback requires Forgejo")
+        path = f"/repos/{repo}/pulls/{pr_number}/reviews"
+        if comment_id is not None:
+            if review_id is None:
+                return None
+            for item in await self._list_pages(f"{path}/{review_id}/comments", may_ignore_paging=True):
+                if item.get("id") == comment_id:
+                    feedback = _review_comment_from_payload(item, forgejo=True)
+                    return feedback if not feedback.author or feedback.author.lower() == author.lower() else None
+            return None
+        if review_id is not None:
+            try:
+                raw = await self.request("GET", f"{path}/{review_id}")
+            except GitHubError as exc:
+                if exc.status != 404:
+                    raise
+                raw = None  # Some Forgejo versions still serve the inline comments.
+        else:
+            # Some Gitea versions send only the author's login and the review text.
+            text = body.strip()
+            candidates = (
+                item
+                for item in await self._list_pages(path)
+                if isinstance(item.get("id"), int)
+                and str((item.get("user") or {}).get("login") or "").lower() == author.lower()
+                and str(item.get("body") or item.get("content") or "").strip() == text
             )
-        return out
+            raw = max(candidates, key=lambda item: item["id"], default=None)
+            if raw is None:
+                return None
+            review_id = raw["id"]
+        review = _pr_review_from_payload(raw) if raw is not None else None
+        if review is not None and review.author and review.author.lower() != author.lower():
+            return None
+        inline = None
+        if raw is None or raw.get("comments_count") != 0:
+            try:
+                items = await self.request("GET", f"{path}/{review_id}/comments", params=self._page_params()) or []
+                if items:
+                    inline = _review_comment_from_payload(items[0], forgejo=True)
+            except GitHubError as exc:
+                if exc.status != 404 or review is None or not review.body:
+                    raise
+        if review is None:
+            return inline if inline is not None and inline.author.lower() == author.lower() else None
+        if inline is not None and not review.body:
+            return inline
+        return ReviewCommentInfo(
+            id=review.id,
+            author=review.author,
+            body=review.body,
+            path=inline.path if inline else "",
+            line=inline.line if inline else None,
+            created_at=review.submitted_at,
+        )
 
     async def post_comment(self, repo: str, number: int, body: str) -> CommentInfo:
         data = await self.request(
@@ -951,6 +1138,16 @@ class GitHubClient:
         """
         if not labels:
             return ()
+        if self._platform == "forgejo":
+            existing = {str(item["name"]).lower() for item in await self._list_repo_labels_raw(repo)}
+            for label in dict.fromkeys(labels):
+                if label.lower() not in existing:
+                    try:
+                        await self.request("POST", f"/repos/{repo}/labels", json={"name": label, "color": "ededed"})
+                    except GitHubError as exc:
+                        if exc.status != 409:  # another request created it
+                            raise
+                    existing.add(label.lower())
         data = await self.request(
             "POST",
             f"/repos/{repo}/issues/{number}/labels",
@@ -963,11 +1160,11 @@ class GitHubClient:
     async def _list_repo_labels_raw(self, repo: str) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for page in range(1, self._LABEL_PAGE_CAP + 1):
-            data = await self.request("GET", f"/repos/{repo}/labels", params={"per_page": 100, "page": page})
+            data = await self.request("GET", f"/repos/{repo}/labels", params=self._page_params(page))
             if not isinstance(data, list) or not data:
                 break
             out.extend(d for d in data if isinstance(d, dict))
-            if len(data) < 100:
+            if len(data) < self.max_page_size:
                 break
         return out
 
@@ -1014,11 +1211,17 @@ class GitHubClient:
         """Remove one label from an issue (or PR)."""
         if not label:
             return
-        encoded = quote(label, safe="")
-        await self.request(
-            "DELETE",
-            f"/repos/{repo}/issues/{number}/labels/{encoded}",
-        )
+        path = f"/repos/{repo}/issues/{number}/labels"
+        if self._platform == "forgejo":
+            # Use the applied labels: Forgejo issues can carry organization labels, too.
+            labels = await self.request("GET", path) or []
+            existing = next((item for item in labels if str(item.get("name") or "").lower() == label.lower()), None)
+            if existing is None:
+                return
+            encoded = str(existing["id"])
+        else:
+            encoded = quote(label, safe="")
+        await self.request("DELETE", f"{path}/{encoded}")
 
     def _review_comments_payload(self, comments: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
         """Adapt canonical host-tool comment shape to the wire schema for this platform.
@@ -1108,7 +1311,7 @@ class GitHubClient:
             json={"state": "closed", "state_reason": reason},
         )
 
-    async def get_authenticated_login(self) -> str:
+    async def get_authenticated_login(self, repo: str | None = None) -> str:
         return (await self.get_authenticated_user()).login
 
     async def get_authenticated_user(self) -> UserInfo:
@@ -1138,7 +1341,9 @@ class GitHubClient:
         return frozenset(str(item["name"]) for item in data or [] if isinstance(item, Mapping) and item.get("name"))
 
     async def list_repo_invitations(self) -> list[RepoInvitation]:
-        data = await self.request("GET", "/user/repository_invitations", params={"per_page": 100})
+        if self._platform == "forgejo":
+            return []
+        data = await self.request("GET", "/user/repository_invitations", params=self._page_params())
         return [
             RepoInvitation(id=int(item["id"]), repo=str((item.get("repository") or {}).get("full_name") or ""))
             for item in data or []
@@ -1169,13 +1374,13 @@ class GitHubClient:
             repo,
             url=url,
             secret=self._webhook_secret,
-            events=WEBHOOK_EVENTS,
+            events=webhook_events_for_platform(self._platform, for_request=True),
             hook_id=None if existing is None else existing.id,
         )
 
     async def list_hooks(self, repo: str) -> list[HookInfo]:
         """Repository webhooks (needs admin on the repo)."""
-        data = await self.request("GET", f"/repos/{repo}/hooks", params={"per_page": 100})
+        data = await self.request("GET", f"/repos/{repo}/hooks", params=self._page_params())
         return [_hook_from_payload(item) for item in data or []]
 
     async def list_hook_deliveries(self, repo: str, *, url: str, cursor: str | None = None) -> HookDeliveryPage:
@@ -1224,8 +1429,12 @@ class GitHubClient:
             "events": list(events),
             "config": {"url": url, "content_type": "json", "secret": secret, "insecure_ssl": "0"},
         }
+        if self._platform == "forgejo":
+            body["config"].pop("insecure_ssl")
+            body["branch_filter"] = ""
         if hook_id is None:
-            data = await self.request("POST", f"/repos/{repo}/hooks", json={"name": "web", **body})
+            kind = {"type": "gitea"} if self._platform == "forgejo" else {"name": "web"}
+            data = await self.request("POST", f"/repos/{repo}/hooks", json={**kind, **body})
         else:
             data = await self.request("PATCH", f"/repos/{repo}/hooks/{hook_id}", json=body)
         return _hook_from_payload(data)
@@ -1249,6 +1458,25 @@ def _hook_from_payload(data: Mapping[str, Any]) -> HookInfo:
         active=bool(data.get("active", False)),
         last_response=last_response,
     )
+
+
+def _forgejo_workflow_status(data: Mapping[str, Any]) -> dict[str, Any]:
+    status = str(data.get("status") or "").lower()
+    if status in {"success", "failure", "cancelled", "skipped", "blocked"}:
+        return {"status": "completed", "conclusion": status}
+    return {"status": "in_progress" if status == "running" else status, "conclusion": data.get("conclusion")}
+
+
+def forgejo_workflow_fields(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Shared projection for Forgejo Actions payloads and API results."""
+    return {
+        **_forgejo_workflow_status(data),
+        "head_sha": data.get("commit_sha") or data.get("head_sha"),
+        "head_branch": str(data.get("prettyref") or data.get("head_branch") or "")
+        .removeprefix("refs/heads/")
+        .removeprefix("refs/tags/"),
+        "name": data.get("workflow_id") or data.get("name"),
+    }
 
 
 def _workflow_run_from_payload(data: Mapping[str, Any]) -> WorkflowRunInfo:
@@ -1317,14 +1545,27 @@ def _issue_from_payload(repo: str, data: Mapping[str, Any]) -> IssueInfo:
         state=str(data.get("state") or "open"),
         author=str(user.get("login") or ""),
         labels=labels,
-        is_pull_request="pull_request" in data,
+        is_pull_request=data.get("pull_request") is not None,
         state_reason=str(data.get("state_reason") or ""),
+    )
+
+
+def _review_comment_from_payload(data: Mapping[str, Any], *, forgejo: bool = False) -> ReviewCommentInfo:
+    keys = ("line", "position", "original_line", "original_position") if forgejo else ("line", "original_line")
+    line = next((value for key in keys if isinstance(value := data.get(key), int) and value > 0), None)
+    return ReviewCommentInfo(
+        id=int(data.get("id") or 0),
+        author=str((data.get("user") or {}).get("login") or ""),
+        body=str(data.get("body") or ""),
+        path=str(data.get("path") or ""),
+        line=line,
+        created_at=str(data.get("created_at") or ""),
     )
 
 
 def _pr_review_from_payload(data: Mapping[str, Any]) -> PullRequestReviewInfo:
     user = data.get("user") or {}
-    body = str(data.get("body") or "").strip()
+    body = str(data.get("body") or data.get("content") or "").strip()
     return PullRequestReviewInfo(
         id=int(data.get("id") or 0),
         author=str(user.get("login") or "") if isinstance(user, Mapping) else "",
@@ -1350,7 +1591,7 @@ def _summary_from_item(repo: str, item: Mapping[str, Any]) -> IssueSummary:
         created_at=str(item.get("created_at") or ""),
         html_url=str(item.get("html_url") or ""),
         state_reason=str(item.get("state_reason") or ""),
-        is_pull_request="pull_request" in item,
+        is_pull_request=item.get("pull_request") is not None,
     )
 
 
@@ -1459,10 +1700,10 @@ def _reaction_from_payload(data: Mapping[str, Any]) -> ReactionInfo:
     )
 
 
-def parse_issue_payload(payload: Mapping[str, Any]) -> tuple[RepoInfo, IssueInfo]:
-    """Build typed records from a webhook payload (issues.opened, etc.)."""
-    repo_payload = payload["repository"]
-    repo = _repo_from_payload(repo_payload)
+def parse_issue_payload(payload: Mapping[str, Any], *, repo: RepoInfo | None = None) -> tuple[RepoInfo, IssueInfo]:
+    """Build typed records from a webhook payload, using fetched metadata when given."""
+    if repo is None:
+        repo = _repo_from_payload(payload["repository"])
     issue = _issue_from_payload(repo.full_name, payload["issue"])
     return repo, issue
 

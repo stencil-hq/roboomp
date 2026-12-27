@@ -163,7 +163,7 @@ def triage(issue_ref: str, wait_timeout: float | None) -> None:
     configure_logging(cfg.log_dir)
     cfg.ensure_paths()
     try:
-        repo_full, number = parse_issue_ref(issue_ref, web_url=cfg.forge_web_url)
+        repo_full, number = parse_issue_ref(issue_ref, settings=cfg)
     except InvalidIssueRef as exc:
         click.echo(str(exc), err=True)
         sys.exit(2)
@@ -180,6 +180,7 @@ def triage(issue_ref: str, wait_timeout: float | None) -> None:
                 github=github,
                 repo_full=repo_full,
                 number=number,
+                platform=cfg.platform_for_repo(repo_full),
             )
         except ManualTriageError as exc:
             click.echo(f"refusing: {exc}", err=True)

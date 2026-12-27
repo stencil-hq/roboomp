@@ -121,6 +121,7 @@ def test_build_github_and_transport_direct_mode(
     assert isinstance(github, GitHubClient)
     assert isinstance(transport, LocalGitTransport)
     assert github.base_url == "https://git.corp.internal/api/v1"
+    assert cfg.forge_web_url == "https://git.corp.internal"
     assert any("direct-PAT mode" in record.getMessage() for record in caplog.records)
 
 

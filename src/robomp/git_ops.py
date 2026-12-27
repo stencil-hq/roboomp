@@ -15,6 +15,7 @@ Used by:
 from __future__ import annotations
 
 import base64
+import grp
 import logging
 import os
 import platform
@@ -54,6 +55,7 @@ _TOKEN_SAFE_CONFIG = [
 SECRET_ENV_KEYS: tuple[str, ...] = (
     AUTH_ENV_VAR,
     "GITHUB_TOKEN",
+    "FORGEJO_TOKEN",
     "GH_TOKEN",
     "GITHUB_WEBHOOK_SECRET",
     "ROBOMP_WEBHOOK_TOKEN",
@@ -153,7 +155,11 @@ def _slot_subprocess_kwargs(slot_uid: int | None) -> dict[str, Any]:
     if not _slot_permissions_active(slot_uid):
         return {}
     assert slot_uid is not None
-    return {"user": slot_uid, "group": slot_uid, "extra_groups": [_SHARED_OMP_GID], "umask": 0o002}
+    try:
+        gid = grp.getgrnam(os.environ.get("ROBOMP_SLOT_GROUP", "omp")).gr_gid
+    except KeyError:
+        gid = _SHARED_OMP_GID
+    return {"user": slot_uid, "group": slot_uid, "extra_groups": [gid], "umask": 0o002}
 
 
 # Nothing in the pool user's environment may come from the agents' shared HOME.
@@ -230,14 +236,14 @@ class GitCommandError(RuntimeError):
         super().__init__(f"git {' '.join(self.cmd[1:])} failed: {msg}")
 
 
-def _basic_auth_header(token: str) -> str:
+def _basic_auth_header(token: str, username: str = "x-access-token") -> str:
     """Build the `Authorization: Basic …` header value for a PAT.
 
     GitHub accepts `x-access-token:<PAT>` over HTTPS Basic auth; that form
     works for fine-grained tokens, classic PATs, and GitHub App installation
     tokens alike.
     """
-    raw = f"x-access-token:{token}".encode()
+    raw = f"{username}:{token}".encode()
     return f"Authorization: Basic {base64.b64encode(raw).decode('ascii')}"
 
 
@@ -261,6 +267,7 @@ def _run_git(
     cwd: Path | None,
     token: str | None,
     auth_url: str | None = None,
+    git_auth_username: str | None = None,
     extra_env: Mapping[str, str] | None = None,
     safe_directory: Path | None = None,
     user: int | None = None,
@@ -295,7 +302,7 @@ def _run_git(
     for key, value in _INERT_GIT_CONFIG:
         cmd.extend(["-c", f"{key}={value}"])
     if token:
-        env[AUTH_ENV_VAR] = _basic_auth_header(token)
+        env[AUTH_ENV_VAR] = _basic_auth_header(token, git_auth_username or "x-access-token")
         if auth_url is not None:
             env["GIT_ALLOW_PROTOCOL"] = _TOKEN_ALLOWED_PROTOCOLS
             env["GIT_CONFIG_NOSYSTEM"] = "1"
@@ -355,6 +362,7 @@ def _run_pool_git(
     *,
     token: str | None = None,
     auth_url: str | None = None,
+    git_auth_username: str | None = None,
     extra_env: Mapping[str, str] | None = None,
     cwd: Path | None = None,
     timeout: float | None = None,
@@ -366,6 +374,7 @@ def _run_pool_git(
         cwd=cwd or pool_dir,
         token=token,
         auth_url=auth_url,
+        git_auth_username=git_auth_username,
         extra_env={**(extra_env or {}), **(_POOL_USER_ENV if identity else {})},
         safe_directory=pool_dir,
         timeout=timeout,
@@ -401,6 +410,7 @@ def clone(
     default_branch: str,
     token: str | None,
     auth_url: str | None = None,
+    git_auth_username: str | None = None,
 ) -> None:
     """Fresh full `git clone` into `target`, as the pool's user.
 
@@ -413,6 +423,7 @@ def clone(
     `target` only appears once the clone is complete. What an interrupted one
     leaves behind is thrown away by the next.
     """
+    target = target.absolute()
     staging = target.with_name(f".{target.name}.new")
     shutil.rmtree(staging, ignore_errors=True)
     staging.mkdir(mode=0o700, parents=True)
@@ -432,7 +443,15 @@ def clone(
         str(staging),
     ]
     _check(
-        _run_pool_git(args, staging, cwd=target.parent, token=token, auth_url=auth_url, timeout=CLONE_TIMEOUT_SECONDS),
+        _run_pool_git(
+            args,
+            staging,
+            cwd=target.parent,
+            token=token,
+            auth_url=auth_url,
+            git_auth_username=git_auth_username,
+            timeout=CLONE_TIMEOUT_SECONDS,
+        ),
         ["git", *args],
     )
     staging.rename(target)
@@ -444,6 +463,7 @@ def fetch_prune(
     token: str | None,
     remote_url: str | None = None,
     auth_url: str | None = None,
+    git_auth_username: str | None = None,
 ) -> None:
     """Refresh `refs/remotes/origin/*` on the shared pool clone.
 
@@ -464,7 +484,9 @@ def fetch_prune(
         ]
     )
     _check(
-        _run_pool_git(args, repo_dir, token=token, auth_url=auth_url, extra_env=extra_env),
+        _run_pool_git(
+            args, repo_dir, token=token, auth_url=auth_url, git_auth_username=git_auth_username, extra_env=extra_env
+        ),
         ["git", *args],
     )
 
@@ -476,6 +498,7 @@ def fetch_ref(
     token: str | None,
     remote_url: str | None = None,
     auth_url: str | None = None,
+    git_auth_username: str | None = None,
 ) -> None:
     """Fetch ``<ref>`` from origin.
 
@@ -486,7 +509,9 @@ def fetch_ref(
     remote = remote_url or "origin"
     extra_env = _explicit_remote_env(remote_url, cwd=repo_dir)
     args = ["fetch", "--no-tags", remote, _branch_refspec(ref) if remote_url else ref]
-    proc = _run_pool_git(args, repo_dir, token=token, auth_url=auth_url, extra_env=extra_env)
+    proc = _run_pool_git(
+        args, repo_dir, token=token, auth_url=auth_url, git_auth_username=git_auth_username, extra_env=extra_env
+    )
     if proc.returncode != 0:
         log.debug("fetch_ref non-fatal failure", extra={"ref": ref, "stderr": proc.stderr})
 
@@ -519,6 +544,7 @@ def fetch_pr_head(
     token: str | None,
     remote_url: str | None = None,
     auth_url: str | None = None,
+    git_auth_username: str | None = None,
     head_ref: str | None = None,
     head_sha: str | None = None,
     same_repo: bool = False,
@@ -535,7 +561,9 @@ def fetch_pr_head(
     args = ["fetch", "--no-tags", remote, ref]
     try:
         _check(
-            _run_pool_git(args, repo_dir, token=token, auth_url=auth_url, extra_env=extra_env),
+            _run_pool_git(
+                args, repo_dir, token=token, auth_url=auth_url, git_auth_username=git_auth_username, extra_env=extra_env
+            ),
             ["git", *args],
         )
     except GitCommandError as exc:
@@ -550,7 +578,14 @@ def fetch_pr_head(
         args = ["fetch", "--no-tags", remote, "--", f"refs/heads/{head_ref}"]
         try:
             _check(
-                _run_pool_git(args, repo_dir, token=token, auth_url=auth_url, extra_env=extra_env),
+                _run_pool_git(
+                    args,
+                    repo_dir,
+                    token=token,
+                    auth_url=auth_url,
+                    git_auth_username=git_auth_username,
+                    extra_env=extra_env,
+                ),
                 ["git", *args],
             )
         except GitCommandError as fallback_exc:
@@ -774,6 +809,7 @@ def _push_from_pool(
     token: str | None,
     remote_url: str | None,
     auth_url: str | None,
+    git_auth_username: str | None,
 ) -> None:
     """Run `git push` in the clone pool, never in a checkout.
 
@@ -792,7 +828,9 @@ def _push_from_pool(
         extra_env = _explicit_remote_env(remote_url, cwd=pool_dir)
     args = ["push", *options, remote_url or "origin", *refspecs]
     _check(
-        _run_pool_git(args, pool_dir, token=token, auth_url=auth_url, extra_env=extra_env),
+        _run_pool_git(
+            args, pool_dir, token=token, auth_url=auth_url, git_auth_username=git_auth_username, extra_env=extra_env
+        ),
         ["git", *args],
     )
 
@@ -846,6 +884,7 @@ def push_staged(
     token: str | None,
     remote_url: str | None = None,
     auth_url: str | None = None,
+    git_auth_username: str | None = None,
 ) -> None:
     """Push a staged commit from the pool to `branch`, optionally to an explicit URL.
 
@@ -860,6 +899,7 @@ def push_staged(
         token=token,
         remote_url=remote_url,
         auth_url=auth_url,
+        git_auth_username=git_auth_username,
     )
     _track_push(lambda args: _run_pool_git(args, pool_dir), branch, staged.head)
 
@@ -873,6 +913,7 @@ def push_release_staged(
     token: str | None,
     remote_url: str | None = None,
     auth_url: str | None = None,
+    git_auth_username: str | None = None,
 ) -> None:
     """Atomically fast-forward a release branch to a staged commit and force its tag there."""
     _push_from_pool(
@@ -882,6 +923,7 @@ def push_release_staged(
         token=token,
         remote_url=remote_url,
         auth_url=auth_url,
+        git_auth_username=git_auth_username,
     )
     _track_push(lambda args: _run_pool_git(args, pool_dir), branch, staged.head)
 
@@ -905,11 +947,22 @@ def push(
     branch: str,
     expected_head: str | None,
     token: str | None,
+    remote_url: str | None = None,
+    auth_url: str | None = None,
+    git_auth_username: str | None = None,
     slot_uid: int | None = None,
 ) -> PushResult:
     """Stage, push and record the `HEAD` of a checkout, for deploys without a separate proxy."""
     staged = stage_push(repo_dir, pool_dir=pool_dir, branch=branch, expected_head=expected_head, slot_uid=slot_uid)
-    push_staged(pool_dir, branch, staged, token=token)
+    push_staged(
+        pool_dir,
+        branch,
+        staged,
+        token=token,
+        remote_url=remote_url,
+        auth_url=auth_url,
+        git_auth_username=git_auth_username,
+    )
     return record_push(repo_dir, branch, staged.head, slot_uid)
 
 
@@ -921,11 +974,23 @@ def push_release(
     tag: str,
     expected_head: str,
     token: str | None,
+    remote_url: str | None = None,
+    auth_url: str | None = None,
+    git_auth_username: str | None = None,
     slot_uid: int | None = None,
 ) -> PushResult:
     """Stage, push and record a release: its branch and its tag move to the same commit."""
     staged = stage_push(repo_dir, pool_dir=pool_dir, branch=branch, expected_head=expected_head, slot_uid=slot_uid)
-    push_release_staged(pool_dir, branch, tag, staged, token=token)
+    push_release_staged(
+        pool_dir,
+        branch,
+        tag,
+        staged,
+        token=token,
+        remote_url=remote_url,
+        auth_url=auth_url,
+        git_auth_username=git_auth_username,
+    )
     return record_push(repo_dir, branch, staged.head, slot_uid)
 
 

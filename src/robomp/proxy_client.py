@@ -298,8 +298,29 @@ class GitHubProxyClient:
         )
         return [_pr_review_from(item) for item in (data.get("items") if isinstance(data, dict) else None) or []]
 
-    async def get_authenticated_login(self) -> str:
-        data = await self._request("GET", "/gh/v1/authenticated_login")
+    async def get_issue_comment(self, repo: str, comment_id: int) -> CommentInfo:
+        data = await self._request("GET", "/gh/v1/issue_comment", params={"repo": repo, "comment_id": comment_id})
+        return _comment_from(data)
+
+    async def get_review_feedback(
+        self, repo: str, pr_number: int, *, review_id: int | None, author: str, body: str, comment_id: int | None = None
+    ) -> ReviewCommentInfo | None:
+        data = await self._request(
+            "POST",
+            "/gh/v1/review_feedback",
+            json_body={
+                "repo": repo,
+                "pr_number": pr_number,
+                "review_id": review_id,
+                "author": author,
+                "body": body,
+                "comment_id": comment_id,
+            },
+        )
+        return _review_comment_from(data) if data is not None else None
+
+    async def get_authenticated_login(self, repo: str | None = None) -> str:
+        data = await self._request("GET", "/gh/v1/authenticated_login", params={"repo": repo} if repo else None)
         return str(data["login"]) if isinstance(data, dict) else ""
 
     # ---- setup (console checks) ----

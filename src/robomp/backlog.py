@@ -37,7 +37,6 @@ from robomp.setup_wizard import webhook_url
 from robomp.tasks import pickup_reaction_target, react_eyes
 
 log = logging.getLogger(__name__)
-_PAGE = 100
 # GitHub keeps the delivery log for three days.
 _LOG_RETENTION = timedelta(days=3)
 _RESEND_OVERLAP = timedelta(hours=1)
@@ -78,10 +77,13 @@ async def sweep_backlog(
     """
     # Synthesizing deliveries needs the repo once and, for PRs, draft/author/head:
     # listings instead of a fetch per item (big repos have thousands open).
+    platform = settings.platform_for_repo(repo)
+    page_size = 50 if platform == "forgejo" else 100
     entries, info, prs = await asyncio.gather(
         collect_pages(
-            lambda page: github.list_issue_index_entries(repo, state="open", page=page, per_page=_PAGE),
-            per_page=_PAGE,
+            # The selected forge clamps its page size.
+            lambda page: github.list_issue_index_entries(repo, state="open", page=page, per_page=page_size),
+            per_page=page_size,
         ),
         github.get_repo(repo),
         github.list_open_pull_requests(repo),
@@ -126,6 +128,7 @@ async def sweep_backlog(
                 payload=payload,
                 state="queued",
                 allowed_existing_states=INACTIVE_EVENT_STATES,
+                platform=platform,
             )
             if not queued:
                 items.append(BacklogItem(entry.number, kind, entry.title, queued=False, reason="already queued"))
@@ -146,7 +149,7 @@ async def resend_failed(*, settings: Settings, db: Database, github: GitHubBacke
     something that did arrive a duplicate, which is dropped. Without webhook
     access this only logs.
     """
-    if settings.public_url is None:
+    if settings.public_url is None or settings.platform_for_repo(repo) != "github":
         return
     url = webhook_url(settings.public_url)
     now = datetime.now(UTC)

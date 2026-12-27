@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
 from typing import Any, Protocol
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -111,6 +111,56 @@ def _repo_full_name(payload: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _delivery_headers(headers: Mapping[str, str]) -> tuple[str, str, str | None, bool, bool]:
+    """Resolve delivery aliases without letting them select upstream credentials."""
+    github_delivery = headers.get("x-github-delivery")
+    github_event = headers.get("x-github-event")
+    aliases = ("gitea", "forgejo")
+    delivery_id = github_delivery or next(
+        (value for alias in aliases if (value := headers.get(f"x-{alias}-delivery"))), None
+    )
+    if not delivery_id:
+        raise HTTPException(422, "missing webhook delivery header")
+    native = tuple(alias for alias in aliases if headers.get(f"x-{alias}-delivery") == delivery_id)
+
+    # The more specific Event-Type applies only to the selected delivery.
+    event = next((value for alias in native if (value := headers.get(f"x-{alias}-event-type"))), None)
+    event = (
+        event or github_event or next((value for alias in native if (value := headers.get(f"x-{alias}-event"))), None)
+    )
+    if not event:
+        raise HTTPException(422, "missing webhook event header")
+    signature = headers.get("x-hub-signature-256")
+    if signature is None and native:
+        digest = next((value for alias in native if (value := headers.get(f"x-{alias}-signature"))), "")
+        signature = f"sha256={digest.lower()}" if re.fullmatch(r"[0-9a-fA-F]{64}", digest) else None
+    return event, delivery_id, signature, bool(native), bool(github_delivery and github_event)
+
+
+def _forge_delivery_matches(
+    cfg: Settings, repo: str, payload: Mapping[str, Any], *, native: bool, github_envelope: bool
+) -> bool:
+    platform = cfg.platform_for_repo(repo)
+    if native and not github_envelope and platform != "forgejo":
+        return False
+    if not cfg.forgejo_repos:
+        return True
+    # Header aliases are not signed. In mixed mode the body must also identify
+    # the configured origin, so a same-name repo on another forge cannot route here.
+    repository = payload["repository"]
+    root = cfg.web_url_for_repo(repo)
+    for field, suffix in (("html_url", ""), ("clone_url", ".git")):
+        url = repository.get(field)
+        if isinstance(url, str):
+            if url.rstrip("/").lower() != f"{root}/{repo}{suffix}".lower():
+                return False
+            return True
+    # Native hooks authenticate the minimal payloads sent by older servers.
+    # A GitHub-compatible envelope without native headers needs a signed
+    # origin to distinguish a Forgejo delivery from a real GitHub delivery.
+    return native or platform == "github"
+
+
 def _build_github_and_transport(cfg: Settings) -> tuple[GitHubBackend, GitTransport]:
     """Build the forge backend + git transport for the resolved GitHub mode.
 
@@ -119,10 +169,10 @@ def _build_github_and_transport(cfg: Settings) -> tuple[GitHubBackend, GitTransp
     - `direct`: the orchestrator holds the PAT and calls the forge itself.
     """
     if cfg.resolved_github_mode == "proxy":
-        if cfg.github_token is not None:
+        if cfg.github_token is not None or cfg.forgejo_token is not None:
             raise SystemExit(
-                "roboomp orchestrator refuses to start in gh-proxy mode with GITHUB_TOKEN set in env. "
-                "The PAT must live only in the gh-proxy container."
+                "roboomp orchestrator refuses to start in gh-proxy mode with GITHUB_TOKEN set in env or FORGEJO_TOKEN set. "
+                "The PATs must live only in the gh-proxy container."
             )
         if cfg.gh_proxy_url is None or cfg.gh_proxy_hmac_key is None:
             raise SystemExit(
@@ -154,7 +204,7 @@ def _build_github_and_transport(cfg: Settings) -> tuple[GitHubBackend, GitTransp
             platform=cfg.forge_platform,
             webhook_secret=cfg.github_webhook_secret.get_secret_value() or None,
         ),
-        LocalGitTransport(token),
+        LocalGitTransport(token, web_url=cfg.forge_web_url, platform=cfg.forge_platform),
     )
 
 
@@ -276,34 +326,43 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
         return {"status": "ready"}
 
     @app.post("/webhook/github")
-    async def webhook(
-        request: Request,
-        x_github_event: str = Header(..., alias="X-GitHub-Event"),
-        x_github_delivery: str = Header(..., alias="X-GitHub-Delivery"),
-        x_hub_signature_256: str | None = Header(None, alias="X-Hub-Signature-256"),
-    ) -> JSONResponse:
+    async def webhook(request: Request) -> JSONResponse:
         bag = request.app.state.bag
         cfg: Settings = bag["settings"]
+        event, delivery_id, signature, native, github_envelope = _delivery_headers(request.headers)
         body = await request.body()
-        if not github_events.verify_signature(
-            cfg.github_webhook_secret.get_secret_value(),
-            body,
-            x_hub_signature_256,
-        ):
+        secret = cfg.github_webhook_secret.get_secret_value()
+        if not secret or not github_events.verify_signature(secret, body, signature):
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid signature")
         try:
             payload = await request.json()
-        except Exception as exc:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, f"invalid json: {exc}") from exc
+        except ValueError as exc:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid JSON") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "webhook body must be a JSON object")
+        payload.pop("_robomp_directive", None)
+        payload.pop("_robomp_speaker", None)
 
         db: Database = bag["db"]
-        repo_full = _repo_full_name(payload) or ""
+        source = github_events.delivery_repository(event, payload)
+        repo_full = _repo_full_name(source) or ""
+        platform = cfg.platform_for_repo(repo_full) if repo_full else ("forgejo" if native else cfg.forge_platform)
+        if cfg.allows(repo_full) and not _forge_delivery_matches(
+            cfg, repo_full, source, native=native, github_envelope=github_envelope
+        ):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "webhook origin does not match the configured forge")
+        if platform == "forgejo":
+            event, payload = github_events.normalize_forgejo_delivery(event, payload)
+        previous_state = db.get_event_state(delivery_id)
+        if previous_state is not None:
+            state = "skipped" if previous_state == "skipped" else "queued"
+            return JSONResponse({"delivery": delivery_id, "state": state}, status_code=202)
         # Keep the local search index fresh from every delivery that carries an
         # issue/PR object — including ones the router will skip.
-        if x_github_event in ("issues", "issue_comment") or x_github_event.startswith("pull_request"):
-            if repo_full and repo_full in cfg.repo_allowlist:
+        if event in ("issues", "issue_comment") or event.startswith("pull_request"):
+            if cfg.allows(repo_full):
                 try:
-                    issue_index.ingest_webhook_payload(db, repo_full, x_github_event, payload)
+                    issue_index.ingest_webhook_payload(db, repo_full, event, payload)
                 except Exception:
                     log.exception("issue index webhook ingest failed", extra={"repo": repo_full})
 
@@ -311,7 +370,7 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
             row = db.find_issue_by_pr(repo_full, pr_number)
             return row.key if row else None
 
-        decision = github_events.route_with_policy(x_github_event, payload, cfg, resolve_issue_from_pr=_resolve)
+        decision = github_events.route_with_policy(event, payload, cfg, resolve_issue_from_pr=_resolve)
 
         # Auto-close cancellation hooks. A pending question-issue closure is
         # cancelled synchronously the moment any human signal arrives:
@@ -321,12 +380,12 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
         if decision.issue_key:
             cancel_reason: str | None = None
             if (
-                x_github_event == "issue_comment"
+                event == "issue_comment"
                 and str(payload.get("action") or "") == "created"
                 and decision.task == "handle_comment"
             ):
                 cancel_reason = "user_replied"
-            elif x_github_event == "issues" and str(payload.get("action") or "") == "closed":
+            elif event == "issues" and str(payload.get("action") or "") == "closed":
                 cancel_reason = "externally_closed"
             if cancel_reason is not None:
                 cancelled = db.cancel_pending_closure(decision.issue_key, reason=cancel_reason)
@@ -336,7 +395,7 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
                         extra={
                             "issue_key": decision.issue_key,
                             "reason": cancel_reason,
-                            "event": x_github_event,
+                            "event": event,
                         },
                     )
 
@@ -357,27 +416,32 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
             decision = replace(decision, decision="skip", reason=reason)
 
         if not decision.should_queue:
-            log.info("skip", extra={"event": x_github_event, "reason": decision.reason})
+            log.info("skip", extra={"event": event, "reason": decision.reason})
             db.record_event(
-                delivery_id=x_github_delivery,
-                event_type=x_github_event,
+                delivery_id=delivery_id,
+                event_type=event,
                 repo=decision.repo,
                 issue_key=decision.issue_key,
                 payload=payload,
                 state="skipped",
+                platform=platform,
                 last_error=decision.reason,
             )
-            return JSONResponse({"delivery": x_github_delivery, "state": "skipped"}, status_code=202)
+            return JSONResponse({"delivery": delivery_id, "state": "skipped"}, status_code=202)
 
         # Per-user rate limiting. Lifecycle events (cleanup) carry no submitter
         # and are not gated. For everything user-driven, atomically record the
         # accepted delivery while checking the rolling window against the tier cap.
         submitter = decision.submitter
         if submitter:
+            unlimited = cfg.rate_limit_unlimited | cfg.maintainer_logins
+            if platform == "forgejo":
+                # Native hooks can omit the association that exempts maintainers on GitHub.
+                unlimited |= cfg.maintainers_for_repo(repo_full)
             cap = github_events.rate_limit_cap(
                 submitter,
                 decision.association,
-                unlimited=cfg.rate_limit_unlimited | cfg.maintainer_logins,
+                unlimited=unlimited,
                 default=cfg.rate_limit_default,
                 contributor=cfg.rate_limit_contributor,
             )
@@ -389,7 +453,7 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
                 if submitter.lower() not in cfg.rate_limit_unlimited:
                     requests = cfg.rate_limit_pr_requests
             admission = db.admit_submission(
-                delivery_id=x_github_delivery,
+                delivery_id=delivery_id,
                 login=submitter,
                 repo=decision.repo,
                 since=since,
@@ -410,8 +474,8 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
                 log.info(
                     "rate_limited",
                     extra={
-                        "event": x_github_event,
-                        "delivery": x_github_delivery,
+                        "event": event,
+                        "delivery": delivery_id,
                         "login": submitter,
                         "association": decision.association,
                         "used": admission.used,
@@ -419,39 +483,43 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
                     },
                 )
                 db.record_event(
-                    delivery_id=x_github_delivery,
-                    event_type=x_github_event,
+                    delivery_id=delivery_id,
+                    event_type=event,
                     repo=decision.repo,
                     issue_key=decision.issue_key,
                     payload=payload,
                     state="skipped",
+                    platform=platform,
                     last_error=reason,
                 )
                 return JSONResponse(
-                    {"delivery": x_github_delivery, "state": "skipped", "reason": "rate_limited"},
+                    {"delivery": delivery_id, "state": "skipped", "reason": "rate_limited"},
                     status_code=202,
                 )
 
         inserted = db.record_event(
-            delivery_id=x_github_delivery,
-            event_type=x_github_event,
+            delivery_id=delivery_id,
+            event_type=event,
             repo=decision.repo,
             issue_key=decision.issue_key,
             payload=payload,
             state="queued",
+            platform=platform,
         )
         if inserted:
             pool: _AppPool = bag["pool"]
             pool.wake()
             target = pickup_reaction_target(decision, payload, db)
-            if target is not None and decision.repo is not None:
+            if (
+                target is not None
+                and decision.repo is not None
+                and (platform != "forgejo" or target[0] != "review_comment")
+            ):
                 pool.acknowledge(decision.repo, *target)
-            log.info(
-                "queued", extra={"event": x_github_event, "delivery": x_github_delivery, "key": decision.issue_key}
-            )
+            log.info("queued", extra={"event": event, "delivery": delivery_id, "key": decision.issue_key})
         else:
-            log.info("duplicate", extra={"event": x_github_event, "delivery": x_github_delivery})
-        return JSONResponse({"delivery": x_github_delivery, "state": "queued"}, status_code=202)
+            log.info("duplicate", extra={"event": event, "delivery": delivery_id})
+        return JSONResponse({"delivery": delivery_id, "state": "queued"}, status_code=202)
 
     # The legacy endpoints expose the same data and actions as the console API, so they share its auth.
     @app.post("/replay", dependencies=[Depends(console.require_console)])
@@ -468,12 +536,14 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
 
     @app.get("/events", dependencies=[Depends(console.require_console)])
     async def events(request: Request, limit: int = 50) -> dict[str, Any]:
+        cfg: Settings = request.app.state.bag["settings"]
         rows = request.app.state.bag["db"].list_events(limit=limit)
         return {
             "events": [
                 {
                     "delivery_id": r.delivery_id,
                     "event_type": r.event_type,
+                    "platform": r.platform or cfg.platform_for_repo(r.repo or ""),
                     "repo": r.repo,
                     "issue_key": r.issue_key,
                     "state": r.state,

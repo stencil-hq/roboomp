@@ -202,7 +202,7 @@ async def _fetch_thread(
                     created_at="",  # not exposed by IssueInfo
                 )
             )
-    except GitHubError as exc:
+    except (GitHubError, httpx.HTTPError) as exc:
         log.warning("thread body fetch failed", extra={"repo": repo, "n": number, "err": str(exc)})
 
     # 2. Conversation comments (issue OR PR conversation).
@@ -216,7 +216,7 @@ async def _fetch_thread(
                     created_at=c.created_at,
                 )
             )
-    except GitHubError as exc:
+    except (GitHubError, httpx.HTTPError) as exc:
         log.warning("thread comments fetch failed", extra={"err": str(exc)})
 
     if is_pr:
@@ -233,7 +233,7 @@ async def _fetch_thread(
                         line=r.line,
                     )
                 )
-        except GitHubError as exc:
+        except (GitHubError, httpx.HTTPError) as exc:
             log.warning("thread review-comments fetch failed", extra={"err": str(exc)})
         # 4. Top-level reviews (summaries).
         try:
@@ -247,7 +247,7 @@ async def _fetch_thread(
                         state=rv.state,
                     )
                 )
-        except GitHubError as exc:
+        except (GitHubError, httpx.HTTPError) as exc:
             log.warning("thread reviews fetch failed", extra={"err": str(exc)})
 
     # ISO 8601 strings sort chronologically. Body has no timestamp so it
@@ -281,7 +281,11 @@ async def _resolve_repo_and_issue(
     github: GitHubBackend,
     payload: Mapping[str, Any],
 ) -> tuple[RepoInfo, IssueInfo]:
-    repo, issue = parse_issue_payload(payload)
+    repository = payload["repository"]
+    repo = None
+    if not (repository.get("default_branch") and repository.get("clone_url")):
+        repo = await github.get_repo(repository["full_name"])
+    repo, issue = parse_issue_payload(payload, repo=repo)
     if not issue.body:
         # Webhook payloads sometimes omit body; refetch to be safe.
         try:
@@ -1019,13 +1023,47 @@ async def handle_review(
         )
     comment = payload.get("comment") or {}
     user = comment.get("user") or {}
+    body = str(comment.get("body") or "")
+    author = str(user.get("login") or "")
+    path = str(comment.get("path") or "")
+    line = comment.get("line") or comment.get("original_line")
+    start_line = comment.get("start_line") or comment.get("original_start_line")
+    thread: tuple[ThreadMessage, ...] = ()
+    if settings.platform_for_repo(repo_full) == "forgejo":
+        review = payload.get("review") or {}
+        review_id = review.get("id") or comment.get("pull_request_review_id")
+        comment_id = comment.get("id")
+        inline_id = comment_id if not review and isinstance(comment_id, int) else None
+        if author and (review or review_id is not None):
+            try:
+                feedback = await github.get_review_feedback(
+                    repo_full,
+                    pr_number,
+                    review_id=review_id if isinstance(review_id, int) else None,
+                    author=author,
+                    body=body,
+                    comment_id=inline_id,
+                )
+            except (GitHubError, httpx.HTTPError) as exc:
+                log.warning("review feedback fetch failed", extra={"repo": repo_full, "pr": pr_number, "err": str(exc)})
+            else:
+                if feedback is not None:
+                    body = feedback.body or body
+                    if (feedback.path and feedback.path != path) or (
+                        feedback.line is not None and feedback.line != line
+                    ):
+                        start_line = None
+                    path = feedback.path or path
+                    line = feedback.line if feedback.line is not None else line
+        thread = await _fetch_thread(github, repo_full, pr_number, is_pr=True)
+        if not body.strip():
+            return
     review_payload = {
-        "author": str(user.get("login") or ""),
-        "body": str(comment.get("body") or ""),
-        "path": str(comment.get("path") or ""),
-        "line": comment.get("line"),
-        "start_line": comment.get("start_line"),
-        "original_line": comment.get("original_line"),
+        "author": author,
+        "body": body,
+        "path": path,
+        "line": line,
+        "start_line": start_line,
     }
     inputs = TaskInputs(
         settings=settings,
@@ -1046,6 +1084,7 @@ async def handle_review(
         inputs=inputs,
         pr_number=pr_number,
         review_payload=review_payload,
+        thread=thread,
     )
 
 

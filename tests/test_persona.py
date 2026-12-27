@@ -175,6 +175,22 @@ def test_resume_triage_renders_branch_and_issue() -> None:
     assert "fetch_issue_thread" in out
 
 
+def test_followup_review_prompt_includes_unanchored_feedback_and_thread() -> None:
+    out = persona.followup_review(
+        repo=_Repo(),
+        workspace=_Workspace(),
+        pr_number=12,
+        comment_author="reviewer",
+        comment_body="Handle EOF",
+        comment_path="",
+        comment_line_range="",
+        thread=(ThreadMessage(kind="comment", author="reader", body="Earlier discussion", created_at=""),),
+    )
+    assert "Handle EOF" in out
+    assert "## PR conversation" in out and "Earlier discussion" in out
+    assert "``" not in out
+
+
 def test_kickoff_pr_review_formats_head_repo_and_origin_base() -> None:
     out = persona.kickoff_pr_review(
         repo=_Repo(),
