@@ -139,3 +139,17 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential pkg-config libssl-dev clang libclang-dev cmake make ninja-build unzip \
     && rm -rf /var/lib/apt/lists/*
+
+# kache, a compile cache for Rust. Off until a manifest sets `RUSTC_WRAPPER`
+# (README.md, "Compile cache"). Builders and agents MUST run the same version:
+# older ones key units differently.
+RUN set -eu; \
+    case "$(uname -m)" in \
+        x86_64) sum=8777f1ed84f04a5951e1d556599e5ab5fbd25ce7f547e324a9392b7c82db958f ;; \
+        aarch64) sum=5e7e27f5fedf0370003ea36f1c18b5493d58f0802830026a6d818fd2748cf7f0 ;; \
+        *) echo "no kache build for $(uname -m)" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSLo /tmp/kache.tar.gz "https://github.com/kunobi-ninja/kache/releases/download/v2.6.0/kache-$(uname -m)-unknown-linux-musl.tar.gz"; \
+    echo "$sum  /tmp/kache.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/kache.tar.gz -C /usr/local/bin --no-same-owner kache kache-engine; \
+    rm /tmp/kache.tar.gz

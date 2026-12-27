@@ -49,6 +49,8 @@ services:
       - robomp_internal
     volumes:
       - robomp_data:/data
+      - toolchains:/data/toolchains
+      - kache_main:/data/cache/kache-main:ro
       - ./robomp.toml:/config/robomp.toml:ro
     ports:
       - "127.0.0.1:${ROBOMP_HOST_PORT:-8080}:8080"
@@ -92,6 +94,28 @@ services:
       retries: 3
       start_period: 30s
 
+  # Builds main into the compile cache agents read ([workspace.follow]). Agents
+  # run what is in there, so nothing of theirs reaches this container: its /data
+  # is its own, holding the same paths as robomp's.
+  compile-cache:
+    image: ghcr.io/stencil-hq/roboomp:dev
+    restart: unless-stopped
+    init: true
+    depends_on:
+      robomp:
+        condition: service_healthy
+    entrypoint: ["robomp", "cache", "follow", "can1357/oh-my-pi"]
+    environment:
+      ROBOMP_CONFIG: /config/robomp.toml
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpu_shares: 256
+    volumes:
+      - compile_cache:/data
+      - toolchains:/data/toolchains:ro
+      - kache_main:/data/cache/kache-main
+      - ./robomp.toml:/config/robomp.toml:ro
+
 networks:
   default: {}
   # robomp <-> gh-proxy only: no egress, no ingress from outside the project.
@@ -100,3 +124,8 @@ networks:
 
 volumes:
   robomp_data: {}
+  toolchains: {}
+  # Keep all of them on one filesystem, with reflinks (XFS, Btrfs) if possible:
+  # a cache hit is then a clone rather than a copy.
+  compile_cache: {}
+  kache_main: {}

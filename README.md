@@ -208,6 +208,77 @@ build_command = ["bun", "run", "build:native"]
 build_on_miss = true
 ```
 
+### Which cache for what
+
+| Cache | Shared by | Written by | Trimmed by |
+|---|---|---|---|
+| `shared_caches` (Cargo registry, rustup, uv) | all agents; pull requests read it if its `pr_check` passes | agents on trusted work | the tool itself |
+| `shared_caches` with `per_slot` (Cargo's target directory) | later tasks on the same slot | that slot | `max_gb`, after each task |
+| compile cache, main store (`follow`) | all agents and pull requests | only `robomp cache follow` | `KACHE_MAX_SIZE` |
+| compile cache, slot store | later tasks on the same slot | that slot | `KACHE_MAX_SIZE` |
+| `private_caches` | one workspace | its agent | released with the workspace |
+| `[[artifact_caches]]` | all agents and pull requests | trusted work and `robomp cache warm` | `max_entries_per_repo`, `max_bytes` |
+
+Anything written by a contributor's pull request stays in its workspace.
+
+### Compile cache (Rust)
+
+Every workspace is a new checkout, so Cargo rebuilds a whole workspace for each task even when nothing changed. [kache](https://github.com/kunobi-ninja/kache) (in the `:dev` image) stores each compiled crate under a hash of what went into it and restores it anywhere. One trusted builder fills a store from the default branch; agents read it and keep what they build themselves in a store of their own:
+
+```toml
+[[profiles.rs.workspace.shared_caches]]
+name = "rustup"
+path = "/data/cache/rustup"
+env = "RUSTUP_HOME"
+pr_check = "cargo --version"             # before cargo's: that check runs cargo
+
+[[profiles.rs.workspace.shared_caches]]
+name = "cargo"
+path = "/data/cache/cargo"
+env = "CARGO_HOME"
+pr_check = "cargo fetch --locked --offline --target x86_64-unknown-linux-gnu"
+
+[[profiles.rs.workspace.shared_caches]]
+name = "target"
+path = "/data/cache/target"
+env = "CARGO_TARGET_DIR"
+per_slot = true
+max_gb = 40
+
+[[profiles.rs.workspace.shared_caches]]
+name = "kache"
+path = "/data/cache/kache"
+env = "KACHE_CACHE_DIR"
+per_slot = true
+
+[profiles.rs.workspace.env]
+RUSTC_WRAPPER = "kache"
+CARGO_INCREMENTAL = "0"                  # incremental builds bypass kache
+KACHE_READONLY_STORE = "/data/cache/kache-main"
+KACHE_MAX_SIZE = "10GiB"
+KACHE_TRUST_DAEMON_EXECUTION = "1"
+
+[profiles.rs.workspace.follow]
+commands = [                             # what agents and gates compile
+  "cargo clippy --workspace --all-targets --locked --keep-going",
+  "cargo test --workspace --no-run --locked",
+]
+env = { KACHE_CACHE_DIR = "/data/cache/kache-main", KACHE_RUNTIME_DIR = "/data/kache-run", KACHE_READONLY_STORE = "", KACHE_MAX_SIZE = "100GiB" }
+```
+
+Then run `robomp cache follow owner/repo` as a service of its own, as in [`examples/tern/compose.yml`](examples/tern/compose.yml). It checks the default branch every 5 minutes (`--every`) and builds new commits from empty build directories, so that everything still in use counts as used when kache evicts the oldest entries. Give it its own `/data` and no credentials: only the store is shared with the agents, and they must not be able to write to it.
+
+A unit is only found if everything that went into it is the same for the builder and the agent:
+
+- **Paths**: `CARGO_HOME` and `RUSTUP_HOME` must be the same path in both containers. The checkout and the target directory may differ.
+- **Toolchain**: pin `rust-src` in `rust-toolchain.toml`, as kache keys every crate by whether it is installed. One agent installing it by hand otherwise cuts everyone off from the store.
+- **Source**: `env!("CARGO_MANIFEST_DIR")` ties a crate, and all crates that depend on it, to one checkout. Read the variable at run time in tests, and use relative `include_*!` paths.
+- **Flags**: `follow.commands` must build with the profiles, features and `RUSTFLAGS` agents use. With `[resolver] feature-unification = "workspace"` in `.cargo/config.toml`, a `--workspace` build also covers `-p` builds.
+
+To see how it does, run `kache report --since 1h` as a slot, with its `KACHE_CACHE_DIR`: a fresh checkout of the default branch should be above 90% hits. If it is not, build one crate with `KACHE_LOG=trace` on both sides and compare the lines containing `[key:<crate>]`; the first one that differs is the cause. Agents that edit a crate always rebuild it and what depends on it.
+
+To reset the cache, stop the service and delete the store and the service's `/data`. Both are rebuilt.
+
 ## Profiles & multi-repo
 
 Built-in profiles: `builtin:python-uv`, `builtin:rust-cargo`, `builtin:node-bun`, `builtin:go`. Any profile may `extends` another (built-in or yours); chains resolve base-first.
@@ -327,7 +398,7 @@ Taxonomy:
 
 - `examples/python-uv/` — extends `builtin:python-uv` (uv + ruff + pytest).
 - `examples/rust-cargo/` — extends `builtin:rust-cargo` (cargo fmt / clippy / test).
-- `examples/oh-my-pi/` — full monorepo setup on the `:dev` image: Bun + Rust natives via `[toolchains]`, artifact caches with `build_on_miss`, default-branch prompt fragments, and a zero-Dockerfile `compose.yml`.
+- `examples/oh-my-pi/` — full monorepo setup on the `:dev` image: Bun + Rust natives via `[toolchains]`, artifact caches with `build_on_miss`, default-branch prompt fragments, a compile cache for its crates, and a zero-Dockerfile `compose.yml`.
 - `examples/tern/` — `stencil-hq/tern` native GPU UI workspace: Rust 2024 nightly via `rustup` + `just` gates (fmt / boundary / clippy / test), Bun CSS/TS lint, `uv`, Go SDK, default-branch prompt fragments, and a thin `Dockerfile` adding the Mesa headless GPU layer over `:dev`.
 
 Copy the example into `./config/` (or its `[profiles.*]` block into your `robomp.toml`) and point `[repos."owner/repo"]` at it.

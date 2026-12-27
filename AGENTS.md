@@ -17,6 +17,14 @@ Webhook → durable queue → async dispatcher → per-issue git checkout → om
 7. Inside the subprocess the agent uses **built-in omp tools** (read/edit/write/bash/lsp, scoped to the worktree) and **host tools** from `host_tools.py` (the only surface allowed to mutate GitHub or write audit rows).
 8. Success → event `state='done'`. Exception → `state='failed'` with a credential-redacted traceback in `events.last_error`. The `_inflight` slot is released either way.
 
+## Caching
+
+README.md, "Build system & caching", lists every cache and how to set up the compile cache. The rules code here must keep:
+
+- What a contributor's pull request writes never reaches a cache another run reads. `sandbox._prepare_slot_runtime_env` gives such runs private directories, except shared ones whose `pr_check` passed (`host_tools._open_shared_caches`); those are readable through file modes, never writable.
+- `follow.py` output is trusted by every run. It runs in its own container, as a user no slot has, without credentials, and reads nothing agents can write.
+- Every cache has a limit. A new one needs one too: `max_gb`, `max_bytes`, or the tool's own.
+
 ## Key Directories
 
 - `src/robomp/` — package (see "Important Files").
@@ -42,6 +50,7 @@ uv run robomp provision                      # toolchains (mise), gateway models
 uv run robomp doctor --online                # diagnostics incl. forge + gateway reachability
 uv run robomp labels sync --dry-run          # preview taxonomy label changes
 uv run robomp cache warm                     # build missing artifact caches
+uv run robomp cache follow owner/repo --once # fill the compile cache from the default branch
 uv run robomp serve
 ```
 

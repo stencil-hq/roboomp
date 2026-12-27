@@ -130,6 +130,7 @@ def test_oh_my_pi_layers_rust_extras_on_node_bun_preset() -> None:
     assert {cache.env: cache.path for cache in profile.workspace.shared_caches} == {
         "CARGO_HOME": "/data/cache/cargo",
         "CARGO_TARGET_DIR": "/data/cache/cargo-target",
+        "KACHE_CACHE_DIR": "/data/cache/kache",
         "RUSTUP_HOME": "/data/cache/rustup",
     }
     assert profile.workspace.env["CARGO_TERM_COLOR"] == "never"

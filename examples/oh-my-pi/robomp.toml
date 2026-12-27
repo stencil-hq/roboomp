@@ -59,34 +59,80 @@ timeout = 3600
 tools = { bun = "1.5.0" }
 rustup = true
 
-[profiles.oh-my-pi.workspace]
-# OMP_NATIVE_CARGO_PROFILE selects the `ci` cargo profile for the natives build.
-env = { CARGO_TERM_COLOR = "never", OMP_NATIVE_CARGO_PROFILE = "ci" }
-
 [[profiles.oh-my-pi.workspace.bootstrap]]
 name = "bun-install"
 recipe = "bun-install"
 timeout = 600
 
-# The Cargo registry and rustup toolchain are safe to share across slots (cargo
-# and rustup lock them; under /data/cache, closed to contributors' PRs). Build
-# output is per slot: build scripts chmod files they rewrite, which fails on
-# another slot UID's files.
+# Keeps the shared registry complete, which is what lets pull requests use it.
+[[profiles.oh-my-pi.workspace.bootstrap]]
+name = "cargo-fetch"
+command = ["cargo", "fetch", "--locked", "--target", "x86_64-unknown-linux-gnu"]
+timeout = 600
+best_effort = true
+
+# The rustup toolchain and the Cargo registry are safe to share across slots:
+# their tools lock them. A contributor's PR may read them, never write them, as
+# long as they hold all its checkout needs. Its builds then find crates and
+# compiler under the paths the compile cache knows.
+[[profiles.oh-my-pi.workspace.shared_caches]]
+name = "rustup"
+path = "/data/cache/rustup"
+env = "RUSTUP_HOME"
+pr_check = "cargo --version"
+
 [[profiles.oh-my-pi.workspace.shared_caches]]
 name = "cargo"
 path = "/data/cache/cargo"
 env = "CARGO_HOME"
+pr_check = "cargo fetch --locked --offline --target x86_64-unknown-linux-gnu"
 
+# Build output is per slot: build scripts chmod files they rewrite, which fails
+# on another slot UID's files.
 [[profiles.oh-my-pi.workspace.shared_caches]]
 name = "cargo-target"
 path = "/data/cache/cargo-target"
 env = "CARGO_TARGET_DIR"
 per_slot = true
+max_gb = 20
 
+# What a slot compiled itself, on top of the store `follow` fills from main.
+# kache keeps it under KACHE_MAX_SIZE.
 [[profiles.oh-my-pi.workspace.shared_caches]]
-name = "rustup"
-path = "/data/cache/rustup"
-env = "RUSTUP_HOME"
+name = "kache"
+path = "/data/cache/kache"
+env = "KACHE_CACHE_DIR"
+per_slot = true
+
+[profiles.oh-my-pi.workspace.env]
+CARGO_TERM_COLOR = "never"
+# The cargo profile of the natives build.
+OMP_NATIVE_CARGO_PROFILE = "ci"
+# Incremental builds bypass the compile cache.
+CARGO_INCREMENTAL = "0"
+RUSTC_WRAPPER = "kache"
+KACHE_READONLY_STORE = "/data/cache/kache-main"
+KACHE_MAX_SIZE = "5GiB"
+KACHE_TRUST_DAEMON_EXECUTION = "1"
+
+# `robomp cache follow can1357/oh-my-pi` (the compile-cache service) builds main
+# with these, into the store every agent reads and none can write. They match
+# what the natives artifact, `bun run check` and `bun run test` compile.
+[profiles.oh-my-pi.workspace.follow]
+commands = [
+  "bun install --frozen-lockfile --ignore-scripts",
+  "bun --cwd=packages/natives run build",
+  "OMP_FORCE_RUST_TASKS=1 bun scripts/run-rs-task.ts lint:rs",
+  "cargo test --workspace --no-run --locked",
+  "kache report --since 1h",
+]
+
+[profiles.oh-my-pi.workspace.follow.env]
+KACHE_CACHE_DIR = "/data/cache/kache-main"
+KACHE_RUNTIME_DIR = "/data/kache-run"
+KACHE_READONLY_STORE = ""
+KACHE_MAX_SIZE = "40GiB"
+CARGO_BUILD_JOBS = "8"
 
 # Build the native addon on cache misses; Bun bootstrap does not run scripts.
 [[profiles.oh-my-pi.artifact_caches]]
