@@ -273,7 +273,7 @@ A unit is only found if everything that went into it is the same for the builder
 - **Paths**: `CARGO_HOME` and `RUSTUP_HOME` must be the same path in both containers. The checkout and the target directory may differ.
 - **Toolchain**: pin `rust-src` in `rust-toolchain.toml`, as kache keys every crate by whether it is installed. One agent installing it by hand otherwise cuts everyone off from the store.
 - **Source**: `env!("CARGO_MANIFEST_DIR")` ties a crate, and all crates that depend on it, to one checkout. Read the variable at run time in tests, and use relative `include_*!` paths.
-- **Flags**: `follow.commands` must build with the profiles, features and `RUSTFLAGS` agents use. With `[resolver] feature-unification = "workspace"` in `.cargo/config.toml`, a `--workspace` build also covers `-p` builds.
+- **Flags**: `follow.commands` must build with the profiles, features and `RUSTFLAGS` agents use. With `[resolver] feature-unification = "workspace"` in `.cargo/config.toml`, a `--workspace` build also covers `-p` builds, unless the profile sets `lto = "off"`: cargo passes that on to proc macros' dependencies only when it builds a proc-macro crate itself. Use `lto = false` with `rustflags = ["-Clto=off"]`.
 
 To see how it does, run `kache report --since 1h` as a slot, with its `KACHE_CACHE_DIR`: a fresh checkout of the default branch should be above 90% hits. If it is not, build one crate with `KACHE_LOG=trace` on both sides and compare the lines containing `[key:<crate>]`; the first one that differs is the cause. Agents that edit a crate always rebuild it and what depends on it.
 
