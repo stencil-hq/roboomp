@@ -66,7 +66,6 @@ def reset_index_cache() -> None:
 
 def render_index(
     *,
-    auth_enabled: bool,
     brand_name: str = "roboomp",
     forge_web_url: str = "https://github.com",
     release_sentinel_enabled: bool = False,
@@ -75,14 +74,11 @@ def render_index(
 
     The config lands inside a `<script type="application/json">` block that the
     page parses at startup. It holds no secret (anything on the host can fetch
-    the page): `authEnabled` says whether a replay token is configured, which
-    the browser exchanges for a session cookie at `/api/session` (false: the
-    console is open); the brand name labels the UI, the forge web URL roots
+    the page): the brand name labels the UI, the forge web URL roots
     issue/PR/release links, and the release-sentinel flag decides whether the
     Releases panel is shown.
     """
     config = {
-        "authEnabled": auth_enabled,
         "brandName": brand_name,
         "forgeWebUrl": forge_web_url.rstrip("/"),
         "releaseSentinelEnabled": release_sentinel_enabled,

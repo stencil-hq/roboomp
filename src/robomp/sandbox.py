@@ -55,6 +55,7 @@ import secrets
 import shutil
 import stat
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -488,6 +489,17 @@ def _slot_pids(slot_uid: int, proc_root: Path = Path("/proc")) -> tuple[int, ...
 
 
 _REAP_TIMEOUT = 10.0
+# Only the effective UID is the target's. The real and saved ones belong to no
+# process, so those about to die can neither signal, trace nor read the reaper.
+_REAPER_UID_OFFSET = 10_000
+_REAPER = """
+import os, sys
+target, own = map(int, sys.argv[1:])
+os.setgroups([])
+os.setresgid(own, own, own)
+os.setresuid(own, target, own)
+os.kill(-1, 9)
+"""
 # Directories any slot can leave files in: world-writable, shared by the container.
 _SHARED_TMP_ROOTS = tuple(map(Path, ("/tmp", "/var/tmp", "/dev/shm", "/run/lock", "/dev/mqueue")))
 
@@ -509,15 +521,15 @@ def _reap_slot(slot_uid: int | None) -> None:
     while pids := _slot_pids(slot_uid):
         if time.monotonic() > deadline:
             raise RuntimeError(f"slot user {slot_uid} still has processes: {pids[:10]}")
-        # `kill -1` as that user reaches all of its processes at once. Killing
-        # them one by one loses against a process that keeps forking.
+        # One `kill(-1)` with that user's rights reaches all of its processes at
+        # once. Killing them one by one loses against one that keeps forking.
         subprocess.run(
-            ["sh", "-c", "kill -s KILL -- -1"],
+            [sys.executable, "-I", "-S", "-c", _REAPER, str(slot_uid), str(slot_uid + _REAPER_UID_OFFSET)],
             cwd="/",
+            env={},
             check=False,
             capture_output=True,
             timeout=_REAP_TIMEOUT,
-            **_slot_subprocess_kwargs(slot_uid),
         )
         time.sleep(0.02)
     for tmp_root in _SHARED_TMP_ROOTS:
@@ -580,10 +592,37 @@ def _prepare_slot_tmpdir(workspace: Workspace, slot_uid: int | None) -> Path:
     return tmpdir
 
 
-def _slot_subprocess_kwargs(slot_uid: int | None, *, slot_group: str = "omp", caches: bool = False) -> dict[str, Any]:
+_BUILD_GUARD = """\
+#!/bin/sh
+echo "native builds are blocked in this slot: call the request_build_slot tool, and this session continues in one that can build" >&2
+exit 1
+"""
+
+
+def build_guard_env(toolchains_root: Path) -> dict[str, str]:
+    """Env that makes every Cargo compile fail with a pointer to `request_build_slot`.
+
+    Cargo runs each rustc through `RUSTC_WRAPPER`, so this also catches builds
+    started by scripts, while `cargo fmt` and `cargo metadata` keep working. The
+    script lives with the toolchains: the orchestrator may run as root and must
+    not write into a workspace, where PR code could plant a symlink.
+    """
+    guard = toolchains_root / "native-build-guard"
+    if not guard.is_file() or guard.read_text(encoding="utf-8") != _BUILD_GUARD:
+        guard.parent.mkdir(parents=True, exist_ok=True)
+        guard.write_text(_BUILD_GUARD, encoding="utf-8")
+        guard.chmod(0o755)
+    return {"RUSTC_WRAPPER": str(guard)}
+
+
+def _slot_subprocess_kwargs(
+    slot_uid: int | None, *, slot_group: str = "omp", caches: bool = False, shared: bool = True
+) -> dict[str, Any]:
     """Return subprocess identity kwargs for commands that should run as a slot.
 
-    `caches` opens the shared tool caches, see `_resolve_cache_gid`.
+    `caches` opens the shared tool caches, see `_resolve_cache_gid`. Without
+    `shared` the process is in no group but the user's own, so it cannot read
+    the clone pools either.
 
     `preexec_fn` is intentionally avoided: the worker runs tasks in threads,
     and `subprocess` warns that `preexec_fn` is unsafe in multithreaded
@@ -596,7 +635,10 @@ def _slot_subprocess_kwargs(slot_uid: int | None, *, slot_group: str = "omp", ca
     return {
         "user": slot_uid,
         "group": slot_uid,
-        "extra_groups": [_resolve_slot_gid(slot_group), *((_resolve_cache_gid(slot_group),) if caches else ())],
+        "extra_groups": [
+            *((_resolve_slot_gid(slot_group),) if shared else ()),
+            *((_resolve_cache_gid(slot_group),) if caches else ()),
+        ],
         "umask": 0o002,
     }
 
@@ -681,9 +723,10 @@ def _mkdirs_as_slot(paths: Iterable[Path], slot_uid: int | None, *, slot_group: 
     elif missing:
         subprocess.run(
             ["mkdir", "-p", "--", *map(str, missing)],
+            env={"PATH": os.environ.get("PATH", os.defpath)},
             check=True,
             timeout=_DEFAULT_SANDBOX_SUBPROCESS_TIMEOUT,
-            **_slot_subprocess_kwargs(slot_uid, slot_group=slot_group),
+            **_slot_subprocess_kwargs(slot_uid, slot_group=slot_group, shared=False),
         )
 
 
@@ -868,6 +911,68 @@ def _has_checkout(repo_dir: Path) -> bool:
     """Whether `repo_dir` is a complete repository of its own; a worktree's `.git` is a file."""
     git_dir = repo_dir / ".git"
     return not repo_dir.is_symlink() and not git_dir.is_symlink() and git_dir.is_dir()
+
+
+def populate_artifact_caches(
+    cache: ArtifactCache | None,
+    workspace: Workspace,
+    *,
+    profile: RepoProfile,
+    slot_uid: int | None,
+    keyed_by: tuple[Path, int] | None = None,
+) -> None:
+    """Copy cached build artifacts into the worktree for every configured spec that hits.
+
+    Best-effort per spec: a key or populate failure is logged and the
+    remaining specs still run. The output dir is NOT required to exist —
+    a miss creates nothing, a hit implies this source state produces the
+    artifacts, so creating the dir is correct.
+
+    `keyed_by` names another checkout of the same commit, and its slot, to
+    compute the keys in: that runs git with access to the clone pools.
+    """
+    if cache is None or not profile.artifact_caches:
+        return
+    key_dir, key_uid = keyed_by or (workspace.repo_dir, slot_uid)
+    owner = (slot_uid, slot_uid) if _slot_permissions_active(slot_uid) and slot_uid is not None else None
+    for spec in profile.artifact_caches:
+        try:
+            key = artifact_compute_key(key_dir, spec, slot_uid=key_uid)
+        except (subprocess.SubprocessError, RuntimeError, OSError) as exc:
+            log.debug(
+                "artifact_cache key compute failed",
+                extra={
+                    "workspace": workspace.workspace_key,
+                    "spec": spec.name,
+                    "err": redact_credentials(str(exc)),
+                },
+            )
+            continue
+        try:
+            hit = cache.populate_workspace(
+                spec,
+                workspace.repo_full_name,
+                key,
+                workspace.repo_dir / spec.output_dir,
+                owner=owner,
+            )
+        except OSError as exc:
+            log.warning(
+                "artifact_cache populate failed",
+                extra={"workspace": workspace.workspace_key, "spec": spec.name, "key": key, "err": str(exc)},
+            )
+            continue
+        log.info(
+            "artifact_cache",
+            extra={
+                "action": "hit" if hit is not None else "miss",
+                "workspace": workspace.workspace_key,
+                "repo": workspace.repo_full_name,
+                "spec": spec.name,
+                "key": key,
+                "files": [p.name for p in hit.files] if hit is not None else [],
+            },
+        )
 
 
 class SandboxManager:
@@ -1389,55 +1494,7 @@ class SandboxManager:
         profile: RepoProfile,
         slot_uid: int | None = None,
     ) -> None:
-        """Copy cached build artifacts into the worktree for every configured spec that hits.
-
-        Best-effort per spec: a key or populate failure is logged and the
-        remaining specs still run. The output dir is NOT required to exist —
-        a miss creates nothing, a hit implies this source state produces the
-        artifacts, so creating the dir is correct.
-        """
-        cache = self.artifact_cache
-        if cache is None or not profile.artifact_caches:
-            return
-        owner = (slot_uid, slot_uid) if _slot_permissions_active(slot_uid) and slot_uid is not None else None
-        for spec in profile.artifact_caches:
-            try:
-                key = artifact_compute_key(workspace.repo_dir, spec, slot_uid=slot_uid)
-            except (subprocess.SubprocessError, RuntimeError, OSError) as exc:
-                log.debug(
-                    "artifact_cache key compute failed",
-                    extra={
-                        "workspace": workspace.workspace_key,
-                        "spec": spec.name,
-                        "err": redact_credentials(str(exc)),
-                    },
-                )
-                continue
-            try:
-                hit = cache.populate_workspace(
-                    spec,
-                    workspace.repo_full_name,
-                    key,
-                    workspace.repo_dir / spec.output_dir,
-                    owner=owner,
-                )
-            except OSError as exc:
-                log.warning(
-                    "artifact_cache populate failed",
-                    extra={"workspace": workspace.workspace_key, "spec": spec.name, "key": key, "err": str(exc)},
-                )
-                continue
-            log.info(
-                "artifact_cache",
-                extra={
-                    "action": "hit" if hit is not None else "miss",
-                    "workspace": workspace.workspace_key,
-                    "repo": workspace.repo_full_name,
-                    "spec": spec.name,
-                    "key": key,
-                    "files": [p.name for p in hit.files] if hit is not None else [],
-                },
-            )
+        populate_artifact_caches(self.artifact_cache, workspace, profile=profile, slot_uid=slot_uid)
 
     def remove_workspace(self, *, repo: str, number: int | str) -> None:
         with self._repo_lock(repo):

@@ -55,6 +55,7 @@ from robomp.sandbox import (
     _prepare_slot_runtime_env,
     _resolve_cache_gid,
     _safe_directory_env,
+    build_guard_env,
     is_pr_head_branch,
 )
 from robomp.steering import Speaker
@@ -205,9 +206,11 @@ def _stage_agent_home(agent_home: Path) -> None:
             # config; keep it out of the read-only normalization below.
             dirs[:] = [d for d in dirs if d != "run"]
         try:
-            root_path.chmod(0o755)
-            if chown_to_root:
-                os.chown(root_path, 0, 0)
+            # `robomp provision` decides who may enter the HOME itself.
+            if root_path != agent_home:
+                root_path.chmod(0o755)
+                if chown_to_root:
+                    os.chown(root_path, 0, 0)
         except OSError as exc:
             log.warning("Failed to normalize agent home directory %s: %s", root_path, exc)
 
@@ -301,27 +304,9 @@ def _task_timeout(settings: Settings, repo_profile: RepoProfile, task_kind: str)
     return settings.task_timeout_seconds
 
 
-_BUILD_GUARD = """\
-#!/bin/sh
-echo "native builds are blocked in this slot: call the request_build_slot tool, and this session continues in one that can build" >&2
-exit 1
-"""
-
-
-def _build_guard_env(settings: Settings) -> dict[str, str]:
-    """Env that makes every Cargo compile fail with a pointer to `request_build_slot`.
-
-    Cargo runs each rustc through `RUSTC_WRAPPER`, so this also catches builds
-    started by scripts, while `cargo fmt` and `cargo metadata` keep working. The
-    script lives with the toolchains: the orchestrator may run as root and must
-    not write into a workspace, where PR code could plant a symlink.
-    """
-    guard = settings.toolchains_root / "native-build-guard"
-    if not guard.is_file() or guard.read_text(encoding="utf-8") != _BUILD_GUARD:
-        guard.parent.mkdir(parents=True, exist_ok=True)
-        guard.write_text(_BUILD_GUARD, encoding="utf-8")
-        guard.chmod(0o755)
-    return {"RUSTC_WRAPPER": str(guard)}
+# All a run on a contributor's checkout gets of omp's own tools. None of them
+# starts a process there; commands go through the `run_code` host tool.
+_UNTRUSTED_TOOLS = ("read", "grep", "glob", "todo")
 
 
 def _verdict_opens_pr(inputs: TaskInputs, bindings: ToolBindings) -> bool:
@@ -750,8 +735,10 @@ def _run_rpc_blocking(
 
     # Fresh worktrees lack installed dependencies; run the repo's configured
     # bootstrap (idempotently) so the agent can build and run tests. It also
-    # decides which caches the environment below points at.
-    host_tools.bootstrap_workspace(bindings)
+    # decides which caches the environment below points at. In a contributor's
+    # checkout it would run their code as the agent; `run_code` does it instead.
+    if not untrusted:
+        host_tools.bootstrap_workspace(bindings)
     repo_profile = bindings.repo_profile
     rpc_env = _build_extra_env(settings)
     rpc_env.update(gateway_env(settings.gateway))
@@ -765,7 +752,7 @@ def _run_rpc_blocking(
         )
     )
     if inputs.light:
-        rpc_env.update(_build_guard_env(settings))
+        rpc_env.update(build_guard_env(settings.toolchains_root))
     rpc_env.update(_safe_directory_env(bindings.workspace.repo_dir))
     rpc_env.update(_git_identity_env(inputs.settings.resolved_author_name, inputs.settings.git_author_email))
     # Artifact caches that opt into `build_on_miss` are built (and captured)
@@ -864,6 +851,7 @@ def _run_rpc_blocking(
         provider=chosen_provider,
         thinking=chosen_thinking if chosen_thinking != "off" else None,
         append_system_prompt=append_system_prompt,
+        tools=_UNTRUSTED_TOOLS if untrusted else None,
         custom_tools=custom_tools,
         request_timeout=settings.request_timeout_seconds,
         startup_timeout=60.0,
@@ -1061,6 +1049,7 @@ async def run_task(
         abort=AbortController(),
         release=release_binding,
         repo_profile=repo_profile,
+        artifact_cache=inputs.artifact_cache,
     )
     # Seed consulted note IDs from prior tool calls on this issue (for `--continue` resumes).
     bindings.consulted_note_ids.update(inputs.db.consulted_note_ids_for_issue(bindings.issue_key))

@@ -19,11 +19,10 @@ def _embedded_config(html: str) -> tuple[str, dict[str, Any]]:
 
 
 def test_render_index_defaults() -> None:
-    html = render_index(auth_enabled=False)
+    html = render_index()
     assert "__ROBOMP_CONFIG__" not in html
     _, config = _embedded_config(html)
     assert config == {
-        "authEnabled": False,
         "brandName": "roboomp",
         "forgeWebUrl": "https://github.com",
         "releaseSentinelEnabled": False,
@@ -32,14 +31,12 @@ def test_render_index_defaults() -> None:
 
 def test_render_index_custom_values() -> None:
     html = render_index(
-        auth_enabled=True,
         brand_name="Acme Bot",
         forge_web_url="https://git.example.com/",
         release_sentinel_enabled=True,
     )
     _, config = _embedded_config(html)
     assert config == {
-        "authEnabled": True,
         "brandName": "Acme Bot",
         "forgeWebUrl": "https://git.example.com",
         "releaseSentinelEnabled": True,
@@ -48,7 +45,7 @@ def test_render_index_custom_values() -> None:
 
 def test_render_index_escapes_script_close() -> None:
     hostile = "</script><script>alert(1)</script>"
-    html = render_index(auth_enabled=True, brand_name=hostile)
+    html = render_index(brand_name=hostile)
     raw, config = _embedded_config(html)
     # The only `</script>` after the blob is the real closing tag; the payload
     # itself carries the escaped `<\/` form and still round-trips via JSON.

@@ -1,27 +1,23 @@
-// Console session state. Without a replay token the console is open. With
-// one, the browser authenticates with the HttpOnly `robomp_console` cookie
+// Console session state. The browser authenticates with the HttpOnly `robomp_console` cookie
 // (POST /api/session exchanges the token for it); JS never sees or sends the
 // token, and any 401 from the API drops the app back to the unlock gate.
 
 import { createSignal } from "solid-js";
-import { INJECTED } from "./config";
 
 export type AuthState =
   /** Waiting for GET /api/session. */
   | "checking"
-  /** No replay token configured: the console needs no unlock. */
-  | "open"
   /** Unauthenticated: show the unlock gate. */
   | "locked"
   | "unlocked";
 
-const [auth, setAuth] = createSignal<AuthState>(INJECTED.authEnabled ? "checking" : "open");
+const [auth, setAuth] = createSignal<AuthState>("checking");
 
 /** Current session state (reactive) and its setter (used by the gate). */
 export { auth, setAuth };
 
-/** The console app may mount: it is open, or this browser unlocked it. */
-export const admitted = (): boolean => auth() === "open" || auth() === "unlocked";
+/** The console app may mount: this browser unlocked it. */
+export const admitted = (): boolean => auth() === "unlocked";
 
 /** A request came back 401 "unauthenticated" (cookie missing, expired, token rotated or newly configured). */
 export function reportUnauthenticated(): void {

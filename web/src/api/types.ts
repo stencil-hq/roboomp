@@ -66,8 +66,6 @@ export interface RepoSummary {
 
 export interface SessionResponse {
   authenticated: boolean;
-  /** Absent on POST/DELETE responses. */
-  auth_enabled?: boolean;
 }
 
 // ─── GET /api/config ───

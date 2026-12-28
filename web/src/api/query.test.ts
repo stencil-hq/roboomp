@@ -21,9 +21,7 @@ test("stream backoff doubles to a 30s cap", () => {
 });
 
 test("injected config tolerates the raw sentinel and trims the forge URL", () => {
-  // Unknown config: assume auth so GET /api/session decides.
-  expect(parseInjectedConfig("__ROBOMP_CONFIG__").authEnabled).toBe(true);
   expect(parseInjectedConfig("{nope").brandName).toBe("roboomp");
-  const cfg = parseInjectedConfig('{"authEnabled":false,"brandName":"prod","forgeWebUrl":"https://gh.io//"}');
-  expect(cfg).toEqual({ authEnabled: false, brandName: "prod", forgeWebUrl: "https://gh.io", releaseSentinelEnabled: false });
+  const cfg = parseInjectedConfig('{"brandName":"prod","forgeWebUrl":"https://gh.io//"}');
+  expect(cfg).toEqual({ brandName: "prod", forgeWebUrl: "https://gh.io", releaseSentinelEnabled: false });
 });

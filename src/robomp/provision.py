@@ -347,13 +347,14 @@ def trim_slot_caches(caches: Iterable[SharedCacheSpec], slot_uid: int) -> None:
 
 
 def _own_by_root(agent_home: Path) -> None:
-    """`root:root`, `0755` dirs / `0644` files, skipping slot-writable `.omp/run`."""
+    """`root:root`, `0755` dirs / `0644` files, skipping `agent_home` itself and slot-writable `.omp/run`."""
     run_dir = agent_home / ".omp" / "run"
     for root, dirs, files in os.walk(agent_home):
         root_path = Path(root)
         dirs[:] = [d for d in dirs if root_path / d != run_dir]
-        os.chown(root, 0, 0)
-        os.chmod(root, 0o755)
+        if root_path != agent_home:
+            os.chown(root, 0, 0)
+            os.chmod(root, 0o755)
         for name in (*dirs, *files):
             entry = root_path / name
             st = entry.lstat()
@@ -576,6 +577,10 @@ def _provision_agent_home(
         if _is_root():
             _own_by_root(agent_home)
             _share_with_slots(run_dir, settings.slot_group)
+            # It can hold credentials (`home_files`, gateway headers), which are
+            # the agents' to read but not contributors' code (`robomp.code_user`).
+            os.chown(agent_home, 0, grp.getgrnam(settings.slot_group).gr_gid)
+            agent_home.chmod(0o750)
     return models_yml_path, tuple(dict.fromkeys(staged))
 
 

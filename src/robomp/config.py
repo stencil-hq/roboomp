@@ -48,6 +48,9 @@ ForgePlatform = Literal["github", "forgejo"]
 _LOADING_MANIFESTS: ContextVar[ManifestSet | None] = ContextVar("robomp_loading_manifests", default=None)
 _EMPTY_MANIFESTS = ManifestSet((FileConfig(),))
 
+# A slot's code user (`robomp.code_user`) is this far above the slot's own UID.
+CODE_UID_OFFSET = 1000
+
 # Auto-discovered `robomp.toml` when neither a path nor `ROBOMP_CONFIG` is
 # given; when absent, every `<its dir>/*/<its name>` is discovered instead.
 DEFAULT_CONFIG_PATH = Path("/config/robomp.toml")
@@ -509,6 +512,12 @@ class Settings(BaseSettings):
     def slot_uids(self) -> range:
         """UIDs of every agent slot: the regular ones, then the light ones."""
         return range(self.slot_uid_base, self.slot_uid_base + self.max_concurrency + self.light_concurrency)
+
+    @property
+    def code_uids(self) -> range:
+        """UIDs that run contributors' code, one per slot; see `robomp.code_user`."""
+        slots = self.slot_uids
+        return range(slots.start + CODE_UID_OFFSET, slots.stop + CODE_UID_OFFSET)
 
     @property
     def work_slot_uids(self) -> range:

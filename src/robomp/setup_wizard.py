@@ -110,8 +110,8 @@ def container_url(url: str) -> str:
 
 
 def generate_secrets(*, proxy: bool) -> dict[str, str]:
-    """A fresh webhook secret, plus the gh-proxy HMAC key in proxy mode; the console stays open (no replay token)."""
-    out = {"GITHUB_WEBHOOK_SECRET": secrets.token_hex(32)}
+    """Fresh webhook secret and console token, plus the gh-proxy HMAC key in proxy mode."""
+    out = {"GITHUB_WEBHOOK_SECRET": secrets.token_hex(32), "ROBOMP_REPLAY_TOKEN": secrets.token_hex(32)}
     if proxy:
         out["ROBOMP_GH_PROXY_HMAC_KEY"] = secrets.token_hex(32)
     return out

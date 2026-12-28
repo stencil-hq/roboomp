@@ -5,16 +5,13 @@
 // obtained at POST /api/session (see auth.ts).
 
 export interface InjectedConfig {
-  /** A replay token is configured; false means the console is open (no unlock). */
-  authEnabled: boolean;
   brandName: string;
   forgeWebUrl: string;
   releaseSentinelEnabled: boolean;
 }
 
-// Unknown (raw sentinel, garbage): assume auth and let GET /api/session decide.
+// Used for whatever the blob lacks (raw sentinel, garbage).
 const DEFAULTS: InjectedConfig = {
-  authEnabled: true,
   brandName: "roboomp",
   forgeWebUrl: "https://github.com",
   releaseSentinelEnabled: false,
@@ -33,7 +30,6 @@ export function parseInjectedConfig(text: string | null | undefined): InjectedCo
   if (parsed === null || typeof parsed !== "object") return DEFAULTS;
   const r = parsed as Record<string, unknown>;
   return {
-    authEnabled: r.authEnabled !== false,
     brandName: typeof r.brandName === "string" && r.brandName ? r.brandName : DEFAULTS.brandName,
     forgeWebUrl: typeof r.forgeWebUrl === "string" && r.forgeWebUrl ? r.forgeWebUrl.replace(/\/+$/, "") : DEFAULTS.forgeWebUrl,
     releaseSentinelEnabled: r.releaseSentinelEnabled === true,

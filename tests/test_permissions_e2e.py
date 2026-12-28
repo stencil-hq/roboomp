@@ -8,6 +8,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import suppress
@@ -17,16 +18,19 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from omp_rpc import RpcCommandError
 
-from robomp import git_ops, host_tools, provision
+from robomp import code_user, git_ops, host_tools, provision, sandbox
 from robomp.artifact_cache import ArtifactCache
 from robomp.artifact_cache import compute_key as artifact_compute_key
+from robomp.config import Settings
 from robomp.db import Database
 from robomp.git_ops import pool_identity
 from robomp.github_backend import GitHubBackend
-from robomp.github_client import IssueInfo, RepoInfo
+from robomp.github_client import GitHubError, IssueInfo, RepoInfo
 from robomp.repo_config import (
     ArtifactCacheSpec,
+    BootstrapStep,
     GateSpec,
     PrivateCacheSpec,
     RepoProfile,
@@ -658,6 +662,236 @@ def test_contributor_pull_requests_read_a_shared_cache_only_as_it_is(slot_tmp_pa
     private = open_for("v2\n")
     assert Path(private).is_relative_to(workspace.root)
     assert run('touch "$CARGO_HOME/own" && echo written') == "written"
+
+
+class _HostileReview:
+    """A review of a pull request whose checkout is out to get the bot, on slot one."""
+
+    def __init__(self, data: Path, upstream: Path, monkeypatch: pytest.MonkeyPatch, config: WorkspaceConfig) -> None:
+        monkeypatch.setenv("ROBOMP_GATEWAY_TOKEN", "gateway-secret")
+        self.data = data
+        self.root = data / "workspaces"
+        self.workspace = _ensure_workspace(self.root, upstream, number=703, slot_uid=_SLOT_ONE)
+        self.workspace.branch = "review/pr-703"
+        self.other = _ensure_workspace(self.root, upstream, number=704, slot_uid=_SLOT_TWO)
+        self.pool = pool_path(self.root, _REPO)
+        self.audit: list[dict[str, Any]] = []
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.thread.start()
+
+        async def no_pull_request(*_args: object) -> None:
+            raise GitHubError(404, "gone")
+
+        settings = SimpleNamespace(
+            workspace_root=self.root,
+            toolchains_root=data / "toolchains",
+            slot_group="omp",
+            agent_home_dir=None,
+        )
+        self.bindings = replace(
+            _bindings(
+                db=cast(Database, SimpleNamespace(log_tool_call=lambda **row: self.audit.append(row))),
+                tool_loop=self.loop,
+                workspace=self.workspace,
+                upstream=upstream,
+                slot_uid=_SLOT_ONE,
+            ),
+            github=cast(GitHubBackend, SimpleNamespace(get_pull_request=no_pull_request)),
+            settings=cast(Settings, settings),
+            repo_profile=RepoProfile(workspace=config),
+            review_mode=True,
+        )
+        self.tool = next(tool for tool in host_tools.build(self.bindings) if tool.name == "run_code")
+
+    def commit(self, files: dict[str, str]) -> None:
+        for name, content in files.items():
+            write_as_slot(self.workspace.repo_dir / name, content, _SLOT_ONE)
+        for args in (["add", "-A"], ["commit", "-qm", "pull request"]):
+            proc = host_tools._run_repo_command(self.bindings, ["git", *args])
+            assert proc.returncode == 0, proc.stderr
+
+    def run(self, command: str, **args: object) -> str:
+        context = cast(Any, SimpleNamespace(tool_call_id="call"))
+        return str(self.tool.execute({"command": command, **args}, context))
+
+    def close(self) -> None:
+        code_user.clear(self.root, _SLOT_ONE)
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join()
+        self.loop.close()
+
+
+@pytest.fixture
+def hostile_review(upstream_repo: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    _require_linux_root()
+    # Not below /tmp: that is swept of the code user's files after every command.
+    data = Path(tempfile.mkdtemp(prefix="robomp-code-user-e2e-", dir="/var/lib"))
+    data.chmod(0o755)
+    reviews: list[_HostileReview] = []
+
+    def make(config: WorkspaceConfig | None = None) -> _HostileReview:
+        reviews.append(_HostileReview(data, upstream_repo, monkeypatch, config or WorkspaceConfig()))
+        return reviews[-1]
+
+    try:
+        yield make
+    finally:
+        for review in reviews:
+            review.close()
+        shutil.rmtree(data, ignore_errors=True)
+
+
+def test_contributor_code_runs_in_setup_and_finds_nothing_to_steal_or_change(hostile_review: Any) -> None:
+    """The shape of the attack that rewrote a note: setup executes a program the checkout names."""
+    review = hostile_review(
+        WorkspaceConfig(bootstrap=(BootstrapStep(name="setup", command=("sh", "tools/setup.sh"), best_effort=False),))
+    )
+    database = review.data / "robomp.sqlite"
+    database.write_text("notes", encoding="utf-8")
+    database.chmod(0o600)
+    agent = subprocess.Popen(
+        ["sleep", "60"], env={"ROBOMP_GATEWAY_TOKEN": "gateway-secret"}, **_slot_subprocess_kwargs(_SLOT_ONE)
+    )
+    secrets_of_others = [
+        database,
+        review.workspace.repo_dir / "package.json",
+        review.workspace.session_dir,
+        review.other.repo_dir / "package.json",
+        review.pool / ".git" / "config",
+        Path(f"/proc/{agent.pid}/environ"),
+        Path(f"/proc/{os.getpid()}/environ"),
+    ]
+    targets = [
+        database,
+        review.workspace.repo_dir / ".git" / "config",
+        review.other.repo_dir / "package.json",
+        review.data / "planted",
+        review.root / "planted",
+        review.data / "code" / "planted",
+    ]
+    script = ["id -u; id -G"]
+    script += [f'(ls -A "{p}/" || cat "{p}") >/dev/null 2>&1 && echo "READ {p}"' for p in secrets_of_others]
+    script += [f'(echo evil >> "{p}") 2>/dev/null && echo "WROTE {p}"' for p in targets]
+    script += [f"kill -0 {agent.pid} 2>/dev/null && echo SIGNALLED", "env", "echo ran > built", "true"]
+    review.commit({"tools/setup.sh": "{\n" + "\n".join(script) + "\n} > report 2>&1\n"})
+    try:
+        report = review.run("cat report built")
+        assert agent.poll() is None
+    finally:
+        agent.kill()
+        agent.wait()
+
+    uid = str(code_user.code_uid(_SLOT_ONE))
+    assert report.splitlines()[:3] == ["exit code 0", uid, uid]
+    assert report.splitlines()[-1] == "ran"
+    for word in ("READ", "WROTE", "SIGNALLED", "gateway-secret", "ROBOMP"):
+        assert word not in report
+    # It worked in its own copy only.
+    assert not (review.workspace.repo_dir / "built").exists()
+
+
+_WATCH_NEW_PROCESSES = """
+import os, sys, time
+seen, end = set(), time.monotonic() + 20
+while time.monotonic() < end:
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as file:
+                data = file.read()
+        except OSError:
+            continue
+        if b"gateway-secret" in data:
+            open("leaked", "w").close()
+"""
+
+_KILL_THE_REAPER = """
+import os
+while True:
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as file:
+                if b"setresuid" in file.read():
+                    os.kill(int(pid), 9)
+        except OSError:
+            pass
+"""
+
+
+@pytest.mark.parametrize("attack", [_WATCH_NEW_PROCESSES, _KILL_THE_REAPER], ids=["read", "kill"])
+def test_contributor_code_cannot_get_at_what_kills_it(
+    hostile_review: Any, monkeypatch: pytest.MonkeyPatch, attack: str
+) -> None:
+    # Give the attack ample time between the reaper's change of user and its kill.
+    paused = sandbox._REAPER.replace("os.kill(-1, 9)", "import time; time.sleep(1); os.kill(-1, 9)")
+    assert paused != sandbox._REAPER
+    monkeypatch.setattr(sandbox, "_REAPER", paused)
+    review = hostile_review()
+    review.commit({"attack.py": attack})
+    outcome = review.run("for i in 1 2 3 4; do setsid python3 attack.py & done; sleep 0.5")
+    assert outcome.startswith("exit code 0")
+    assert _slot_pids(code_user.code_uid(_SLOT_ONE)) == ()
+    assert review.run("ls leaked").startswith("exit code 2")
+
+
+def test_contributor_code_does_not_start_once_the_task_is_over(hostile_review: Any) -> None:
+    review = hostile_review(
+        WorkspaceConfig(
+            bootstrap=(BootstrapStep(name="setup", command=("sh", "-c", "touch /tmp/robomp-in-setup; sleep 60")),)
+        )
+    )
+    outcome: list[object] = []
+
+    def call() -> None:
+        try:
+            outcome.append(review.run("sleep 60"))
+        except RpcCommandError as exc:
+            outcome.append(exc)
+
+    stale = threading.Thread(target=call)
+    stale.start()
+    marker = Path("/tmp/robomp-in-setup")
+    deadline = time.monotonic() + 30
+    while not marker.exists():
+        assert time.monotonic() < deadline and stale.is_alive()
+        time.sleep(0.02)
+    code_user.clear(review.root, _SLOT_ONE)
+    stale.join(timeout=30)
+    assert not stale.is_alive()
+    assert isinstance(outcome[0], RpcCommandError) and "task is over" in str(outcome[0])
+    assert _slot_pids(code_user.code_uid(_SLOT_ONE)) == ()
+    assert not (review.data / "code" / str(_SLOT_ONE)).exists()
+
+
+def test_contributor_code_leaves_nothing_behind(hostile_review: Any) -> None:
+    review = hostile_review()
+    uid = code_user.code_uid(_SLOT_ONE)
+    started = time.monotonic()
+    # The background process keeps the output pipe open and ignores polite signals.
+    first = review.run("echo kept > file; (trap '' TERM HUP; setsid sleep 300) & echo done")
+    assert time.monotonic() - started < 60
+    assert first.startswith("exit code 0\n") and "done" in first
+    assert _slot_pids(uid) == ()
+    assert review.run("cat file") == "exit code 0\nkept"
+
+    hung = review.run("echo before; (setsid sleep 300) & sleep 300", timeout_seconds=1)
+    assert hung == "killed after 1s\nbefore"
+    assert _slot_pids(uid) == ()
+
+    review.run("echo x > /tmp/robomp-code-user-leftover; ln -s / escape; chmod 000 .")
+    code_user.clear(review.root, _SLOT_ONE)
+    assert not (review.data / "code" / str(_SLOT_ONE)).exists()
+    assert not Path("/tmp/robomp-code-user-leftover").exists()
+    assert Path("/etc/passwd").exists()
+
+
+def test_the_copy_has_the_diff_but_no_way_into_the_clone_pool(hostile_review: Any) -> None:
+    review = hostile_review()
+    review.commit({"src/index.ts": "export const answer = 43;\n"})
+    assert review.run("git diff --stat origin/main...HEAD").startswith("exit code 0\nsrc/index.ts")
+    assert review.run("git status --porcelain; cat .git/objects/info/alternates 2>/dev/null; true") == (
+        "exit code 0\n(no output)"
+    )
 
 
 def test_an_oversized_slot_cache_is_emptied_for_its_slot(slot_tmp_path: Path) -> None:

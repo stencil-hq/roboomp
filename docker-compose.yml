@@ -27,6 +27,8 @@ services:
   # robomp.toml.
   # ───────────────────────────────────────────────────────────────────────────
   robomp:
+    # The entrypoint blocks agents from the console port, then drops this.
+    cap_add: [NET_ADMIN]
     build:
       context: .
       dockerfile: Dockerfile

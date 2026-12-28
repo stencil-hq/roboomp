@@ -46,7 +46,7 @@ jobs:
       - name: Pool isolation
         run: >-
           sudo env ROBOMP_PERMISSION_E2E=1 "$(command -v python)" -m pytest -p no:cacheprovider
-          tests/test_permissions_e2e.py -k "root or pool_user or reused_slot"
+          tests/test_permissions_e2e.py -k "root or pool_user or reused_slot or contributor or clone_pool"
 
   web:
     runs-on: ubuntu-latest

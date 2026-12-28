@@ -544,7 +544,6 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
         cfg: Settings = request.app.state.bag["settings"]
         return HTMLResponse(
             render_index(
-                auth_enabled=cfg.replay_token is not None,
                 brand_name=cfg.brand_name,
                 forge_web_url=cfg.forge_web_url,
                 release_sentinel_enabled=cfg.any_release_sentinel_enabled(),

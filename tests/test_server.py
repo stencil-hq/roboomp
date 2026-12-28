@@ -147,11 +147,9 @@ def test_index_serves_dashboard_html(settings: Settings) -> None:
     # The sentinel must have been substituted — neither the literal sentinel
     # nor an empty script body is acceptable.
     assert "__ROBOMP_CONFIG__" not in resp.text
-    assert '"authEnabled":false' in resp.text
 
 
 def test_index_never_embeds_the_replay_token(env, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A configured token only flips `authEnabled`; the page never carries it."""
     monkeypatch.setenv("ROBOMP_REPLAY_TOKEN", "secret-token-7")
     reset_settings_cache()
     cfg = Settings()  # type: ignore[call-arg]
@@ -161,7 +159,6 @@ def test_index_never_embeds_the_replay_token(env, monkeypatch: pytest.MonkeyPatc
         with TestClient(app) as client:
             resp = client.get("/")
         assert resp.status_code == 200
-        assert '"authEnabled":true' in resp.text
         # Agents on the host can fetch the page: the token must never be in it.
         assert "secret-token-7" not in resp.text
     finally:

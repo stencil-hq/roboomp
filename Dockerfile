@@ -65,9 +65,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 # openssl: the omp installer verifies the release manifest signature with it.
 # xz-utils: mise unpacks .tar.xz toolchain archives.
+# iptables: the entrypoint keeps agents off the console port.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        git curl ca-certificates openssh-client tini sqlite3 tar gzip xz-utils openssl \
+        git curl ca-certificates openssh-client tini sqlite3 tar gzip xz-utils openssl iptables \
     && rm -rf /var/lib/apt/lists/*
 
 # The installer resolves the platform from `uname -m` (TARGETARCH under

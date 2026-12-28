@@ -13,8 +13,10 @@ import os
 import re
 import stat
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -23,7 +25,7 @@ from urllib.parse import unquote
 
 from omp_rpc import HostTool, HostToolContext, RpcCommandError, host_tool
 
-from robomp import blame, notes, persona
+from robomp import blame, code_user, notes, persona
 from robomp.artifact_cache import ArtifactCache, _match_required_files
 from robomp.artifact_cache import compute_key as artifact_compute_key
 from robomp.config import Settings
@@ -40,7 +42,9 @@ from robomp.sandbox import (
     _safe_directory_env,
     _slot_permissions_active,
     _slot_subprocess_kwargs,
+    build_guard_env,
     is_pr_head_branch,
+    populate_artifact_caches,
     rename_workspace_branch,
     validate_branch_slug,
     write_as_slot,
@@ -135,6 +139,10 @@ class ToolBindings:
     # Runs in a light slot, where native builds are blocked.
     light: bool = False
     slot_uid: int | None = None
+    # `workspace` is the copy for a contributor's code and `slot_uid` the user
+    # that runs it (`robomp.code_user`). Only `run_code` makes such bindings.
+    code_lease: code_user.Lease | None = None
+    artifact_cache: ArtifactCache | None = None
     # Set by the worker before launching omp. Carries the abort-task signal
     # back out to the worker; `None` for unit tests that exercise tools
     # without a live RpcClient.
@@ -267,6 +275,17 @@ def _repo_command_env(bindings: ToolBindings) -> dict[str, str]:
     exact same HOME/XDG/TMP/cache paths as the agent process; otherwise
     host-side pre-publish gates validate a different machine than the agent saw.
     """
+    if bindings.code_lease is not None:
+        return code_user.command_env(
+            bindings.workspace,
+            _prepare_slot_runtime_env(
+                bindings.workspace,
+                bindings.slot_uid,
+                workspace_config=bindings.repo_profile.workspace,
+                toolchains=bindings.repo_profile.toolchains,
+                toolchains_root=bindings.settings.toolchains_root if bindings.settings is not None else None,
+            ),
+        )
     env = os.environ.copy()
     for key in SECRET_ENV_KEYS:
         env[key] = ""
@@ -297,6 +316,14 @@ def _run_repo_command(
     extra_env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a repo-local command with agent-equivalent permissions and env."""
+    if bindings.code_lease is not None:
+        return code_user.run(
+            bindings.code_lease,
+            cmd,
+            cwd=bindings.workspace.repo_dir,
+            env=lambda: _repo_command_env(bindings) | dict(extra_env or {}),
+            timeout=timeout,
+        )
     env = _repo_command_env(bindings)
     if extra_env:
         env.update(extra_env)
@@ -1855,6 +1882,112 @@ def _build_request_build_slot(bindings: ToolBindings) -> HostTool[Any, Any]:
     )
 
 
+# ---------- run_code ----------
+_RUN_CODE_TIMEOUT = 600.0
+_RUN_CODE_MAX_TIMEOUT = 3600.0
+
+
+def _open_code_copy(bindings: ToolBindings, settings: Settings, tenant: code_user.Lease) -> tuple[ToolBindings, str]:
+    """Copy a contributor's checkout for its code user and run the repo's setup there.
+
+    Returns the bindings that run commands in the copy, and what went wrong during setup.
+    """
+    refs = [bindings.repo.default_branch]
+    with suppress(GitHubError):
+        pr = _run_coro(
+            bindings.loop,
+            bindings.github.get_pull_request(bindings.repo.full_name, bindings.default_comment_number),
+        )
+        refs.append(pr.base_ref)
+    uid = code_user.code_uid(tenant.slot_uid)
+    with tenant.held():
+        copy = code_user.open_copy(
+            bindings.workspace,
+            workspace_root=settings.workspace_root,
+            slot_uid=tenant.slot_uid,
+            refs=[f"refs/remotes/origin/{ref}" for ref in refs],
+        )
+        populate_artifact_caches(
+            bindings.artifact_cache,
+            copy,
+            profile=bindings.repo_profile,
+            slot_uid=uid,
+            keyed_by=(bindings.workspace.repo_dir, tenant.slot_uid),
+        )
+    code = replace(bindings, workspace=copy, slot_uid=uid, code_lease=tenant)
+    try:
+        bootstrap_workspace(code)
+    except code_user.LeaseExpired:
+        raise
+    except RuntimeError as exc:
+        return code, f"setup of this copy failed, so dependencies may be missing: {exc}\n\n"
+    return code, ""
+
+
+def _build_run_code(bindings: ToolBindings) -> HostTool[Any, Any]:
+    """Run a shell command on a contributor's code, away from the agent and its credentials."""
+    code: ToolBindings | None = None
+    tenant = code_user.lease(bindings.slot_uid) if bindings.review_mode and bindings.slot_uid is not None else None
+    # Every command ends with killing all of the code user's processes.
+    one_at_a_time = threading.Lock()
+
+    def execute(args: dict[str, Any], _ctx: HostToolContext[Any]) -> str:
+        nonlocal code
+
+        def refuse(msg: str) -> NoReturn:
+            _audit(bindings, "run_code", args, error=msg)
+            _raise_command(msg)
+
+        command = args.get("command")
+        if not isinstance(command, str) or not command.strip():
+            refuse("run_code requires a non-empty 'command' string.")
+        if not bindings.review_mode:
+            refuse("run_code only runs code of contributors' pull requests; use your own shell here.")
+        settings = bindings.settings
+        if settings is None or tenant is None or not _slot_permissions_active(tenant.slot_uid):
+            refuse("run_code is unavailable: this deployment runs without slot isolation. Review by reading.")
+        wanted = args.get("timeout_seconds")
+        timeout = min(float(wanted), _RUN_CODE_MAX_TIMEOUT) if isinstance(wanted, (int, float)) else _RUN_CODE_TIMEOUT
+        if timeout <= 0:
+            refuse("run_code: 'timeout_seconds' must be positive.")
+
+        with one_at_a_time:
+            notice = ""
+            if code is None:
+                try:
+                    code, notice = _open_code_copy(bindings, settings, tenant)
+                except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+                    refuse(f"run_code could not copy the checkout: {exc}")
+            guard = build_guard_env(settings.toolchains_root) if bindings.light else None
+            try:
+                proc = _run_repo_command(code, ["bash", "-c", command], timeout=timeout, extra_env=guard)
+                outcome, output = f"exit code {proc.returncode}", proc.stdout
+            except subprocess.TimeoutExpired as exc:
+                outcome, output = f"killed after {timeout:.0f}s", exc.output
+            except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+                refuse(f"run_code failed: {exc}")
+        _audit(bindings, "run_code", args, result={"outcome": outcome})
+        return f"{notice}{outcome}\n{_format_process_output(output, None)}"
+
+    return host_tool(
+        name="run_code",
+        description=_tool_description(bindings, "run_code"),
+        parameters={
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": _param_description(bindings, "run_code", "command")},
+                "timeout_seconds": {
+                    "type": "number",
+                    "description": _param_description(bindings, "run_code", "timeout_seconds"),
+                },
+            },
+            "required": ["command"],
+            "additionalProperties": False,
+        },
+        execute=execute,
+    )
+
+
 # ---------- fetch_issue_thread ----------
 def _build_fetch_thread(bindings: ToolBindings) -> HostTool[Any, Any]:
     """Read an issue/PR thread of the current repo: the originating issue, or
@@ -3147,6 +3280,7 @@ def build(bindings: ToolBindings) -> tuple[HostTool[Any, Any], ...]:
         _build_mark_unable(bindings),
         _build_abort_task(bindings),
         _build_request_build_slot(bindings),
+        _build_run_code(bindings),
         _build_fetch_thread(bindings),
         _build_search_issues(bindings),
         _build_search_commits(bindings),

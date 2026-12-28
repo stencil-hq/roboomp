@@ -36,7 +36,7 @@ function syncStaticBundle(): Plugin {
 /**
  * Dev only: fill the `__ROBOMP_CONFIG__` sentinel the way FastAPI does in
  * production, by reading the config the dev backend injects into its own
- * index page (brand, forge URL, `authEnabled`; no secrets). When the backend is
+ * index page (brand, forge URL; no secrets). When the backend is
  * down the sentinel stays and the gate reports it unreachable.
  */
 function injectDevConfig(): Plugin {

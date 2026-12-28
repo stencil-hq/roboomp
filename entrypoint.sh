@@ -60,6 +60,13 @@ for i in $(seq 1 "$MAX_SLOTS"); do
     id -u "$slot_user" >/dev/null 2>&1 \
         || /usr/sbin/useradd -u "$slot_id" -g "$slot_user" -G "$SLOT_GROUP" -M -N -s /usr/sbin/nologin "$slot_user"
     /usr/sbin/usermod -g "$slot_user" -a -G "$SLOT_GROUP" "$slot_user"
+    # Runs contributors' code for this slot; in no shared group. The offset is
+    # CODE_UID_OFFSET in robomp/config.py.
+    code_user="${SLOT_GROUP}-code-$i"
+    code_id=$((slot_id + 1000))
+    /usr/sbin/groupadd -f -g "$code_id" "$code_user"
+    id -u "$code_user" >/dev/null 2>&1 \
+        || /usr/sbin/useradd -u "$code_id" -g "$code_user" -M -N -s /usr/sbin/nologin "$code_user"
 done
 
 # Git in the clone pools runs as this user, never as root. Its uid is the
@@ -91,6 +98,50 @@ chmod 0700 "$ARTIFACT_CACHE_ROOT"
 # models.yml) and the slot-writable $ROBOMP_AGENT_HOME_DIR/.omp/run.
 python -m robomp provision
 
+# Agents and the repo code they run talk to robomp over stdio only, so neither
+# get a connection to its port. `-o lo` is all traffic that stays in this
+# container, its own addresses included, and leaves other hosts' ports alone.
+#
+# Contributors' code may use the internet but no private address: those are the
+# Docker host with its model gateway, gh-proxy, the LAN and cloud metadata.
+restrict_network() {
+    local port first last code_first code_last tables range
+    local -a private
+    read -r port first last code_first code_last < <(python -c '
+from robomp.config import get_settings
+cfg = get_settings()
+print(cfg.bind_port, cfg.slot_uids[0], cfg.slot_uids[-1], cfg.code_uids[0], cfg.code_uids[-1])') || return 1
+    for tables in iptables ip6tables; do
+        # Files in /proc have no size, so `-s` cannot tell whether IPv6 is in use.
+        if [ "$tables" = ip6tables ] && ! grep -qs . /proc/net/if_inet6; then
+            continue
+        fi
+        if [ "$tables" = iptables ]; then
+            # 168.63.129.16 is Azure's host agent, on a public address.
+            private=(0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 168.63.129.16/32 169.254.0.0/16 172.16.0.0/12
+                192.168.0.0/16 198.18.0.0/15 224.0.0.0/3)
+        else
+            # 64:ff9b::/96 maps every IPv4 address, private ones included.
+            private=(64:ff9b::/96 fc00::/7 fe80::/10 ff00::/8)
+        fi
+        # The rules are already there after a restart that kept the network namespace.
+        "$tables" -w -N ROBOMP_CODE 2>/dev/null || "$tables" -w -F ROBOMP_CODE || return 1
+        "$tables" -w -A ROBOMP_CODE -o lo -j RETURN || return 1
+        for range in "${private[@]}"; do
+            "$tables" -w -A ROBOMP_CODE -d "$range" -j REJECT || return 1
+        done
+        first_in_output "$tables" -m owner --uid-owner "$code_first-$code_last" -j ROBOMP_CODE || return 1
+        for range in "$first-$last" "$code_first-$code_last"; do
+            first_in_output "$tables" -o lo -p tcp --dport "$port" -m owner --uid-owner "$range" \
+                -j REJECT --reject-with tcp-reset || return 1
+        done
+    done
+}
+
+first_in_output() {
+    "$1" -w -C OUTPUT "${@:2}" 2>/dev/null || "$1" -w -I OUTPUT "${@:2}"
+}
+
 mkdir -p "$(dirname "$SQLITE_PATH")"
 touch "$SQLITE_PATH"
 for db_file in "$SQLITE_PATH" "$SQLITE_PATH-wal" "$SQLITE_PATH-shm"; do
@@ -100,4 +151,15 @@ for db_file in "$SQLITE_PATH" "$SQLITE_PATH-wal" "$SQLITE_PATH-shm"; do
     fi
 done
 
+if restrict_network; then
+    # Only the rules above needed NET_ADMIN; nothing started from here gets it back.
+    drop_net_admin=(setpriv --bounding-set=-net_admin --inh-caps=-net_admin --)
+    if "${drop_net_admin[@]}" true; then
+        exec "${drop_net_admin[@]}" "$@"
+    fi
+    echo "robomp: WARNING: keeping NET_ADMIN, dropping it needs SETPCAP" >&2
+    exec "$@"
+fi
+echo "robomp: WARNING: agents can connect to the console port, only ROBOMP_REPLAY_TOKEN protects it," \
+    "and pull request code can reach the private network; give this container 'cap_add: [NET_ADMIN]'" >&2
 exec "$@"

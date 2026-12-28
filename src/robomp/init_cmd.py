@@ -370,7 +370,8 @@ GITHUB_WEBHOOK_SECRET=
 {optional_gateway}# Model provider keys, when the agent talks to providers directly.
 # ANTHROPIC_API_KEY=
 # OPENAI_API_KEY=
-# Locks the operator console (unset = open to anyone who can reach roboomp).
+# Unlocks the operator console, which admits nobody while this is unset
+# (e.g. `openssl rand -hex 32`).
 # ROBOMP_REPLAY_TOKEN=
 """
 
@@ -426,6 +427,8 @@ def _render_compose(*, stacks: list[str], mode: str, with_prompts: bool, gateway
 services:
   robomp:
     image: {image}
+    # The entrypoint blocks agents from the console port, then drops this.
+    cap_add: [NET_ADMIN]
     restart: unless-stopped
     stop_grace_period: 30s
     environment:
@@ -482,6 +485,8 @@ volumes:
 services:
   robomp:
     image: {image}
+    # The entrypoint blocks agents from the console port, then drops this.
+    cap_add: [NET_ADMIN]
     restart: unless-stopped
     stop_grace_period: 30s
     environment:

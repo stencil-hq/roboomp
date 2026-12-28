@@ -165,6 +165,8 @@ def test_with_docker_pulls_prebuilt_image_without_dockerfile(tmp_path: Path, sta
     robomp = services["robomp"]
     assert robomp["image"] == f"ghcr.io/stencil-hq/roboomp:{'dev' if stack == 'rust-cargo' else 'latest'}"
     assert "build" not in robomp
+    # Without it the entrypoint cannot keep agents off the console port.
+    assert robomp["cap_add"] == ["NET_ADMIN"]
     assert "healthcheck" in robomp
     assert {"./robomp.toml:/config/robomp.toml:ro", "./prompts:/config/prompts:ro"} <= set(robomp["volumes"])
     for service in services.values():

@@ -10,7 +10,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from typing import TYPE_CHECKING
 
-from robomp import tasks
+from robomp import code_user, tasks
 
 if TYPE_CHECKING:
     from robomp.retro import RetroService
@@ -129,6 +129,7 @@ class WorkerPool:
         """End what the slot's last task could still do. Raises if a process survives, with its workspaces closed."""
         try:
             _reap_slot(slot_uid)
+            code_user.clear(self.settings.workspace_root, slot_uid)
         finally:
             self.sandbox.close_workspaces(slot_uid)
         if self.settings.manifests is not None and _slot_permissions_active(slot_uid):

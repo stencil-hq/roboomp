@@ -536,11 +536,18 @@ def _run_blocking(inputs: worker.TaskInputs, bindings: SimpleNamespace, *, task_
 
 
 @pytest.mark.parametrize("task_kind", ["review_pr", "handle_comment"])
-def test_contributor_checkout_cannot_configure_omp(tmp_path: Path, settings: Settings, task_kind: str) -> None:
+def test_contributor_checkout_cannot_configure_omp(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch, task_kind: str
+) -> None:
     inputs, bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False)
     inputs.workspace.branch = "review/pr-1"
+    bootstrapped: list[object] = []
+    monkeypatch.setattr("robomp.worker.host_tools.bootstrap_workspace", bootstrapped.append)
     _run_blocking(inputs, bindings, task_kind=task_kind)
     kwargs = _FakeRpcClient.instances[0].kwargs
+    # Nothing may run the checkout's code as the agent: no setup, and no tool that starts processes there.
+    assert bootstrapped == []
+    assert set(kwargs["tools"]) == {"read", "grep", "glob", "todo"}
     assert kwargs["extra_args"] == ("--no-extensions", f"--cwd={inputs.workspace.repo_dir}", "--untrusted-project")
     assert kwargs["executable"] == str(tmp_path / "bin" / "omp")
     cwd: Path = kwargs["cwd"]

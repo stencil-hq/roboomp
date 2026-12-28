@@ -70,7 +70,7 @@ def test_mutations_reject_a_missing_or_wrong_token(settings: Settings, method: s
 def test_session_cookie_is_issued_used_and_dies_with_the_token(settings: Settings) -> None:
     app = make_app(settings)
     with TestClient(app) as client:
-        assert client.get("/api/session").json() == {"authenticated": False, "auth_enabled": True}
+        assert client.get("/api/session").json() == {"authenticated": False}
         rejected = client.post("/api/session", json={"token": "wrong"})
         login = client.post("/api/session", json={"token": TOKEN})
         cookie_header = login.headers["set-cookie"]
@@ -95,7 +95,7 @@ def test_session_cookie_is_issued_used_and_dies_with_the_token(settings: Setting
     assert {"httponly", "path", "max-age", "samesite"} <= attributes
     assert "samesite=strict" in cookie_header.lower()
     assert "secure" not in attributes  # plain http
-    assert session == {"authenticated": True, "auth_enabled": True}
+    assert session == {"authenticated": True}
     assert overview.status_code == 200
     assert legacy.status_code == 200
     assert after_rotation.status_code == 401
@@ -131,7 +131,8 @@ def test_the_token_header_still_authenticates(settings: Settings) -> None:
     assert events.status_code == 200
 
 
-def test_console_is_open_without_a_token(settings: Settings) -> None:
+def test_console_admits_nobody_without_a_token(settings: Settings) -> None:
+    """Pull request code reaches the console over loopback, so a missing token must not open it."""
     app = make_app(settings, auth=False)
     with TestClient(app) as client:
         db = db_of(app)
@@ -141,15 +142,14 @@ def test_console_is_open_without_a_token(settings: Settings) -> None:
         login = client.post("/api/session", json={"token": "anything"})
         overview = client.get("/api/overview")
         legacy = client.get("/events")
-        cross_site = client.post("/api/runs/d1/retry")
         retried = client.post("/api/runs/d1/retry", headers={"X-Robomp-Console": "1"})
-        page = client.get("/")
+        note = client.post("/api/notes", headers={"X-Robomp-Console": "1"}, json={})
+        patched = client.patch("/api/notes/36", headers={"X-Robomp-Console": "1"}, json={"body": "x"})
+        empty_token = client.get("/api/overview", headers={"X-Robomp-Replay-Token": ""})
+        state = db.get_event("d1").state
     close_database()
-    assert session == {"authenticated": True, "auth_enabled": False}
+    assert session == {"authenticated": False}
     assert login.status_code == 409
-    assert overview.status_code == 200
-    assert legacy.status_code == 200
-    # Still no state change without the header a cross-site page cannot send.
-    assert cross_site.status_code == 403
-    assert retried.json() == {"delivery_id": "d1", "state": "queued"}
-    assert '"authEnabled":false' in page.text
+    for response in (overview, legacy, retried, note, patched, empty_token):
+        assert response.status_code == 401
+    assert state == "failed"

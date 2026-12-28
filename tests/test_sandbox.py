@@ -607,7 +607,7 @@ def test_reap_slot_kills_slot_uid_on_linux_root(tmp_path: Path, monkeypatch: pyt
     # 333 was forked while the first two were being killed.
     scans = iter([(111, 222), (333,), ()])
     monkeypatch.setattr("robomp.sandbox._slot_pids", lambda _uid: next(scans))
-    monkeypatch.setattr("robomp.sandbox.subprocess.run", lambda _cmd, **kwargs: calls.append(kwargs["user"]))
+    monkeypatch.setattr("robomp.sandbox.subprocess.run", lambda cmd, **_kwargs: calls.append(int(cmd[-2])))
     monkeypatch.setattr("robomp.sandbox._SHARED_TMP_ROOTS", (tmp_path, tmp_path / "missing"))
     swept: list[tuple[int, Path]] = []
     monkeypatch.setattr("robomp.sandbox._sweep_slot_tmp", lambda uid, root: swept.append((uid, root)))

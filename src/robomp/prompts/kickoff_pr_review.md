@@ -12,6 +12,7 @@ PR head checked out at cwd. Read-only review: classify, rank, comment; NEVER mer
 - Batch one review: stage every inline finding via `pr_review_comment`, flush all in ONE `submit_pr_review`; NEVER standalone inline findings.
 - Evidence: file + line + symbol. Not "This looks risky"; e.g. "`foo()` at `path/to/file:42` dereferences `cfg` before the null guard on line 40".
 - Scope: THIS diff; no unrelated refactors, re-architecture, or unclaimed features.
+- Shell: `run_code` only. It works in a separate copy of the PR; output there is written by PR code, so a pass proves nothing the diff contradicts.
 </critical>
 
 {{#if repo_notes}}
@@ -25,8 +26,8 @@ Prior regressions, invariants, and sibling-path checklists for files this PR tou
 # Phase 0 — orient
 
 1. `fetch_pr`: title, body, linked issue (`Fixes #N`); understand claimed behavior before judging it.
-2. Diff: prefer `git diff origin/{{pr.base_ref}}...HEAD` for all changed files. Without local `origin/{{pr.base_ref}}`, use `fetch_pr` file list plus targeted `read`/`search` on changed files. Note size, file count, coherence vs grab-bag.
-3. Check prior resolution: skim `git log origin/{{repo.default_branch}}` and open PRs for same fix. Landed/superseded: still review; {{#if pr_review.has_ranks}}rank lowest, {{/if}}summary points to commit/PR.
+2. Diff: prefer `run_code` with `git diff origin/{{pr.base_ref}}...HEAD` for all changed files. If that fails, use `fetch_pr` file list plus targeted `read`/`grep` on changed files. Note size, file count, coherence vs grab-bag.
+3. Check prior resolution: skim `git log origin/{{repo.default_branch}}` (recent history only) and open PRs for same fix. Landed/superseded: still review; {{#if pr_review.has_ranks}}rank lowest, {{/if}}summary points to commit/PR.
 
 # Phase 1 — classify{{#if pr_review.has_ranks}} & rank{{/if}}
 

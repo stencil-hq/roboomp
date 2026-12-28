@@ -1,5 +1,5 @@
 // Console auth gate. The app (and every poll/stream in it) mounts while the
-// console is open (no replay token) or the browser holds a session; otherwise
+// browser holds a session; otherwise
 // a chrome-only frame shows the unlock form. The router stays mounted around
 // the gate, so the current URL survives a lock/unlock round trip.
 
@@ -13,7 +13,7 @@ import { RobompMark } from "./layout";
 async function checkSession(): Promise<"ok" | "unreachable"> {
   try {
     const session = await api.session({ silent: true });
-    setAuth(session.auth_enabled === false ? "open" : session.authenticated ? "unlocked" : "locked");
+    setAuth(session.authenticated ? "unlocked" : "locked");
     return "ok";
   } catch {
     return "unreachable";

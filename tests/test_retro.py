@@ -27,9 +27,8 @@ from robomp.notes import RetroVerdict
 from robomp.repo_config import NotesConfig, RepoProfile
 from robomp.retro import OmpRetroSynthesizer, RetroService, build_record_retro_verdict_tool
 from robomp.sandbox import LocalGitTransport, SandboxManager
-from robomp.server import create_app
 from robomp.slot_pool import SlotPool
-from tests.paused_pool import PausedPoolFactory
+from tests.console_support import AUTH, make_app
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -420,12 +419,9 @@ def test_omp_retro_synthesizer_fails_closed_without_slot_uid(
 
 def test_notes_http_api_and_cli(tmp_path: Path, settings: Settings) -> None:
     repo_dir, fix1, _fix2 = _seed_git_repo(tmp_path)
-    app = create_app(settings, pool_factory=PausedPoolFactory())
-    headers = {"X-Robomp-Console": "1"}
-    with TestClient(app) as client:
+    with TestClient(make_app(settings), headers=AUTH) as client:
         created = client.post(
             "/api/notes",
-            headers=headers,
             json={
                 "repo": "octo/widget",
                 "kind": "invariant",
@@ -448,13 +444,12 @@ def test_notes_http_api_and_cli(tmp_path: Path, settings: Settings) -> None:
 
         patched = client.patch(
             f"/api/notes/{note_id}",
-            headers=headers,
             json={"status": "graduated", "title": "Graduated cleanup rule"},
         )
         assert patched.status_code == 200
         assert patched.json()["note"]["status"] == "graduated"
 
-        archived = client.delete(f"/api/notes/{note_id}", headers=headers)
+        archived = client.delete(f"/api/notes/{note_id}")
         assert archived.status_code == 200
         assert archived.json()["status"] == "stale"
 
