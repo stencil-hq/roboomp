@@ -2012,6 +2012,20 @@ def test_a_resumed_review_follows_the_pull_request(tmp_path: Path, upstream_repo
     assert (again.repo_dir / "one.txt").read_text(encoding="utf-8") != "edited"
 
 
+def test_review_checkout_can_require_expected_head(tmp_path: Path, upstream_repo: Path) -> None:
+    mgr = SandboxManager(tmp_path / "workspaces")
+    seed = tmp_path / "seed"
+    old = _head(seed)
+    new = _commit(seed, "changed.txt")
+    _git(["push", "origin", "HEAD:refs/pull/9/head"], cwd=seed)
+
+    with pytest.raises(GitCommandError, match="PR head SHA mismatch"):
+        _ensure(mgr, upstream_repo, 9, pr_head=9, pr_head_sha=old, verify_pr_head=True)
+    assert not (mgr.workspace_root("octo/widget", 9) / "repo").exists()
+    ws = _ensure(mgr, upstream_repo, 9, pr_head=9, pr_head_sha=new, verify_pr_head=True)
+    assert _head(ws.repo_dir) == new
+
+
 def test_an_interrupted_clone_is_started_over(tmp_path: Path, upstream_repo: Path) -> None:
     """A killed `git clone` leaves a repository that looks usable but has no commits."""
     mgr = SandboxManager(tmp_path / "workspaces")

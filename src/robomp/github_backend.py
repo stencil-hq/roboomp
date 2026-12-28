@@ -146,6 +146,17 @@ class GitHubBackend(Protocol):
         commit_id: str | None = None,
     ) -> PullRequestReviewInfo: ...
 
+    async def create_commit_status(
+        self,
+        repo: str,
+        sha: str,
+        *,
+        state: str,
+        context: str,
+        description: str = "",
+        target_url: str | None = None,
+    ) -> None: ...
+
     async def add_assignees(self, repo: str, number: int, assignees: list[str]) -> None: ...
 
     async def list_comment_reactions(self, repo: str, comment_id: int) -> tuple[ReactionInfo, ...]: ...

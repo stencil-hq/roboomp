@@ -570,6 +570,7 @@ class TriageConfig(_Frozen):
 
 class PrReviewConfig(_Frozen):
     enabled: bool = True
+    status_enabled: bool = False
     skip_bots: tuple[str, ...] = ()
     rank_labels: tuple[str, ...] = ("review:p0", "review:p1", "review:p2", "review:p3")
     type_labels: tuple[str, ...] = ("feat", "fix", "docs", "refactor", "perf", "test", "chore", "ci", "build")

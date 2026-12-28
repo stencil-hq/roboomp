@@ -1125,6 +1125,7 @@ class SandboxManager:
         pr_head_ref: str | None = None,
         pr_head_sha: str | None = None,
         pr_head_same_repo: bool = False,
+        verify_pr_head: bool = False,
         recorded_branch: str | None = None,
         author_name: str,
         author_email: str,
@@ -1135,6 +1136,7 @@ class SandboxManager:
 
         `recorded_branch` is the branch an earlier run left this issue on. A
         checkout that has to be recreated returns to it if it was pushed.
+        `verify_pr_head` requires the fetched PR head to match `pr_head_sha`.
         """
         with self._repo_lock(repo):
             if pr_head is not None and existing_branch is not None:
@@ -1196,6 +1198,13 @@ class SandboxManager:
                 start = next((sha for rev in candidates if (sha := self._pool_commit(pool, rev))), None)
                 if start is None:
                     raise GitCommandError(["git", "rev-parse", candidates[-1]], 128, "", "no commit to start from")
+                if verify_pr_head and start != pr_head_sha:
+                    raise GitCommandError(
+                        ["git", "rev-parse", "FETCH_HEAD"],
+                        1,
+                        start,
+                        f"PR head SHA mismatch: expected {pr_head_sha}, fetched {start}",
+                    )
             work_dir = self._enter_workspace(
                 ws_root,
                 session_dir,

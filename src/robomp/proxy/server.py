@@ -1045,6 +1045,33 @@ def create_proxy_app(settings: Settings) -> FastAPI:
             return _gh_error_response(exc)
         return JSONResponse(_serialize(review))
 
+    @app.post("/gh/v1/commit_status")
+    async def commit_status(request: Request) -> JSONResponse:
+        data = await _json_body(request)
+        repo = _require_str(data.get("repo"), "repo")
+        sha = _require_str(data.get("sha"), "sha")
+        if not re.fullmatch(r"[0-9a-fA-F]{4,64}", sha):
+            raise HTTPException(400, "invalid 'sha'")
+        state = _require_str(data.get("state"), "state")
+        if state not in {"pending", "success", "failure", "error"}:
+            raise HTTPException(400, "invalid 'state'")
+        context = _require_str(data.get("context"), "context")
+        description = data.get("description")
+        target_url = data.get("target_url")
+        github: GitHubClient = request.app.state.github
+        try:
+            await github.create_commit_status(
+                repo,
+                sha,
+                state=state,
+                context=context,
+                description=description if isinstance(description, str) else "",
+                target_url=target_url if isinstance(target_url, str) else None,
+            )
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        return JSONResponse({"ok": True})
+
     @app.post("/gh/v1/add_assignees")
     async def add_assignees(request: Request) -> JSONResponse:
         data = await _json_body(request)

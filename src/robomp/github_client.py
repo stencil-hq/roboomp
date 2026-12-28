@@ -1056,6 +1056,22 @@ class GitHubClient:
         data = await self.request("POST", f"/repos/{repo}/pulls/{pr_number}/reviews", json=payload)
         return _pr_review_from_payload(data)
 
+    async def create_commit_status(
+        self,
+        repo: str,
+        sha: str,
+        *,
+        state: str,
+        context: str,
+        description: str = "",
+        target_url: str | None = None,
+    ) -> None:
+        """Post a commit status through the GitHub or Forgejo statuses API."""
+        payload = {"state": state, "context": context, "description": description[:140]}
+        if target_url:
+            payload["target_url"] = target_url
+        await self.request("POST", f"/repos/{repo}/statuses/{sha}", json=payload)
+
     async def add_assignees(self, repo: str, number: int, assignees: list[str]) -> None:
         if not assignees:
             return

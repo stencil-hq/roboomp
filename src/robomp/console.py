@@ -39,7 +39,7 @@ from pydantic import BaseModel
 
 from robomp.backlog import sweep_backlog
 from robomp.config import Settings
-from robomp.db import INACTIVE_EVENT_STATES, Database, EventState, RunRecord
+from robomp.db import INACTIVE_EVENT_STATES, OPERATOR_CANCEL_REASON, Database, EventState, RunRecord
 from robomp.doctor import CheckResult, run_doctor
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import WEBHOOK_EVENTS, GitHubError, RepoInvitation
@@ -52,6 +52,7 @@ from robomp.manual_triage import (
     enqueue_manual_triage,
     parse_issue_ref,
 )
+from robomp.pr_status import is_review_event
 from robomp.repo_config import RepoProfile
 from robomp.setup_wizard import webhook_url
 from robomp.tasks import release_tag
@@ -112,7 +113,6 @@ RUN_STATES: tuple[EventState, ...] = ("queued", "running", "done", "failed", "sk
 _ACTIVE_STATES: tuple[EventState, ...] = ("queued", "running")
 _RUN_LIST_STATES: tuple[EventState, ...] = ("queued", "running", "done", "failed")
 _TERMINAL_ISSUE_STATES = frozenset({"merged", "closed", "abandoned"})
-_CANCEL_REASON = "cancelled by operator"
 
 # Kind and title filters need payload fields, so they run over a window of
 # rows scanned per page; the page cursor continues the scan.
@@ -1002,12 +1002,15 @@ async def api_run_trace_entry(request: Request, delivery_id: str, entry_id: str)
 async def api_run_retry(request: Request, delivery_id: str) -> dict[str, Any]:
     bag = _bag(request)
     db: Database = bag["db"]
-    event = await asyncio.to_thread(db.run_state, delivery_id)
+    event = await asyncio.to_thread(db.get_event, delivery_id)
     if event is None:
         raise HTTPException(404, f"unknown delivery {delivery_id}")
     if not await asyncio.to_thread(db.requeue_event, delivery_id, from_states=INACTIVE_EVENT_STATES):
-        raise HTTPException(409, f"delivery {delivery_id} is {event[0]}; only inactive runs can be retried")
-    bag["pool"].wake()
+        raise HTTPException(409, f"delivery {delivery_id} is {event.state}; only inactive runs can be retried")
+    pool = bag["pool"]
+    pool.wake()
+    if event.repo is not None and event.issue_key is not None and is_review_event(event.event_type, event.payload):
+        pool.review_queued(delivery_id, event.repo, event.issue_key, event.payload)
     log.info("console retry", extra={"delivery": delivery_id})
     return {"delivery_id": delivery_id, "state": "queued"}
 
@@ -1021,7 +1024,8 @@ async def api_run_cancel(request: Request, delivery_id: str) -> dict[str, Any]:
     if event is None:
         raise HTTPException(404, f"unknown delivery {delivery_id}")
     if event[0] == "queued":
-        if await asyncio.to_thread(db.cancel_queued_event, delivery_id, reason=_CANCEL_REASON):
+        if await asyncio.to_thread(db.cancel_queued_event, delivery_id, reason=OPERATOR_CANCEL_REASON):
+            bag["pool"].review_queue_cancelled(delivery_id)
             log.info("console cancel", extra={"delivery": delivery_id, "state": "queued"})
             return {"delivery_id": delivery_id, "state": "skipped"}
         event = await asyncio.to_thread(db.run_state, delivery_id)  # claimed meanwhile

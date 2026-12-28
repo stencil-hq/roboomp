@@ -487,6 +487,23 @@ class GitHubProxyClient:
         )
         return _pr_review_from(data)
 
+    async def create_commit_status(
+        self,
+        repo: str,
+        sha: str,
+        *,
+        state: str,
+        context: str,
+        description: str = "",
+        target_url: str | None = None,
+    ) -> None:
+        body = {"repo": repo, "sha": sha, "state": state, "context": context}
+        if description:
+            body["description"] = description
+        if target_url:
+            body["target_url"] = target_url
+        await self._request("POST", "/gh/v1/commit_status", json_body=body)
+
     async def add_assignees(self, repo: str, number: int, assignees: list[str]) -> None:
         if not assignees:
             return

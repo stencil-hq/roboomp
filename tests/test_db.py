@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from robomp.config import Settings
-from robomp.db import Database, iso_seconds_ago, issue_key
+from robomp.db import OPERATOR_CANCEL_REASON, Database, iso_seconds_ago, issue_key
 
 
 def test_record_event_dedupes_by_delivery(db: Database) -> None:
@@ -351,6 +351,29 @@ def test_migration_resumes_legacy_running_delivery_once_and_preserves_other_rows
         assert interrupted is not None and interrupted.state == "failed" and interrupted.attempts == 8
         assert "crash 1" in (interrupted.last_error or "")
         assert "budget exhausted" in (interrupted.last_error or "")
+
+
+def test_review_status_migration_keeps_legacy_event_writes_compatible(db: Database) -> None:
+    repo = "octo/widget"
+    key = issue_key(repo, 7)
+    sha = "a" * 40
+    # The previous version's writer names the original columns and doesn't
+    # supply either status field. It must keep working after a downgrade.
+    with closing(sqlite3.connect(db.path)) as legacy, legacy:
+        legacy.executemany(
+            "INSERT INTO events (delivery_id, event_type, repo, issue_key, payload_json, received_at, state, last_error) "
+            "VALUES (?, 'pull_request', ?, ?, '{}', '2026-01-01', 'queued', NULL)",
+            (("older", repo, key), ("newer", repo.upper(), key)),
+        )
+
+    assert db.review_status_sha("older") == db.review_status_sha("newer") == ""
+    db.claim_review_status("older", repo, sha)
+    db.claim_review_status("newer", repo.upper(), sha)
+    for delivery_id in ("older", "newer"):
+        assert db.cancel_queued_event(delivery_id, reason=OPERATOR_CANCEL_REASON)
+    assert db.review_status_sha("older") == sha
+    assert db.cancelled_review_status("older") is None
+    assert db.cancelled_review_status("newer") == (repo.upper(), sha, key)
 
 
 def test_upsert_issue_round_trip(db: Database) -> None:

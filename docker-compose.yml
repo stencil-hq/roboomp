@@ -59,6 +59,7 @@ services:
       # --- webhook ---
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:?GITHUB_WEBHOOK_SECRET must be set in .env}
       ROBOMP_REPLAY_TOKEN: ${ROBOMP_REPLAY_TOKEN:-}
+      ROBOMP_PR_REVIEW_STATUS_ENABLED:
       ROBOMP_PUBLIC_URL: ${ROBOMP_PUBLIC_URL:-}
 
       # --- model gateway / LLM provider keys (orchestrator only; consumed by

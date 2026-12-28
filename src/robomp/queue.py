@@ -6,23 +6,24 @@ import asyncio
 import logging
 import os
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from robomp import tasks
-
-if TYPE_CHECKING:
-    from robomp.retro import RetroService
 from robomp.cancellation import clear_current_event, set_current_event
 from robomp.config import Settings
-from robomp.db import Database, EventRow
+from robomp.db import OPERATOR_CANCEL_REASON, Database, EventRow
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import ReactionSubject
+from robomp.pr_status import Phase, ReviewAttempt, StatusTracker, head_sha_from_payload, is_review_event
 from robomp.provision import trim_slot_caches
 from robomp.sandbox import GitTransport, SandboxManager, _reap_slot, _slot_permissions_active
 from robomp.slot_pool import SlotPool
 from robomp.worker import WorkSlotNeeded
+
+if TYPE_CHECKING:
+    from robomp.retro import RetroService
 
 log = logging.getLogger(__name__)
 _DISPATCH_TASK_NAME = "robomp-dispatch"
@@ -50,6 +51,8 @@ class WorkerPool:
         self.sandbox = sandbox
         self.git_transport = git_transport
         self.retro: RetroService | None = retro
+        self._review_status = StatusTracker(github)
+        self._review_attempts: dict[str, ReviewAttempt] = {}
         self._workers: list[asyncio.Task[None]] = []
         self._wakeup = asyncio.Event()
         self._stop = asyncio.Event()
@@ -121,6 +124,51 @@ class WorkerPool:
         self._acks.add(task)
         task.add_done_callback(self._acks.discard)
 
+    def _reports_review_status(self, repo: str) -> bool:
+        return self.settings.pr_review_status_for_repo(repo) and self.settings.allows(repo)
+
+    def review_queued(self, delivery_id: str, repo: str, key: str, payload: Mapping[str, Any]) -> None:
+        """Report an accepted review without waiting for a slot or the forge."""
+        if not self._reports_review_status(repo):
+            return
+        stored = self.db.run_state(delivery_id)
+        if stored is None or stored[0] != "queued":
+            return
+        sha = self.db.review_status_sha(delivery_id) or head_sha_from_payload(payload)
+        if (
+            sha
+            and not self.db.has_pr_review_submission(key, sha)
+            and not self.db.has_other_pending_review_status(delivery_id, repo, sha)
+            and self._review_status.queued(repo, sha, delivery_id)
+        ):
+            self.db.claim_review_status(delivery_id, repo, sha)
+
+    def review_queue_cancelled(self, delivery_id: str) -> None:
+        """Resolve a queued status only if the cancelled delivery owns it."""
+        target = self.db.cancelled_review_status(delivery_id)
+        if target is None:
+            return
+        repo, sha, key = target
+        if self._reports_review_status(repo) and (key is None or not self.db.has_pr_review_submission(key, sha)):
+            self._review_status.cancel_queued(repo, sha, delivery_id, detail=OPERATOR_CANCEL_REASON)
+
+    def _restore_review_statuses(self, interrupted: list[tuple[str, str, str, str | None]]) -> None:
+        for delivery_id, repo, sha, issue_key in interrupted:
+            if not self._reports_review_status(repo):
+                continue
+            stored = self.db.run_state(delivery_id)
+            if stored is None:
+                continue
+            status = self._review_status.begin(repo, sha, delivery_id, announce=False)
+            if status is not None:
+                if issue_key is not None and self.db.has_pr_review_submission(issue_key, sha):
+                    status.publish("success")
+                elif stored[0] == "queued":
+                    status.publish("retrying")
+                else:
+                    status.publish("error", "crash retry budget exhausted")
+                status.active = False
+
     async def _reap_all_slots(self) -> None:
         pools = [pool for pool in (self._slot_pool, self._light_slots) if pool is not None]
         await asyncio.gather(*(pool.recycle_idle(self._clear_slot) for pool in pools))
@@ -142,10 +190,12 @@ class WorkerPool:
             swept = await asyncio.to_thread(self.sandbox.reclaim_all_caches)
             if swept:
                 log.info("workspace cache sweep", extra={"workspaces": swept})
+        interrupted_reviews = self.db.interrupted_review_statuses()
         recovered = self.db.reset_stuck_running(
             max_retries=self.settings.event_max_retries,
             retry_delay_seconds=self.settings.retry_delay_seconds,
         )
+        self._restore_review_statuses(interrupted_reviews)
         if recovered:
             log.info("resolved interrupted events on startup", extra={"count": recovered})
         # Single dispatcher loop is simpler than N workers; concurrency is gated by the slot pool.
@@ -161,6 +211,14 @@ class WorkerPool:
         Deliberately interrupted deliveries are marked for immediate requeue
         on the next start. Their persisted omp sessions resume via `--continue`.
         """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + drain_timeout + kill_timeout
+        try:
+            await self._stop_dispatch(drain_timeout=drain_timeout, kill_timeout=kill_timeout)
+        finally:
+            await self._review_status.stop(timeout=max(0, deadline - loop.time()))
+
+    async def _stop_dispatch(self, *, drain_timeout: float, kill_timeout: float) -> None:
         self._shutting_down = True
         self._stop.set()
         self._wakeup.set()
@@ -383,6 +441,8 @@ class WorkerPool:
         light = row.delivery_id in self._light
         slots = self._light_slots if light else self._slot_pool
         moved = False
+        dispatched = False
+        failure_phase: Phase | None = None
         try:
             if row.delivery_id in self._housekeeping:
                 await self._dispatch_and_mark(row)
@@ -395,13 +455,15 @@ class WorkerPool:
                     await self._dispatch_and_mark(row)
             else:
                 await self._dispatch_and_mark(row)
+            dispatched = True
         except WorkSlotNeeded:
-            if row.delivery_id in self._cancelled:
-                self.db.mark_event(row.delivery_id, "failed", error="cancelled by operator")
-            else:
-                self.db.move_to_work_pool(row.delivery_id)
-                moved = True
-                log.info("run moved to a work slot", extra={"delivery": row.delivery_id, "key": row.issue_key})
+            if row.delivery_id not in self._shutdown_cancelled:
+                if row.delivery_id in self._cancelled:
+                    self.db.mark_event(row.delivery_id, "failed", error=OPERATOR_CANCEL_REASON)
+                else:
+                    self.db.move_to_work_pool(row.delivery_id)
+                    moved = True
+                    log.info("run moved to a work slot", extra={"delivery": row.delivery_id, "key": row.issue_key})
         except Exception as exc:
             if row.delivery_id in self._shutdown_cancelled:
                 # stop() already marked this row for immediate resume. An
@@ -412,7 +474,7 @@ class WorkerPool:
                 )
             elif row.delivery_id in self._cancelled:
                 log.info("event cancelled", extra={"delivery": row.delivery_id})
-                self.db.mark_event(row.delivery_id, "failed", error="cancelled by operator")
+                self.db.mark_event(row.delivery_id, "failed", error=OPERATOR_CANCEL_REASON)
             else:
                 tb = traceback.format_exc(limit=20)
                 err = f"{exc}\n{tb}"
@@ -421,6 +483,7 @@ class WorkerPool:
                 if 0 < row.attempts <= max_retries and self.db.schedule_retry(
                     row.delivery_id, delay_seconds=delay, error=err
                 ):
+                    failure_phase = "retrying"
                     log.warning(
                         "event retry scheduled",
                         extra={
@@ -434,7 +497,26 @@ class WorkerPool:
                 else:
                     log.exception("event handler failed", extra={"delivery": row.delivery_id})
                     self.db.mark_event(row.delivery_id, "failed", error=err)
+                    failure_phase = "error"
         finally:
+            did_cancel = row.delivery_id in self._cancelled
+            interrupted = row.delivery_id in self._shutdown_cancelled
+            attempt = self._review_attempts.pop(row.delivery_id, None)
+            if attempt is not None:
+                if attempt.outcome == "success":
+                    attempt.finish("success", attempt.detail)
+                elif interrupted:
+                    attempt.finish(None)
+                elif did_cancel:
+                    attempt.finish("error", OPERATOR_CANCEL_REASON)
+                elif moved:
+                    attempt.finish("waiting_for_work_slot")
+                elif failure_phase is not None:
+                    attempt.finish(failure_phase)
+                else:
+                    attempt.finish(attempt.outcome if dispatched else None, attempt.detail)
+            elif did_cancel and not interrupted:
+                self.review_queue_cancelled(row.delivery_id)
             # Synchronously, before any await: from here on the attempt is over.
             self._attempts.discard(row.delivery_id)
             self._cancelled.discard(row.delivery_id)
@@ -476,8 +558,10 @@ class WorkerPool:
 
     async def _dispatch_and_mark(self, row: EventRow, *, slot_uid: int | None = None) -> None:
         await self._dispatch(row, slot_uid=slot_uid)
+        if row.delivery_id in self._shutdown_cancelled and row.delivery_id in self._review_attempts:
+            return
         if row.delivery_id in self._cancelled:
-            self.db.mark_event(row.delivery_id, "failed", error="cancelled by operator")
+            self.db.mark_event(row.delivery_id, "failed", error=OPERATOR_CANCEL_REASON)
         else:
             self.db.mark_event(row.delivery_id, "done")
 
@@ -550,6 +634,18 @@ class WorkerPool:
             action in ("opened", "reopened", "ready_for_review", "labeled")
             or (action == "synchronize" and self.settings.for_repo(row.repo or "").protects_repo_config)
         ):
+            review_attempt = None
+            if row.repo is not None and is_review_event(event, row.payload) and self._reports_review_status(row.repo):
+                if row.delivery_id in self._cancelled:
+                    return
+                sha = self.db.review_status_sha(row.delivery_id) or head_sha_from_payload(row.payload)
+                status = None
+                if sha and (row.issue_key is None or not self.db.has_pr_review_submission(row.issue_key, sha)):
+                    status = self._review_status.begin(row.repo, sha, row.delivery_id)
+                    if status is not None:
+                        self.db.claim_review_status(row.delivery_id, row.repo, sha)
+                review_attempt = ReviewAttempt(self._review_status, row.repo, row.delivery_id, status)
+                self._review_attempts[row.delivery_id] = review_attempt
             await tasks.review_pr(
                 light=row.delivery_id in self._light,
                 settings=self.settings,
@@ -561,6 +657,7 @@ class WorkerPool:
                 delivery_id=row.delivery_id,
                 attempts=row.attempts,
                 slot_uid=slot_uid,
+                review_attempt=review_attempt,
             )
         elif event == "pull_request_review_comment" and action == "created":
             await tasks.handle_review(

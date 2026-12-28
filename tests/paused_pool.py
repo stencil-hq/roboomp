@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 from robomp.config import Settings
 from robomp.db import Database
 from robomp.github_backend import GitHubBackend
@@ -30,6 +33,12 @@ class PausedPool:
 
     def acknowledge(self, repo: str, subject: str, subject_id: int) -> None:
         self.acks.append((repo, subject, subject_id))
+
+    def review_queued(self, delivery_id: str, repo: str, key: str, payload: Mapping[str, Any]) -> None:
+        pass
+
+    def review_queue_cancelled(self, delivery_id: str) -> None:
+        pass
 
     async def cancel_event(self, delivery_id: str) -> bool:
         if delivery_id not in self.active:

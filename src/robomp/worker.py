@@ -22,6 +22,8 @@ import shutil
 import stat
 import sys
 import threading
+from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -47,6 +49,7 @@ from robomp.github_backend import GitHubBackend
 from robomp.github_client import CommentInfo, IssueInfo, PullRequestInfo, RepoInfo
 from robomp.host_tools import AbortController, ReleaseToolContext, ToolBindings, _git_identity_env
 from robomp.issue_index import duplicate_candidates
+from robomp.pr_status import ReviewStatus
 from robomp.provision import gateway_env
 from robomp.repo_config import RepoProfile
 from robomp.sandbox import (
@@ -105,6 +108,7 @@ class TaskInputs:
     """Model to continue with, so a moved session is not resumed by a different one."""
     speaker: Speaker = Speaker()
     """Who wrote the follow-up being handled."""
+    review_status: ReviewStatus | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -671,6 +675,17 @@ def _tool_result_text(result: Any) -> str:
     )
 
 
+def _is_submit_pr_review_start(event: ToolExecutionStartEvent) -> bool:
+    if event.tool_name == "submit_pr_review":
+        return True
+    # Before the SDK sees the host-call frame, an xdev submit looks like a write.
+    return (
+        event.tool_name == "write"
+        and isinstance(event.args, Mapping)
+        and event.args.get("path") == "xd://submit_pr_review"
+    )
+
+
 def _run_rpc_blocking(
     inputs: TaskInputs,
     *,
@@ -698,6 +713,8 @@ def _run_rpc_blocking(
 
     def _on_tool_start(event: ToolExecutionStartEvent) -> None:
         pending_tool_args[event.tool_call_id] = event.args
+        if bindings.on_review_publish is not None and _is_submit_pr_review_start(event):
+            bindings.on_review_publish()
 
     def _on_tool_end(event: ToolExecutionEndEvent) -> None:
         tool_name = event.tool_name
@@ -1041,6 +1058,14 @@ async def run_task(
             expected_sha=release_row.current_sha,
             default_branch=inputs.release.default_branch,
         )
+    status = inputs.review_status
+
+    def publishing() -> None:
+        if status is not None:
+            # RPC may be unwinding after the app loop has shut down.
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(status.publish, "publishing")
+
     bindings = ToolBindings(
         db=inputs.db,
         github=inputs.github,
@@ -1055,6 +1080,7 @@ async def run_task(
         inbound_thread_number=pr_number,
         inbound_is_pr=pr_number is not None,
         review_mode=review_mode,
+        on_review_publish=publishing if status is not None else None,
         impl_authorized=bool(directive is not None and directive.authorizes_impl),
         slot_uid=inputs.slot_uid,
         light=inputs.light,

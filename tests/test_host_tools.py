@@ -2391,6 +2391,7 @@ def test_submit_pr_review_422_falls_back_to_issue_comments(db: Database, tmp_pat
         return httpx.Response(404, json={"message": "unrouted"})
 
     bindings, loop, t = _review_bindings(db, tmp_path, httpx.MockTransport(handler))
+    reviewed = _checkout_review_head(bindings)
     try:
         stage_tool = next(x for x in build(bindings) if x.name == "pr_review_comment")
         submit_tool = next(x for x in build(bindings) if x.name == "submit_pr_review")
@@ -2401,6 +2402,7 @@ def test_submit_pr_review_422_falls_back_to_issue_comments(db: Database, tmp_pat
 
     assert "posted summary + 1 inline comment(s) as issue comments" in result
     assert comment_bodies == ["summary", "**`src/app.py:12`**\n\nfinding"]
+    assert db.has_pr_review_submission(bindings.issue_key, reviewed)
     assert db.list_staged_review_comments(bindings.issue_key) == []
 
 
@@ -2585,6 +2587,8 @@ def test_submit_pr_review_pins_review_to_reviewed_commit_when_head_moved(
 
     assert "submitted PR review" in result
     assert captured["body"]["commit_id"] == reviewed
+    assert db.has_pr_review_submission(bindings.issue_key, reviewed)
+    assert not db.has_pr_review_submission(bindings.issue_key, captured["pr_head_sha"])
     assert captured["body"]["body"] == "summary"
     assert [c["body"] for c in captured["body"]["comments"]] == ["in-hunk finding", "gap finding"]
 

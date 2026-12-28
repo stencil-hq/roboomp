@@ -799,6 +799,7 @@ class _RecordingSandbox:
         pr_head_ref: str | None = None,
         pr_head_sha: str | None = None,
         pr_head_same_repo: bool = False,
+        verify_pr_head: bool = False,
         recorded_branch: str | None = None,
         author_name: str = "",
         author_email: str = "",

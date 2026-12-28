@@ -8,6 +8,7 @@ whether the workspace's omp session directory already holds a JSONL transcript.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import stat
 import subprocess
@@ -18,12 +19,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
 from robomp import worker
 from robomp.config import Settings, load_settings
 from robomp.git_ops import DirtyState
-from robomp.github_client import PullRequestInfo
+from robomp.github_client import GitHubClient, PullRequestInfo
+from robomp.pr_status import PHASE_STATUS, StatusTracker
 from robomp.repo_config import ArtifactCacheSpec, PrivateCacheSpec, RepoProfile, TriageConfig, WorkspaceConfig
 from robomp.sandbox import _resolve_cache_gid
 
@@ -206,6 +209,7 @@ def _make_inputs(
         issue=issue,
         issue_key=f"{repo.full_name}#{issue.number}",
         abort=None,
+        on_review_publish=None,
         entered_tool_calls=set(),
         repo_profile=settings.for_repo(repo.full_name),
     )
@@ -1102,6 +1106,46 @@ async def test_run_rpc_skips_reminder_when_unclassified(tmp_path: Path, settings
         loop.close()
     fake = _FakeRpcClient.instances[0]
     assert len(fake.prompts) == 1
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "publishes"),
+    [
+        ("submit_pr_review", {"body": "Findings"}, True),
+        ("write", {"path": "xd://submit_pr_review"}, True),
+        ("write", {"path": "submit_pr_review"}, False),
+    ],
+)
+async def test_review_rpc_emits_publishing_only_for_submit(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch, tool: str, args: dict, publishes: bool
+) -> None:
+    inputs, _ = _make_inputs(tmp_path, settings, session_has_jsonl=False)
+    descriptions: list[str] = []
+    sha = "b" * 40
+
+    def forge(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/repos/{inputs.repo.full_name}/statuses/{sha}"
+        descriptions.append(json.loads(request.content)["description"])
+        return httpx.Response(201, json={})
+
+    tracker = StatusTracker(GitHubClient("test", transport=httpx.MockTransport(forge)))
+    inputs.review_status = tracker.begin(inputs.repo.full_name, sha, inputs.delivery_id)
+    assert inputs.review_status is not None
+    inputs.review_status.publish("reviewing")
+    monkeypatch.setattr(worker, "_build_prompt", lambda *_args, **_kwargs: "kickoff")
+    monkeypatch.setattr(worker.persona, "system_append_pr_review", lambda **_kwargs: "review")
+
+    def emit(client: _FakeRpcClient, _prompt: str) -> None:
+        client.emit_tool_start(tool, args=args)
+        client.emit_tool_end(tool)
+        client.emit_host_tool_completed("submit_pr_review")
+
+    _install_prompt_hook(monkeypatch, emit)
+    await worker.run_task(task_kind="review_pr", inputs=inputs, pr_number=1)
+    inputs.review_status.publish("success")
+    await tracker.stop(timeout=2)
+    phases = ["queued", "reviewing", *(["publishing"] if publishes else []), "success"]
+    assert descriptions == [PHASE_STATUS[phase][1] for phase in phases]
 
 
 @pytest.mark.asyncio

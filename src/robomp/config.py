@@ -193,6 +193,7 @@ class Settings(BaseSettings):
     git_author_email: str = Field(..., alias="ROBOMP_GIT_AUTHOR_EMAIL")
     repo_allowlist_raw: str = Field("", alias="ROBOMP_REPO_ALLOWLIST")
     pr_review_enabled: bool = Field(True, alias="ROBOMP_PR_REVIEW_ENABLED")
+    pr_review_status_enabled: bool = Field(False, alias="ROBOMP_PR_REVIEW_STATUS_ENABLED")
     # Bot logins (e.g. Forgejo `renovate-bot` — a plain user account with no
     # `[bot]` suffix or `type: Bot`) whose PRs must never enter the review
     # queue. Comma-separated; `@` prefix optional.
@@ -577,6 +578,14 @@ class Settings(BaseSettings):
         if override is None:
             return self.maintainer_logins
         return _parse_logins(override, strip_bot_suffix=True)
+
+    def pr_review_status_for_repo(self, repo: str) -> bool:
+        """An explicit environment switch overrides the per-repo status policy."""
+        explicit = "pr_review_status_enabled" in self.model_fields_set
+        if (explicit or self._manifests is None) and not self.pr_review_status_enabled:
+            return False
+        policy = self.for_repo(repo).pr_review
+        return policy.enabled and (self.pr_review_status_enabled if explicit else policy.status_enabled)
 
     def reviewer_bots_for_repo(self, repo: str) -> frozenset[str]:
         """Profile / repo `reviewer_bots` override, else the global reviewer bots."""

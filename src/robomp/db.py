@@ -18,6 +18,7 @@ from robomp.github_client import IssueIndexEntry
 
 EventState = Literal["queued", "running", "done", "failed", "skipped"]
 INACTIVE_EVENT_STATES: tuple[EventState, ...] = ("done", "failed", "skipped")
+OPERATOR_CANCEL_REASON = "cancelled by operator"
 
 IssueState = Literal[
     "new",
@@ -681,6 +682,10 @@ class Database:
             self._conn.execute("UPDATE events SET resume_on_start=1 WHERE state='running'")
         if "priority" not in event_cols:
             self._conn.execute("ALTER TABLE events ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+        if "review_status_sha" not in event_cols:
+            self._conn.execute("ALTER TABLE events ADD COLUMN review_status_sha TEXT")
+        if "owns_review_status" not in event_cols:
+            self._conn.execute("ALTER TABLE events ADD COLUMN owns_review_status INTEGER NOT NULL DEFAULT 0")
         if "pool" not in event_cols:
             self._conn.execute("ALTER TABLE events ADD COLUMN pool TEXT NOT NULL DEFAULT 'work'")
             pending = self._conn.execute(
@@ -726,6 +731,8 @@ class Database:
             "CREATE INDEX IF NOT EXISTS issues_key_nocase ON issues(key COLLATE NOCASE)",
             "CREATE INDEX IF NOT EXISTS tool_calls_issue_nocase ON tool_calls(issue_key COLLATE NOCASE, tool)",
             "CREATE INDEX IF NOT EXISTS events_claim ON events(state, priority DESC, received_at)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS events_review_status_owner "
+            "ON events(repo COLLATE NOCASE, review_status_sha) WHERE owns_review_status=1",
             "CREATE INDEX IF NOT EXISTS events_claim_pool ON events(pool, priority DESC, received_at) "
             "WHERE state = 'queued'",
             "CREATE INDEX IF NOT EXISTS events_state_finished ON events(state, finished_at)",
@@ -874,6 +881,54 @@ class Database:
                 "UPDATE events SET state=?, last_error=?, finished_at=? WHERE delivery_id=?",
                 (state, error, _utcnow(), delivery_id),
             )
+
+    def review_status_sha(self, delivery_id: str) -> str:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT review_status_sha FROM events WHERE delivery_id=?", (delivery_id,)
+            ).fetchone()
+        return (row[0] or "") if row is not None else ""
+
+    def claim_review_status(self, delivery_id: str, repo: str, sha: str) -> None:
+        """Transfer ownership without changing the old owner's retry target."""
+        with self._txn() as conn:
+            conn.execute(
+                "UPDATE events SET owns_review_status=0 WHERE repo=? COLLATE NOCASE AND review_status_sha=? "
+                "AND owns_review_status=1 AND delivery_id<>?",
+                (repo, sha, delivery_id),
+            )
+            conn.execute(
+                "UPDATE events SET review_status_sha=?, owns_review_status=1 WHERE delivery_id=?", (sha, delivery_id)
+            )
+
+    def has_other_pending_review_status(self, delivery_id: str, repo: str, sha: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM events WHERE repo=? COLLATE NOCASE AND review_status_sha=? "
+                "AND owns_review_status=1 AND state IN ('queued','running') AND delivery_id<>?",
+                (repo, sha, delivery_id),
+            ).fetchone()
+        return row is not None
+
+    def cancelled_review_status(self, delivery_id: str) -> tuple[str, str, str | None] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT repo, review_status_sha, issue_key FROM events WHERE delivery_id=? "
+                "AND state IN ('skipped','failed') AND owns_review_status=1 AND last_error=?",
+                (delivery_id, OPERATOR_CANCEL_REASON),
+            ).fetchone()
+        return (row[0], row[1], row[2]) if row is not None else None
+
+    def interrupted_review_statuses(self) -> list[tuple[str, str, str, str | None]]:
+        """Status targets of interrupted reviews, without loading webhook payloads."""
+        with self._lock:
+            return [
+                tuple(row)
+                for row in self._conn.execute(
+                    "SELECT delivery_id, repo, review_status_sha, issue_key FROM events "
+                    "WHERE state='running' AND owns_review_status=1"
+                )
+            ]
 
     def set_event_model(self, delivery_id: str, model: str) -> None:
         """Persist the model the worker actually picked for this event.
@@ -1880,6 +1935,16 @@ class Database:
                 ),
             )
             return int(cur.lastrowid or 0)
+
+    def has_pr_review_submission(self, issue_key: str, sha: str) -> bool:
+        """Check the audit for findings successfully posted against this commit."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM tool_calls WHERE issue_key = ? COLLATE NOCASE AND tool = 'submit_pr_review' "
+                "AND error IS NULL AND json_extract(result_json, '$.commit_id') = ? COLLATE NOCASE LIMIT 1",
+                (issue_key, sha),
+            ).fetchone()
+        return row is not None
 
     def has_successful_tool_call(self, issue_key: str, tool: str) -> bool:
         with self._lock:

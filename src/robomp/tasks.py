@@ -25,6 +25,7 @@ from robomp.github_client import (
     parse_issue_payload,
 )
 from robomp.github_events import RouteDecision
+from robomp.pr_status import ReviewAttempt, commit_sha
 from robomp.repo_build import resolve_repo_build
 from robomp.sandbox import GitTransport, SandboxManager, Workspace, _slot_subprocess_kwargs
 from robomp.steering import Speaker
@@ -704,6 +705,7 @@ async def review_pr(
     delivery_id: str,
     attempts: int = 0,
     slot_uid: int | None = None,
+    review_attempt: ReviewAttempt | None = None,
     light: bool = False,
 ) -> None:
     """Review an incoming PR; `light` as in `triage_issue`."""
@@ -716,6 +718,8 @@ async def review_pr(
         return
     profile = settings.for_repo(repo_full)
     if profile.protects_repo_config and await _reject_repo_config_changes(github, repo_full, pr_number):
+        if review_attempt is not None:
+            review_attempt.detail = "PR changes RoboMP policy"
         return
     if not profile.pr_review.enabled or payload.get("action") == "synchronize":
         return
@@ -725,13 +729,29 @@ async def review_pr(
         pr = await github.get_pull_request(repo_full, pr_number)
     except GitHubError as exc:
         log.warning("review_pr fetch failed", extra={"repo": repo_full, "pr": pr_number, "err": str(exc)})
+        if review_attempt is not None:
+            review_attempt.outcome = "error"
+            review_attempt.detail = "could not fetch PR details"
         return
 
     labels = {label.lower() for label in issue.labels}
     key = issue_key(repo.full_name, pr_number)
     review_labeled = "triaged" in labels or any(label.startswith("review:") for label in labels)
-    if db.has_successful_tool_call(key, "submit_pr_review"):
+    sha = commit_sha(pr.head_sha) if review_attempt is not None else ""
+    submitted = db.has_pr_review_submission(key, sha) if sha else db.has_successful_tool_call(key, "submit_pr_review")
+    if review_attempt is not None:
+        if sha:
+            previous = review_attempt.status
+            review_attempt.use_head(sha, submitted=submitted)
+            if review_attempt.status is not None and review_attempt.status is not previous:
+                db.claim_review_status(delivery_id, repo_full, sha)
+        else:
+            review_attempt.detail = "could not verify the reviewed commit"
+    if submitted:
         log.info("skip: PR review already submitted", extra={"repo": repo_full, "pr": pr_number})
+        if review_attempt is not None and sha:
+            review_attempt.outcome = "success"
+            review_attempt.detail = "already reviewed"
         return
     if review_labeled:
         log.info(
@@ -739,6 +759,9 @@ async def review_pr(
             extra={"repo": repo_full, "pr": pr_number, "labels": sorted(labels)},
         )
 
+    status = review_attempt.status if review_attempt is not None and sha else None
+    if status is not None:
+        status.publish("preparing")
     db.upsert_issue(key=key, repo=repo.full_name, number=pr_number, state="reviewing", pr_number=pr_number)
     workspace = await _prepare_workspace(
         sandbox.ensure_workspace,
@@ -751,8 +774,9 @@ async def review_pr(
         default_branch=repo.default_branch,
         pr_head=pr_number,
         pr_head_ref=pr.head_ref or None,
-        pr_head_sha=pr.head_sha or None,
+        pr_head_sha=sha or pr.head_sha or None,
         pr_head_same_repo=(pr.head_repo == repo.full_name),
+        verify_pr_head=status is not None,
         author_name=settings.resolved_author_name,
         author_email=settings.git_author_email,
         slot_uid=slot_uid,
@@ -778,11 +802,17 @@ async def review_pr(
         attempts=attempts,
         slot_uid=slot_uid,
         artifact_cache=sandbox.artifact_cache,
+        review_status=status,
         light=light,
         keep_model=db.event_model(delivery_id) if attempts <= 1 else None,
     )
-    await run_task(task_kind="review_pr", inputs=inputs, pr_number=pr_number, pr=pr)
-    return
+    if status is not None:
+        status.publish("reviewing")
+    try:
+        await run_task(task_kind="review_pr", inputs=inputs, pr_number=pr_number, pr=pr)
+    finally:
+        if review_attempt is not None and sha and db.has_pr_review_submission(key, sha):
+            review_attempt.outcome = "success"
 
 
 async def handle_comment(

@@ -31,6 +31,7 @@ from robomp.db import (
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import GitHubClient, ReactionSubject
 from robomp.issue_index import IssueIndexSync
+from robomp.pr_status import is_review_event
 from robomp.proxy_client import GitHubProxyClient, ProxyGitTransport
 from robomp.queue import WorkerPool
 from robomp.retro import RetroScheduler, RetroService
@@ -48,6 +49,10 @@ class _AppPool(Protocol):
     def wake(self) -> None: ...
 
     def acknowledge(self, repo: str, subject: ReactionSubject, subject_id: int) -> None: ...
+
+    def review_queued(self, delivery_id: str, repo: str, key: str, payload: Mapping[str, Any]) -> None: ...
+
+    def review_queue_cancelled(self, delivery_id: str) -> None: ...
 
     async def cancel_event(self, delivery_id: str) -> bool: ...
 
@@ -443,6 +448,13 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
         if inserted:
             pool: _AppPool = bag["pool"]
             pool.wake()
+            if (
+                decision.task == "review_pr"
+                and decision.repo is not None
+                and decision.issue_key is not None
+                and is_review_event(x_github_event, payload)
+            ):
+                pool.review_queued(x_github_delivery, decision.repo, decision.issue_key, payload)
             target = pickup_reaction_target(decision, payload, db)
             if target is not None and decision.repo is not None:
                 pool.acknowledge(decision.repo, *target)
@@ -463,7 +475,10 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
             raise HTTPException(404, "unknown delivery")
         if not db.requeue_event(delivery_id, from_states=INACTIVE_EVENT_STATES):
             raise HTTPException(409, f"delivery {delivery_id} is {row.state}; only inactive events can be replayed")
-        bag["pool"].wake()
+        pool: _AppPool = bag["pool"]
+        pool.wake()
+        if row.repo is not None and row.issue_key is not None and is_review_event(row.event_type, row.payload):
+            pool.review_queued(delivery_id, row.repo, row.issue_key, row.payload)
         return JSONResponse({"delivery": delivery_id, "state": "queued"})
 
     @app.get("/events", dependencies=[Depends(console.require_console)])
