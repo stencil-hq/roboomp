@@ -116,6 +116,7 @@ def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, str]:
     monkeypatch.setenv("ROBOMP_CONFIG", "")
     monkeypatch.delenv("ROBOMP_PROVIDER", raising=False)
     monkeypatch.setenv("ROBOMP_REPLAY_TOKEN", "")
+    monkeypatch.setenv("ROBOMP_AGENT_FIREWALL", "0")
     reset_settings_cache()
     yield env
     reset_settings_cache()
@@ -138,6 +139,7 @@ def proxy_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, str]
     monkeypatch.setenv("ROBOMP_CONFIG", "")
     monkeypatch.delenv("ROBOMP_PROVIDER", raising=False)
     monkeypatch.setenv("ROBOMP_REPLAY_TOKEN", "")
+    monkeypatch.setenv("ROBOMP_AGENT_FIREWALL", "0")
     reset_settings_cache()
     yield baseline
     reset_settings_cache()

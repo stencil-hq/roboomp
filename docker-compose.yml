@@ -27,7 +27,7 @@ services:
   # robomp.toml.
   # ───────────────────────────────────────────────────────────────────────────
   robomp:
-    # The entrypoint blocks agents from the console port, then drops this.
+    # The entrypoint blocks agents from private addresses, then drops this.
     cap_add: [NET_ADMIN]
     build:
       context: .

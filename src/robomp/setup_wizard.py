@@ -109,9 +109,14 @@ def container_url(url: str) -> str:
     return urlunsplit(parts._replace(netloc=netloc))
 
 
-def generate_secrets(*, proxy: bool) -> dict[str, str]:
-    """Fresh webhook secret and console token, plus the gh-proxy HMAC key in proxy mode."""
-    out = {"GITHUB_WEBHOOK_SECRET": secrets.token_hex(32), "ROBOMP_REPLAY_TOKEN": secrets.token_hex(32)}
+def generate_secrets(*, docker: bool, proxy: bool) -> dict[str, str]:
+    """Fresh webhook secret, plus the gh-proxy HMAC key in proxy mode.
+
+    Outside Docker no firewall keeps agents off the console, so it gets a token.
+    """
+    out = {"GITHUB_WEBHOOK_SECRET": secrets.token_hex(32)}
+    if not docker:
+        out["ROBOMP_REPLAY_TOKEN"] = secrets.token_hex(32)
     if proxy:
         out["ROBOMP_GH_PROXY_HMAC_KEY"] = secrets.token_hex(32)
     return out
@@ -470,7 +475,7 @@ def run_setup(*, target_dir: Path | None, docker_bin: str | None, transport: htt
     model_access = _ask_model_access(docker=docker, transport=transport)
 
     _step(5, "Writing the project")
-    env = {"GITHUB_TOKEN": token, **generate_secrets(proxy=proxy), **model_access.env}
+    env = {"GITHUB_TOKEN": token, **generate_secrets(docker=docker, proxy=proxy), **model_access.env}
     spec = ProjectSpec(
         repos=stacks,
         bot_login=user.login,

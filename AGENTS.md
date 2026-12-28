@@ -57,7 +57,7 @@ uv run robomp serve
 Frontend:
 
 ```
-bun --cwd=web run dev:mock       # mock console API on :8080 (MOCK_PORT, MOCK_AUTOLOGIN=1 unlocked; token mock-token)
+bun --cwd=web run dev:mock       # mock console API on :8080 (MOCK_PORT, MOCK_AUTOLOGIN=1 unlocked, MOCK_OPEN=1 no token; token mock-token)
 bun --cwd=web run dev            # vite dev server, proxies /api to ROBOMP_DEV_API (default http://127.0.0.1:8080)
 bun --cwd=web run build          # emits src/robomp/static/
 bun --cwd=web run test
@@ -106,6 +106,7 @@ HTTP inspection: `curl http://localhost:8080/{healthz,readyz,events,issues,relea
 - `src/robomp/init_cmd.py` — `robomp init` scaffolder.
 - `src/robomp/builtin_profiles.py` — `builtin:python-uv`, `builtin:rust-cargo`, `builtin:node-bun`, `builtin:go` presets usable via `profile` / `extends`.
 - `src/robomp/provision.py` — `robomp provision`: `provision_all()` installs `[toolchains]` via mise into `/data/toolchains`, renders `[gateway]` into omp `models.yml`, stages `workspace.home_files`; `toolchain_path_entries()` builds PATH.
+- `src/robomp/agent_network.py` — the private addresses the entrypoint's firewall lets agents reach: their model gateway. `Settings.console_open` opens the console without a token only behind that firewall.
 - `src/robomp/doctor.py` — `robomp doctor [--online]` diagnostics (config, toolchains, prompts, caches; forge + gateway when online).
 - `src/robomp/labels_sync.py` — `robomp labels sync [--dry-run]`: ensures taxonomy labels via `GitHubBackend.ensure_repo_label`.
 - `src/robomp/host_tools.py` — audited forge/git tools, gate execution (`skip_gates`), release tools.

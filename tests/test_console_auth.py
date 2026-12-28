@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
@@ -70,7 +72,7 @@ def test_mutations_reject_a_missing_or_wrong_token(settings: Settings, method: s
 def test_session_cookie_is_issued_used_and_dies_with_the_token(settings: Settings) -> None:
     app = make_app(settings)
     with TestClient(app) as client:
-        assert client.get("/api/session").json() == {"authenticated": False}
+        assert client.get("/api/session").json() == {"authenticated": False, "auth_enabled": True}
         rejected = client.post("/api/session", json={"token": "wrong"})
         login = client.post("/api/session", json={"token": TOKEN})
         cookie_header = login.headers["set-cookie"]
@@ -95,7 +97,7 @@ def test_session_cookie_is_issued_used_and_dies_with_the_token(settings: Setting
     assert {"httponly", "path", "max-age", "samesite"} <= attributes
     assert "samesite=strict" in cookie_header.lower()
     assert "secure" not in attributes  # plain http
-    assert session == {"authenticated": True}
+    assert session == {"authenticated": True, "auth_enabled": True}
     assert overview.status_code == 200
     assert legacy.status_code == 200
     assert after_rotation.status_code == 401
@@ -131,8 +133,42 @@ def test_the_token_header_still_authenticates(settings: Settings) -> None:
     assert events.status_code == 200
 
 
-def test_console_admits_nobody_without_a_token(settings: Settings) -> None:
-    """Pull request code reaches the console over loopback, so a missing token must not open it."""
+def test_console_is_open_behind_the_agent_firewall(settings: Settings) -> None:
+    settings.agent_firewall = True
+    app = make_app(settings, auth=False)
+    with TestClient(app) as client:
+        db = db_of(app)
+        add_event(db, "d1")
+        finish(db, "d1", "failed", error="boom")
+        session = client.get("/api/session").json()
+        overview = client.get("/api/overview")
+        legacy = client.get("/events")
+        cross_site = client.post("/api/runs/d1/retry")
+        retried = client.post("/api/runs/d1/retry", headers={"X-Robomp-Console": "1"})
+    close_database()
+    assert session == {"authenticated": True, "auth_enabled": False}
+    assert (overview.status_code, legacy.status_code) == (200, 200)
+    assert cross_site.status_code == 403
+    assert retried.json() == {"delivery_id": "d1", "state": "queued"}
+
+
+def test_a_token_locks_the_console_behind_the_firewall_too(settings: Settings) -> None:
+    settings.agent_firewall = True
+    app = make_app(settings)
+    with TestClient(app) as client:
+        assert client.get("/api/session").json() == {"authenticated": False, "auth_enabled": True}
+        assert client.get("/api/overview").status_code == 401
+        assert client.get("/api/overview", headers=AUTH).status_code == 200
+    close_database()
+
+
+@pytest.mark.parametrize(("firewall", "isolation"), [(False, "auto"), (True, "disabled")])
+def test_console_admits_nobody_while_agents_can_reach_it(
+    settings: Settings, firewall: bool, isolation: Literal["auto", "disabled"]
+) -> None:
+    """Without a firewall, or with agents running as robomp's user, a missing token must not open it."""
+    settings.agent_firewall = firewall
+    settings.slot_isolation = isolation
     app = make_app(settings, auth=False)
     with TestClient(app) as client:
         db = db_of(app)
@@ -148,7 +184,7 @@ def test_console_admits_nobody_without_a_token(settings: Settings) -> None:
         empty_token = client.get("/api/overview", headers={"X-Robomp-Replay-Token": ""})
         state = db.get_event("d1").state
     close_database()
-    assert session == {"authenticated": False}
+    assert session == {"authenticated": False, "auth_enabled": True}
     assert login.status_code == 409
     for response in (overview, legacy, retried, note, patched, empty_token):
         assert response.status_code == 401

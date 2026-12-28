@@ -584,7 +584,8 @@ def _provision_agent_home(
     return models_yml_path, tuple(dict.fromkeys(staged))
 
 
-def _resolve_agent_home(settings: Settings) -> Path | None:
+def resolve_agent_home(settings: Settings) -> Path | None:
+    """The agents' HOME: `agent_home_dir`, else the image's if this is the container; `None` elsewhere."""
     if settings.agent_home_dir is not None:
         return settings.agent_home_dir
     return DEFAULT_AGENT_HOME if DEFAULT_AGENT_HOME.is_dir() else None
@@ -619,7 +620,7 @@ def provision_all(
 
     models_yml_path: str | None = None
     staged: tuple[str, ...] = ()
-    agent_home = _resolve_agent_home(settings)
+    agent_home = resolve_agent_home(settings)
     if agent_home is not None:
         models_yml_path, staged = _provision_agent_home(settings, manifests, agent_home, dry_run=dry_run)
 

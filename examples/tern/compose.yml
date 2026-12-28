@@ -27,7 +27,7 @@ services:
     image: robomp-tern:local
     container_name: robomp-tern
     hostname: robomp
-    # The entrypoint blocks agents from the console port, then drops this.
+    # The entrypoint blocks agents from private addresses, then drops this.
     cap_add: [NET_ADMIN]
     restart: unless-stopped
     stop_grace_period: 30s

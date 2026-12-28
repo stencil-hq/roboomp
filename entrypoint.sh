@@ -102,11 +102,13 @@ python -m robomp provision
 # get a connection to its port. `-o lo` is all traffic that stays in this
 # container, its own addresses included, and leaves other hosts' ports alone.
 #
-# Contributors' code may use the internet but no private address: those are the
-# Docker host with its model gateway, gh-proxy, the LAN and cloud metadata.
+# Both may use the internet but no private address: those are the Docker host,
+# where the console's published port is, gh-proxy, the LAN and cloud metadata.
+# Agents alone reach their model gateway.
 restrict_network() {
-    local port first last code_first code_last tables range
+    local port first last code_first code_last tables range gateways
     local -a private
+    gateways=$(python -m robomp.agent_network) || return 1
     read -r port first last code_first code_last < <(python -c '
 from robomp.config import get_settings
 cfg = get_settings()
@@ -124,18 +126,32 @@ print(cfg.bind_port, cfg.slot_uids[0], cfg.slot_uids[-1], cfg.code_uids[0], cfg.
             # 64:ff9b::/96 maps every IPv4 address, private ones included.
             private=(64:ff9b::/96 fc00::/7 fe80::/10 ff00::/8)
         fi
-        # The rules are already there after a restart that kept the network namespace.
-        "$tables" -w -N ROBOMP_CODE 2>/dev/null || "$tables" -w -F ROBOMP_CODE || return 1
-        "$tables" -w -A ROBOMP_CODE -o lo -j RETURN || return 1
-        for range in "${private[@]}"; do
-            "$tables" -w -A ROBOMP_CODE -d "$range" -j REJECT || return 1
-        done
-        first_in_output "$tables" -m owner --uid-owner "$code_first-$code_last" -j ROBOMP_CODE || return 1
+        reject_private "$tables" ROBOMP_CODE "$code_first-$code_last" "" || return 1
+        reject_private "$tables" ROBOMP_AGENT "$first-$last" "$gateways" || return 1
         for range in "$first-$last" "$code_first-$code_last"; do
             first_in_output "$tables" -o lo -p tcp --dport "$port" -m owner --uid-owner "$range" \
                 -j REJECT --reject-with tcp-reset || return 1
         done
     done
+}
+
+# reject_private <iptables|ip6tables> <chain> <uids> <allowed>: rejects the
+# caller's `private` ranges, after accepting the `<network> <port>` lines in <allowed>.
+reject_private() {
+    local tables=$1 chain=$2 uids=$3 allowed=$4 network port range family=iptables
+    # The rules are already there after a restart that kept the network namespace.
+    "$tables" -w -N "$chain" 2>/dev/null || "$tables" -w -F "$chain" || return 1
+    "$tables" -w -A "$chain" -o lo -j RETURN || return 1
+    while read -r network port; do
+        [ -n "$network" ] || continue
+        [[ "$network" == *:* ]] && family=ip6tables || family=iptables
+        [ "$family" = "$tables" ] || continue
+        "$tables" -w -A "$chain" -d "$network" -p tcp --dport "$port" -j RETURN || return 1
+    done <<<"$allowed"
+    for range in "${private[@]}"; do
+        "$tables" -w -A "$chain" -d "$range" -j REJECT || return 1
+    done
+    first_in_output "$tables" -m owner --uid-owner "$uids" -j "$chain"
 }
 
 first_in_output() {
@@ -151,7 +167,10 @@ for db_file in "$SQLITE_PATH" "$SQLITE_PATH-wal" "$SQLITE_PATH-shm"; do
     fi
 done
 
+# Tells robomp whether it may open the console without a token.
+export ROBOMP_AGENT_FIREWALL=0
 if restrict_network; then
+    ROBOMP_AGENT_FIREWALL=1
     # Only the rules above needed NET_ADMIN; nothing started from here gets it back.
     drop_net_admin=(setpriv --bounding-set=-net_admin --inh-caps=-net_admin --)
     if "${drop_net_admin[@]}" true; then
@@ -160,6 +179,6 @@ if restrict_network; then
     echo "robomp: WARNING: keeping NET_ADMIN, dropping it needs SETPCAP" >&2
     exec "$@"
 fi
-echo "robomp: WARNING: agents can connect to the console port, only ROBOMP_REPLAY_TOKEN protects it," \
-    "and pull request code can reach the private network; give this container 'cap_add: [NET_ADMIN]'" >&2
+echo "robomp: WARNING: agents and pull request code can reach the private network, so the console stays" \
+    "locked without ROBOMP_REPLAY_TOKEN; give this container 'cap_add: [NET_ADMIN]'" >&2
 exec "$@"

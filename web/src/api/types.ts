@@ -66,6 +66,8 @@ export interface RepoSummary {
 
 export interface SessionResponse {
   authenticated: boolean;
+  /** Only in GET: false means the console is open, so there is no session to lock. */
+  auth_enabled?: boolean;
 }
 
 // ─── GET /api/config ───

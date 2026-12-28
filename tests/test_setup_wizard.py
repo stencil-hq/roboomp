@@ -180,9 +180,10 @@ def test_docker_setup_wires_repos_secrets_labels_and_webhooks(tmp_path: Path) ->
     env = _read_env(env_path)
     assert env["GITHUB_TOKEN"] == "ghp-good"
     assert env["ANTHROPIC_API_KEY"] == "sk-good"
-    generated = [env[key] for key in ("GITHUB_WEBHOOK_SECRET", "ROBOMP_GH_PROXY_HMAC_KEY", "ROBOMP_REPLAY_TOKEN")]
+    generated = [env[key] for key in ("GITHUB_WEBHOOK_SECRET", "ROBOMP_GH_PROXY_HMAC_KEY")]
     assert all(_HEX64.match(value) for value in generated)
-    assert len(set(generated)) == 3
+    assert len(set(generated)) == 2
+    assert not env.get("ROBOMP_REPLAY_TOKEN")
 
     assert fake.accepted == [7]
     assert fake.labels["acme/widget"] and fake.labels["acme/tool"]
@@ -239,6 +240,8 @@ def test_local_setup_with_gateway_skips_compose_and_webhooks(tmp_path: Path) -> 
     env = _read_env(tmp_path / ".env")
     assert env["ROBOMP_GATEWAY_TOKEN"] == "gw-token"
     assert "ROBOMP_GH_PROXY_HMAC_KEY" not in env
+    # No container, so no firewall between agents and the console.
+    assert _HEX64.match(env["ROBOMP_REPLAY_TOKEN"])
     assert not (tmp_path / "docker-compose.yml").exists()
     assert fake.labels.get("acme/site", set()) == set()
     assert fake.hooks.get("acme/site", []) == []

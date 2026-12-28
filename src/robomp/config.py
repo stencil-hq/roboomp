@@ -296,8 +296,11 @@ class Settings(BaseSettings):
     public_url: str | None = Field(None, alias="ROBOMP_PUBLIC_URL")
 
     # Optional lock on the operator console (`/api/*`, `/events`, `/issues`,
-    # `/releases`, `POST /replay`); unset leaves it open.
+    # `/releases`, `POST /replay`); see `console_open` for what happens without.
     replay_token: SecretStr | None = Field(None, alias="ROBOMP_REPLAY_TOKEN")
+    # Set by the container entrypoint once its firewall keeps the slot users off
+    # the console and private addresses. Not for operators.
+    agent_firewall: bool = Field(False, alias="ROBOMP_AGENT_FIREWALL")
 
     # Per-submitter rate limiting. `window_seconds` defines the rolling window;
     # `default` is the per-window cap for unknown/first-time submitters;
@@ -413,7 +416,7 @@ class Settings(BaseSettings):
     @field_validator("replay_token", mode="before")
     @classmethod
     def _blank_replay_disables(cls, value: object) -> object:
-        # Treat empty/whitespace strings as unset (console open). Without this,
+        # Treat empty/whitespace strings as unset. Without this,
         # an empty ROBOMP_REPLAY_TOKEN becomes SecretStr("") which the server
         # would happily compare against an empty X-Robomp-Replay-Token header.
         if isinstance(value, str) and not value.strip():
@@ -507,6 +510,15 @@ class Settings(BaseSettings):
                 "ROBOMP_GH_PROXY_URL + ROBOMP_GH_PROXY_HMAC_KEY to use gh-proxy."
             )
         return self
+
+    @property
+    def console_open(self) -> bool:
+        """Whether the console needs no token: none is set, and no agent can connect to it.
+
+        The firewall matches slot users, so it says nothing about agents that
+        run as robomp's own user (`slot_isolation = "disabled"`).
+        """
+        return self.replay_token is None and self.agent_firewall and self.slot_isolation != "disabled"
 
     @property
     def slot_uids(self) -> range:

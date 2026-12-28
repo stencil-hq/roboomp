@@ -7,6 +7,8 @@ import { createSignal } from "solid-js";
 export type AuthState =
   /** Waiting for GET /api/session. */
   | "checking"
+  /** No replay token needed: nothing to unlock or lock. */
+  | "open"
   /** Unauthenticated: show the unlock gate. */
   | "locked"
   | "unlocked";
@@ -16,8 +18,8 @@ const [auth, setAuth] = createSignal<AuthState>("checking");
 /** Current session state (reactive) and its setter (used by the gate). */
 export { auth, setAuth };
 
-/** The console app may mount: this browser unlocked it. */
-export const admitted = (): boolean => auth() === "unlocked";
+/** The console app may mount: it is open, or this browser unlocked it. */
+export const admitted = (): boolean => auth() === "open" || auth() === "unlocked";
 
 /** A request came back 401 "unauthenticated" (cookie missing, expired, token rotated or newly configured). */
 export function reportUnauthenticated(): void {

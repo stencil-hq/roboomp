@@ -13,7 +13,7 @@ import { RobompMark } from "./layout";
 async function checkSession(): Promise<"ok" | "unreachable"> {
   try {
     const session = await api.session({ silent: true });
-    setAuth(session.authenticated ? "unlocked" : "locked");
+    setAuth(session.auth_enabled === false ? "open" : session.authenticated ? "unlocked" : "locked");
     return "ok";
   } catch {
     return "unreachable";

@@ -25,7 +25,7 @@ services:
     image: ghcr.io/stencil-hq/roboomp:${ROBOMP_TAG:-dev}
     container_name: robomp
     hostname: robomp
-    # The entrypoint blocks agents from the console port, then drops this.
+    # The entrypoint blocks agents from private addresses, then drops this.
     cap_add: [NET_ADMIN]
     stop_grace_period: 30s
     restart: unless-stopped

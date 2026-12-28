@@ -8,6 +8,8 @@
 // Auth mirrors robomp's console: POST /api/session {token: "mock-token"} sets
 // the HttpOnly `robomp_console` cookie; every other /api/* answers 401 without
 // it, and mutations also need `X-Robomp-Console: 1` (else 403).
+//   MOCK_OPEN=1       no replay token needed: /api/* takes no session
+//                     (mutations still need the header)
 //   MOCK_AUTOLOGIN=1  GET /api/session (and GET /) issue the cookie, so the
 //                     console opens unlocked; "Lock console" still locks it
 //                     until the next unlock or a mock restart
@@ -50,6 +52,7 @@ import {
 
 const PORT = Number(process.env.MOCK_PORT ?? 8080);
 const TOKEN = "mock-token";
+const OPEN = Boolean(process.env.MOCK_OPEN);
 const AUTOLOGIN = Boolean(process.env.MOCK_AUTOLOGIN);
 const COOKIE = "robomp_console";
 const SESSION = "mock-session";
@@ -430,9 +433,10 @@ async function handle(request: Request): Promise<Response> {
 
   if (path === "/api/session") {
     if (method === "GET") {
-      if (jar.get(COOKIE) === SESSION) return json({ authenticated: true });
-      if (autologin) return withCookies(json({ authenticated: true }), issueSession());
-      return json({ authenticated: false });
+      if (OPEN) return json({ authenticated: true, auth_enabled: false });
+      if (jar.get(COOKIE) === SESSION) return json({ authenticated: true, auth_enabled: true });
+      if (autologin) return withCookies(json({ authenticated: true, auth_enabled: true }), issueSession());
+      return json({ authenticated: false, auth_enabled: true });
     }
     if (method === "POST") {
       if ((await body(request)).token !== TOKEN) return fail(401, "invalid token");
@@ -444,7 +448,7 @@ async function handle(request: Request): Promise<Response> {
     return fail(405, "method not allowed");
   }
   if (path.startsWith("/api/")) {
-    if (jar.get(COOKIE) !== SESSION) return fail(401, "unauthenticated");
+    if (!OPEN && jar.get(COOKIE) !== SESSION) return fail(401, "unauthenticated");
     if (method !== "GET" && request.headers.get("x-robomp-console") !== "1") {
       return fail(403, "requests that change state need X-Robomp-Console: 1");
     }

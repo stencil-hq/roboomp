@@ -5,11 +5,13 @@ dependencies through `request.app.state.bag` (`settings`, `db`, `github`,
 `pool`, `console`). SQLite and file reads run in worker threads so a slow
 query or a large session file never stalls the event loop.
 
-Auth. Without `ROBOMP_REPLAY_TOKEN` the console admits nobody. Every route
+Auth. Without `ROBOMP_REPLAY_TOKEN` the console admits everyone who can connect,
+provided the entrypoint's firewall keeps agents from connecting
+(`Settings.console_open`), and nobody otherwise. With it, every route
 except `GET /api/session` needs either the `X-Robomp-Replay-Token` header (CLI,
 curl) or the `robomp_console` session cookie that `POST /api/session` issues
 for the token. The cookie is an HMAC of a fixed label keyed by the token, so
-rotating the token ends every session. A mutation without the
+rotating the token ends every session. Either way, a mutation without the
 token header needs `X-Robomp-Console: 1` (cross-site requests cannot set it
 without a CORS preflight robomp never grants). The token is never embedded in
 the page: agents on the same host can fetch `/`.
@@ -71,7 +73,10 @@ from robomp.trace import (
 log = logging.getLogger(__name__)
 
 SESSION_COOKIE = "robomp_console"
-_NO_TOKEN = "the console is locked: set ROBOMP_REPLAY_TOKEN and restart roboomp"
+_LOCKED = (
+    "the console is locked because agents can connect to it: give the container "
+    "`cap_add: [NET_ADMIN]` or set ROBOMP_REPLAY_TOKEN, then restart roboomp"
+)
 SESSION_MAX_AGE_SECONDS = 30 * 24 * 3600
 _SESSION_LABEL = b"robomp-console-session-v1"
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -87,22 +92,21 @@ def session_cookie_value(token: str) -> str:
 
 
 def require_console(request: Request) -> None:
-    """Admit the replay token header or the session cookie; nobody while no token is configured.
+    """Admit anyone while `Settings.console_open`, else the replay token header or the session cookie.
 
-    Agents, and any pull request code they run, reach this API over loopback,
-    so there is no open mode. Mutations not carrying the token header also need
-    `X-Robomp-Console: 1` (CSRF guard).
+    Mutations not carrying the token header also need `X-Robomp-Console: 1` (CSRF guard).
     """
     settings: Settings = request.app.state.bag["settings"]
-    if settings.replay_token is None:
-        raise HTTPException(401, _NO_TOKEN)
-    token = settings.replay_token.get_secret_value()
-    header = request.headers.get("X-Robomp-Replay-Token")
-    if header is not None and _equal(header, token):
-        return
-    cookie = request.cookies.get(SESSION_COOKIE)
-    if cookie is None or not _equal(cookie, session_cookie_value(token)):
-        raise HTTPException(401, "unauthenticated")
+    if not settings.console_open:
+        if settings.replay_token is None:
+            raise HTTPException(401, _LOCKED)
+        token = settings.replay_token.get_secret_value()
+        header = request.headers.get("X-Robomp-Replay-Token")
+        if header is not None and _equal(header, token):
+            return
+        cookie = request.cookies.get(SESSION_COOKIE)
+        if cookie is None or not _equal(cookie, session_cookie_value(token)):
+            raise HTTPException(401, "unauthenticated")
     if request.method not in _SAFE_METHODS and request.headers.get("X-Robomp-Console") != "1":
         raise HTTPException(403, "requests that change state need X-Robomp-Console: 1")
 
@@ -382,13 +386,13 @@ class SessionBody(BaseModel):
 
 @session_router.get("/session")
 async def api_session(request: Request) -> dict[str, bool]:
-    """Whether this browser holds a valid console session."""
+    """Whether this browser may use the console, and whether that takes a session."""
     settings: Settings = _bag(request)["settings"]
     if settings.replay_token is None:
-        return {"authenticated": False}
+        return {"authenticated": settings.console_open, "auth_enabled": not settings.console_open}
     cookie = request.cookies.get(SESSION_COOKIE)
     expected = session_cookie_value(settings.replay_token.get_secret_value())
-    return {"authenticated": cookie is not None and _equal(cookie, expected)}
+    return {"authenticated": cookie is not None and _equal(cookie, expected), "auth_enabled": True}
 
 
 @session_router.post("/session")
@@ -396,7 +400,7 @@ async def api_session_login(request: Request, body: SessionBody, response: Respo
     """Exchange the replay token for the HttpOnly session cookie; 409 when no token is configured."""
     settings: Settings = _bag(request)["settings"]
     if settings.replay_token is None:
-        raise HTTPException(409, _NO_TOKEN)
+        raise HTTPException(409, "the console is open, no token is set" if settings.console_open else _LOCKED)
     token = settings.replay_token.get_secret_value()
     if not _equal(body.token, token):
         raise HTTPException(401, "invalid token")
