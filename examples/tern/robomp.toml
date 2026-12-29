@@ -253,6 +253,11 @@ auto_pr_types = ["bug", "documentation", "enhancement", "proposal"]
 [repos."stencil-hq/tern".prompts]
 from_default_branch = true
 
+# Intake itself is switched on in the console's Setup. Its runs start without a
+# diagnosis and the test gate takes minutes: the default 40 cut one off.
+[repos."stencil-hq/tern".intake]
+task_timeout_seconds = 5400
+
 # Learns from regressions: every merged fix is blamed back to the change that
 # broke it, and lessons worth keeping become notes later runs see.
 [repos."stencil-hq/tern".notes]
