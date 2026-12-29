@@ -96,6 +96,8 @@ const KIND_LABELS: Record<string, string> = {
   review_followup: "Review follow-up",
   refusal: "Refusal",
   release_ci: "Release CI",
+  crash: "Crash",
+  performance: "Performance",
   cleanup: "Cleanup",
   other: "Other",
 };

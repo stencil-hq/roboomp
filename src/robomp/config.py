@@ -25,10 +25,12 @@ from pydantic import Field, PrivateAttr, SecretStr, field_validator, model_valid
 from pydantic.fields import FieldInfo
 from pydantic_settings import BaseSettings, NoDecode, PydanticBaseSettingsSource, SettingsConfigDict
 
+from robomp.git_ops import register_secret_env_keys
 from robomp.repo_config import (
     ArtifactCacheSpec,
     FileConfig,
     GatewayConfig,
+    IntakeConfig,
     Lane,
     ManifestSet,
     PolicyOverrides,
@@ -171,6 +173,8 @@ class Settings(BaseSettings):
     # Parsed `robomp.toml` manifests, attached while `load_settings()` builds
     # the instance. None for env-only deployments.
     _manifests: ManifestSet | None = PrivateAttr(default=None)
+    _intake_urls: dict[str, SecretStr] = PrivateAttr(default_factory=dict)
+    _intake_tokens: dict[str, SecretStr] = PrivateAttr(default_factory=dict)
 
     # Paths of the `robomp.toml` manifests in effect (informational once loaded).
     config_files: Annotated[tuple[Path, ...], NoDecode] = Field((), alias="ROBOMP_CONFIG")
@@ -383,20 +387,81 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _attach_manifests(self) -> Settings:
-        """Attach the manifests being loaded and check lane capacities fit the slot pool."""
+        """Attach the manifests being loaded, check lane capacities, and capture intake env vars."""
         manifests = _LOADING_MANIFESTS.get()
-        if manifests is None:
-            return self
-        self._manifests = manifests
-        capped = [(lane.name, lane.capacity) for lane in manifests.lanes() if lane.capacity is not None]
-        total = sum(capacity for _, capacity in capped)
-        if total > self.max_concurrency:
-            detail = ", ".join(f"{name}={capacity}" for name, capacity in capped)
-            raise ValueError(
-                f"lane capacities ({detail}) sum to {total}, above the slot pool size "
-                f"ROBOMP_MAX_CONCURRENCY={self.max_concurrency}"
-            )
+        if manifests is not None:
+            self._manifests = manifests
+            capped = [(lane.name, lane.capacity) for lane in manifests.lanes() if lane.capacity is not None]
+            total = sum(capacity for _, capacity in capped)
+            if total > self.max_concurrency:
+                detail = ", ".join(f"{name}={capacity}" for name, capacity in capped)
+                raise ValueError(
+                    f"lane capacities ({detail}) sum to {total}, above the slot pool size "
+                    f"ROBOMP_MAX_CONCURRENCY={self.max_concurrency}"
+                )
+        self._capture_intake_env()
         return self
+
+    def _capture_intake_env(self) -> None:
+        """Capture intake base URLs and tokens from process env into private SecretStr maps.
+
+        Registers every referenced env var with `git_ops` so `drop_secret_env()` and child
+        subprocess overlays strip both the intake base URL and token before agents run.
+        """
+        url_vars: set[str] = {"ROBOMP_INTAKE_URL"}
+        token_vars: set[str] = {"ROBOMP_INTAKE_TOKEN"}
+        if self._manifests is not None:
+            for manifest in self._manifests.manifests:
+                for layers in manifest._policy_stacks(include_profiles=True):
+                    # Resolve url_env / token_env declared in any profile or repo layer.
+                    for layer in layers:
+                        part = layer.intake
+                        if part is not None:
+                            url_vars.add(part.url_env)
+                            token_vars.add(part.token_env)
+        for key in os.environ:
+            if key.startswith("ROBOMP_INTAKE_URL"):
+                url_vars.add(key)
+            elif key.startswith("ROBOMP_INTAKE_TOKEN"):
+                token_vars.add(key)
+        urls: dict[str, SecretStr] = {}
+        for var in url_vars:
+            raw = (os.environ.get(var) or "").strip()
+            if raw:
+                urls[var] = SecretStr(_normalize_forge_url(raw))
+        tokens: dict[str, SecretStr] = {}
+        for var in token_vars:
+            raw = (os.environ.get(var) or "").strip()
+            if raw:
+                tokens[var] = SecretStr(raw)
+        self._intake_urls = urls
+        self._intake_tokens = tokens
+        register_secret_env_keys(url_vars | token_vars)
+
+    def intake_base_url_for_repo(self, repo: str) -> str | None:
+        """Opaque intake base URL for `repo` (read from its configured `intake.url_env`)."""
+        cfg: IntakeConfig = self.for_repo(repo).intake
+        secret = self._intake_urls.get(cfg.url_env)
+        return secret.get_secret_value() if secret is not None else None
+
+    def intake_token_for_repo(self, repo: str) -> str | None:
+        """Scoped bearer token for `repo` (read from its configured `intake.token_env`)."""
+        cfg: IntakeConfig = self.for_repo(repo).intake
+        secret = self._intake_tokens.get(cfg.token_env)
+        return secret.get_secret_value() if secret is not None else None
+
+    def intake_env_names(self) -> frozenset[str]:
+        """All env var names holding intake base URLs or bearer tokens."""
+        names = set(self._intake_urls) | set(self._intake_tokens)
+        names.update({"ROBOMP_INTAKE_URL", "ROBOMP_INTAKE_TOKEN"})
+        if self._manifests is not None:
+            for manifest in self._manifests.manifests:
+                names.update(manifest.all_intake_env_vars())
+        return frozenset(names)
+
+    def any_intake_enabled(self) -> bool:
+        """Whether at least one allowlisted repo has `[intake].enabled = true`."""
+        return any(self.for_repo(repo).intake.enabled for repo in self.repo_allowlist)
 
     @field_validator("forge_api_url", "forge_web_url", mode="after")
     @classmethod

@@ -26,7 +26,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from importlib import metadata
@@ -44,6 +44,13 @@ from robomp.db import INACTIVE_EVENT_STATES, Database, EventState, RunRecord
 from robomp.doctor import CheckResult, run_doctor
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import WEBHOOK_EVENTS, GitHubError, RepoInvitation
+from robomp.intake import (
+    IntakeClient,
+    IntakePoller,
+    ResolvedIntakeRuntime,
+    normalize_intake_url,
+    resolve_intake_runtime,
+)
 from robomp.labels_sync import sync_repo_labels
 from robomp.log_reader import LogFilter, LogTail, parse_cursor, parse_level, read_page
 from robomp.manual_triage import (
@@ -69,6 +76,7 @@ from robomp.trace import (
     safe_session_dir,
     session_files,
 )
+from robomp.trace_summary import crash_location
 
 log = logging.getLogger(__name__)
 
@@ -161,6 +169,8 @@ _KIND_EVENT_TYPES: dict[str, frozenset[str]] = {
     "review_followup": frozenset({"pull_request_review_comment"}),
     "refusal": frozenset({"pull_request"}),
     "release_ci": frozenset({"workflow_run"}),
+    "crash": frozenset({"intake"}),
+    "performance": frozenset({"intake"}),
     "cleanup": frozenset({"issues", "pull_request"}),
 }
 
@@ -183,6 +193,8 @@ def run_kind(event_type: str, action: str | None, *, on_pull_request: bool, prot
         return "review_followup"
     if event_type == "workflow_run":
         return "release_ci"
+    if event_type == "intake":
+        return action if action in ("crash", "performance") else "other"
     return "other"
 
 
@@ -1973,6 +1985,346 @@ async def api_notes_archive(request: Request, note_id: int) -> dict[str, Any]:
     if not updated:
         raise HTTPException(404, f"note {note_id} not found")
     return {"id": note_id, "status": "stale"}
+
+
+# ---------------------------------------------------------------------------
+# Intake configuration (Setup) + progress (Intake page)
+# ---------------------------------------------------------------------------
+
+
+def _serialize_intake_config(runtime: ResolvedIntakeRuntime) -> dict[str, Any]:
+    """Public console shape for a repo's intake config.
+
+    Never echoes bearer tokens, and only echoes `base_url` when it was entered in
+    the console UI (env-injected URLs remain opaque to the browser).
+    """
+    return {
+        "repo": runtime.repo,
+        "enabled": runtime.enabled,
+        "config_source": runtime.config_source,
+        "url_source": runtime.url_source,
+        "token_source": runtime.token_source,
+        "url_env": runtime.url_env,
+        "token_env": runtime.token_env,
+        "url_configured": bool(runtime.base_url),
+        "token_configured": bool(runtime.token),
+        "base_url": runtime.base_url if runtime.url_source == "ui" else None,
+        "kinds": list(runtime.kinds),
+        "poll_interval_seconds": runtime.poll_interval_seconds,
+        "heartbeat_interval_seconds": runtime.heartbeat_interval_seconds,
+        "lease_seconds": runtime.lease_seconds,
+        "max_inflight": runtime.max_inflight,
+        "draft_pr": runtime.draft_pr,
+        "updated_at": runtime.updated_at,
+    }
+
+
+def _diagnostic_display_summary(kind: str, payload: Mapping[str, Any]) -> dict[str, str | None]:
+    """Extract display metadata from an intake event payload."""
+    diag = payload.get("diagnostic") if isinstance(payload.get("diagnostic"), Mapping) else {}
+    target = str(diag.get("target") or "").strip() or None
+    version = str(diag.get("version") or "").strip() or None
+    summary: str | None = None
+    if kind == "crash":
+        crash = diag.get("crash") if isinstance(diag.get("crash"), Mapping) else {}
+        sym = crash.get("symbolication") if isinstance(crash.get("symbolication"), Mapping) else {}
+        analysis = sym.get("analysis") if isinstance(sym.get("analysis"), Mapping) else {}
+        culprit = analysis.get("culprit") if isinstance(analysis.get("culprit"), Mapping) else {}
+        fn = str(culprit.get("function") or "").strip()
+        loc = crash_location(crash)
+        if loc.startswith("/"):
+            loc = loc.rsplit("/", 1)[-1]
+        msg = str(crash.get("message") or "").strip()
+        if fn and loc:
+            summary = f"{fn} ({loc})"
+        elif fn:
+            summary = fn
+        elif loc:
+            summary = loc
+        elif msg:
+            summary = msg.splitlines()[0]
+    else:
+        perf = diag.get("performance") if isinstance(diag.get("performance"), Mapping) else {}
+        trace_ms = int(perf.get("trace_ms") or 0)
+        trace_bytes = int(perf.get("trace_bytes") or 0)
+        parts: list[str] = []
+        if trace_ms > 0:
+            parts.append(f"{trace_ms / 1000:.1f}s trace" if trace_ms >= 1000 else f"{trace_ms}ms trace")
+        if trace_bytes > 0:
+            parts.append(f"{trace_bytes / 1024:.0f} KB" if trace_bytes >= 1024 else f"{trace_bytes} B")
+        if parts:
+            summary = " · ".join(parts)
+    if summary and len(summary) > 140:
+        summary = summary[:139] + "…"
+    return {"target": target, "version": version, "summary": summary}
+
+
+class IntakeConfigBody(BaseModel):
+    enabled: bool = False
+    base_url: str | None = None
+    clear_url: bool = False
+    token: str | None = None
+    clear_token: bool = False
+    kinds: list[str] = ["crash", "performance"]
+    poll_interval_seconds: float = 300.0
+    heartbeat_interval_seconds: float = 300.0
+    lease_seconds: int = 3600
+    max_inflight: int = 1
+    draft_pr: bool = False
+
+
+# A configured token goes only to the URL it was configured with. Otherwise anyone
+# who can open the console could have it sent to a server of their own.
+_TOKEN_FOR_NEW_URL = "a different base URL needs its bearer token entered again"
+
+
+class IntakeProbeBody(BaseModel):
+    base_url: str | None = None
+    token: str | None = None
+
+
+class IntakePollBody(BaseModel):
+    repo: str | None = None
+
+
+@router.get("/setup/intake")
+async def api_setup_intake_list(request: Request) -> dict[str, Any]:
+    """Resolved per-repo intake configuration for the Setup UI (secrets never returned)."""
+    bag = _bag(request)
+    cfg: Settings = bag["settings"]
+    db: Database = bag["db"]
+    console: Console = bag["console"]
+
+    def collect() -> list[dict[str, Any]]:
+        return [_serialize_intake_config(resolve_intake_runtime(cfg, db, repo)) for repo in console.repos]
+
+    return {"repos": await asyncio.to_thread(collect)}
+
+
+@router.post("/setup/intake/{owner}/{name}")
+async def api_setup_intake_save(
+    request: Request,
+    owner: str,
+    name: str,
+    body: IntakeConfigBody,
+) -> dict[str, Any]:
+    """Save a console-managed per-repo intake configuration and wake the poller immediately."""
+    bag = _bag(request)
+    cfg: Settings = bag["settings"]
+    db: Database = bag["db"]
+    console: Console = bag["console"]
+    repo = _repo_or_404(console, owner, name)
+
+    kinds = tuple(dict.fromkeys(k for k in body.kinds if k in ("crash", "performance")))
+    if body.enabled and not kinds:
+        raise HTTPException(400, "select at least one intake kind (crash or performance) when enabled")
+    if not (5.0 <= body.poll_interval_seconds <= 86400.0):
+        raise HTTPException(400, "poll_interval_seconds must be between 5 and 86400")
+    if not (10.0 <= body.heartbeat_interval_seconds <= 3600.0):
+        raise HTTPException(400, "heartbeat_interval_seconds must be between 10 and 3600")
+    if not (60 <= body.lease_seconds <= 7200):
+        raise HTTPException(400, "lease_seconds must be between 60 and 7200")
+    if not (1 <= body.max_inflight <= 16):
+        raise HTTPException(400, "max_inflight must be between 1 and 16")
+
+    existing = await asyncio.to_thread(db.get_intake_config, repo)
+    current = await asyncio.to_thread(resolve_intake_runtime, cfg, db, repo)
+    if body.clear_url:
+        normalized_url: str | None = None
+    elif body.base_url is not None:
+        try:
+            normalized_url = normalize_intake_url(body.base_url)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    else:
+        normalized_url = existing.base_url if existing is not None else None
+
+    keep_existing_token = False
+    token_value: str | None = None
+    if body.clear_token:
+        token_value = None
+    elif body.token is not None and body.token.strip():
+        token_value = body.token.strip()
+        if len(token_value) < 16:
+            raise HTTPException(400, "bearer token must be at least 16 characters")
+    else:
+        keep_existing_token = True
+    if normalized_url not in (None, current.base_url) and token_value is None and current.token:
+        raise HTTPException(400, _TOKEN_FOR_NEW_URL)
+
+    await asyncio.to_thread(
+        db.upsert_intake_config,
+        repo=repo,
+        enabled=body.enabled,
+        base_url=normalized_url,
+        token=token_value,
+        keep_existing_token=keep_existing_token,
+        kinds=kinds or ("crash", "performance"),
+        poll_interval_seconds=body.poll_interval_seconds,
+        heartbeat_interval_seconds=body.heartbeat_interval_seconds,
+        lease_seconds=body.lease_seconds,
+        max_inflight=body.max_inflight,
+        draft_pr=body.draft_pr,
+    )
+    poller: IntakePoller | None = bag.get("intake_poller")
+    if poller is not None:
+        poller.wake(repo)
+    runtime = await asyncio.to_thread(resolve_intake_runtime, cfg, db, repo)
+    log.info("console updated intake config", extra={"repo": repo, "enabled": runtime.enabled})
+    return {"repo": _serialize_intake_config(runtime)}
+
+
+@router.delete("/setup/intake/{owner}/{name}")
+async def api_setup_intake_reset(request: Request, owner: str, name: str) -> dict[str, Any]:
+    """Delete console override for `repo` so `robomp.toml` and env vars take precedence again."""
+    bag = _bag(request)
+    cfg: Settings = bag["settings"]
+    db: Database = bag["db"]
+    console: Console = bag["console"]
+    repo = _repo_or_404(console, owner, name)
+
+    await asyncio.to_thread(db.delete_intake_config, repo)
+    poller: IntakePoller | None = bag.get("intake_poller")
+    if poller is not None:
+        poller.wake(repo)
+    runtime = await asyncio.to_thread(resolve_intake_runtime, cfg, db, repo)
+    log.info("console reset intake config", extra={"repo": repo})
+    return {"repo": _serialize_intake_config(runtime)}
+
+
+@router.post("/setup/intake/{owner}/{name}/test")
+async def api_setup_intake_test(
+    request: Request,
+    owner: str,
+    name: str,
+    body: IntakeProbeBody,
+) -> dict[str, Any]:
+    """Run a non-mutating reachability & bearer auth probe against the repo's intake endpoint."""
+    bag = _bag(request)
+    cfg: Settings = bag["settings"]
+    db: Database = bag["db"]
+    console: Console = bag["console"]
+    repo = _repo_or_404(console, owner, name)
+
+    runtime = await asyncio.to_thread(resolve_intake_runtime, cfg, db, repo)
+    if body.base_url is not None and body.base_url.strip():
+        try:
+            probe_url = normalize_intake_url(body.base_url)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    else:
+        probe_url = runtime.base_url
+    probe_token = body.token.strip() if (body.token and body.token.strip()) else None
+
+    if not probe_url:
+        raise HTTPException(400, "no intake base URL configured (enter one or set the env var)")
+    if probe_token is None:
+        if probe_url != runtime.base_url and runtime.token:
+            raise HTTPException(400, _TOKEN_FOR_NEW_URL)
+        probe_token = runtime.token
+    if not probe_token:
+        raise HTTPException(400, "no bearer token configured (enter one or set the env var)")
+
+    client = IntakeClient(base_url=probe_url, token=probe_token)
+    result = await client.probe()
+    return {"ok": result.ok, "status": result.status, "detail": result.detail}
+
+
+@router.get("/intake")
+async def api_intake_list(
+    request: Request,
+    repo: str | None = None,
+    kind: str | None = None,
+    state: str | None = None,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """Observe pull-based intake progress, per-repo poller status, and outcomes."""
+    bag = _bag(request)
+    cfg: Settings = bag["settings"]
+    db: Database = bag["db"]
+    console: Console = bag["console"]
+    poller: IntakePoller | None = bag.get("intake_poller")
+
+    repo_filter = console.served(repo) if repo else None
+    if repo and repo_filter is None:
+        raise HTTPException(404, f"{repo} is not served by this instance")
+    if kind and kind not in ("crash", "performance"):
+        raise HTTPException(400, f"invalid kind {kind!r}")
+    if state and state not in ("active", "queued", "running", "pending_ack", "done", "dismissed", "released"):
+        raise HTTPException(400, f"invalid state {state!r}")
+
+    def collect() -> dict[str, Any]:
+        summary = db.intake_summary_counts(repo=repo_filter)
+        rows = db.list_intake_items(limit=limit, repo=repo_filter, kind=kind, state=state)
+        items_out: list[dict[str, Any]] = []
+        for row in rows:
+            event = db.get_event(row.delivery_id)
+            diag_meta = (
+                _diagnostic_display_summary(row.kind, event.payload)
+                if event is not None
+                else {"target": None, "version": None, "summary": None}
+            )
+            items_out.append(
+                {
+                    "key": row.key,
+                    "repo": row.repo,
+                    "kind": row.kind,
+                    "delivery_id": row.delivery_id,
+                    "state": row.state,
+                    "lease_until": row.lease_until,
+                    "pr_number": row.pr_number,
+                    "pr_url": row.pr_url,
+                    "ack_resolution": row.ack_resolution,
+                    "ack_note": row.ack_note,
+                    "target": diag_meta["target"],
+                    "version": diag_meta["version"],
+                    "summary": diag_meta["summary"],
+                    "event_state": event.state if event is not None else None,
+                    "last_error": error_summary(event.last_error) if event is not None else None,
+                    "created_at": row.created_at,
+                    "updated_at": row.updated_at,
+                }
+            )
+        repos_out: list[dict[str, Any]] = []
+        for served_repo in console.repos:
+            rt = resolve_intake_runtime(cfg, db, served_repo)
+            status = poller.repo_status(served_repo) if poller is not None else None
+            repos_out.append(
+                {
+                    "repo": served_repo,
+                    "enabled": rt.enabled,
+                    "config_source": rt.config_source,
+                    "url_configured": bool(rt.base_url),
+                    "token_configured": bool(rt.token),
+                    "kinds": list(rt.kinds),
+                    "max_inflight": rt.max_inflight,
+                    "active": db.count_active_intake_items(served_repo),
+                    "poll_interval_seconds": rt.poll_interval_seconds,
+                    "last_poll_at": status.last_poll_at if status is not None else None,
+                    "last_error": status.last_error if status is not None else None,
+                    "last_claimed": status.last_claimed if status is not None else 0,
+                }
+            )
+        return {"summary": summary, "repos": repos_out, "items": items_out}
+
+    return await asyncio.to_thread(collect)
+
+
+@router.post("/intake/poll")
+async def api_intake_poll(request: Request, body: IntakePollBody) -> dict[str, Any]:
+    """Trigger an immediate pull pass across all enabled repos or one specified repo."""
+    bag = _bag(request)
+    console: Console = bag["console"]
+    poller: IntakePoller | None = bag.get("intake_poller")
+    if poller is None:
+        raise HTTPException(503, "intake poller is not initialized")
+    target: str | None = None
+    if body.repo:
+        target = console.served(body.repo)
+        if target is None:
+            raise HTTPException(404, f"{body.repo} is not served by this instance")
+    queued = await poller.poll_now(repo=target)
+    return {"queued": queued}
 
 
 __all__ = ["Console", "error_summary", "require_console", "router", "run_kind", "session_router"]

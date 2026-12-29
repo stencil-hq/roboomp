@@ -42,10 +42,16 @@ from robomp.artifact_cache import compute_key as artifact_compute_key
 from robomp.cancellation import register_cancel_hook, unregister_cancel_hook
 from robomp.config import Settings
 from robomp.db import Database, issue_key
-from robomp.git_ops import SECRET_ENV_KEYS, DirtyState, inspect_dirty_state
+from robomp.git_ops import DirtyState, inspect_dirty_state, secret_env_keys
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import CommentInfo, IssueInfo, PullRequestInfo, RepoInfo
-from robomp.host_tools import AbortController, ReleaseToolContext, ToolBindings, _git_identity_env
+from robomp.host_tools import (
+    AbortController,
+    IntakeToolContext,
+    ReleaseToolContext,
+    ToolBindings,
+    _git_identity_env,
+)
 from robomp.issue_index import duplicate_candidates
 from robomp.provision import gateway_env
 from robomp.repo_config import RepoProfile
@@ -77,6 +83,22 @@ class ReleaseTaskContext:
     run_urls: tuple[str, ...]
 
 
+@dataclass(slots=True)
+class IntakeTaskContext:
+    """Sanitized diagnostic context supplied to a crash or performance profile task."""
+
+    key: str
+    kind: str
+    workspace_id: str
+    diagnostic: dict[str, Any]
+    draft_pr: bool = False
+    forbidden_tokens: tuple[str, ...] = ()
+    pr_number: int | None = None
+    pr_url: str | None = None
+    dismissed_resolution: str | None = None
+    dismissed_reason: str | None = None
+
+
 class WorkSlotNeeded(Exception):
     """A light run needs a regular slot: it has to build, or its verdict leads to a PR.
 
@@ -100,6 +122,7 @@ class TaskInputs:
     artifact_cache: ArtifactCache | None = None
     issue: IssueInfo | None = None
     release: ReleaseTaskContext | None = None
+    intake: IntakeTaskContext | None = None
     light: bool = False
     """Runs in a light slot: native builds are blocked, and needing one raises `WorkSlotNeeded`."""
     keep_model: str | None = None
@@ -282,7 +305,7 @@ def _build_extra_env(settings: Settings) -> dict[str, str]:
         _ensure_agent_run_dir(agent_home, settings.slot_group)
     else:
         agent_home = None
-    env = dict.fromkeys(SECRET_ENV_KEYS, "")
+    env = dict.fromkeys(secret_env_keys(), "")
     # Usage attribution: the pi-native gateway transport forwards this label
     # (x-omp-app) so broker-side per-client burn tracking shows `robomp`
     # instead of an anonymous gateway client.
@@ -295,12 +318,15 @@ def _build_extra_env(settings: Settings) -> dict[str, str]:
 _TERMINAL_TRIAGE_TOOLS: frozenset[str] = frozenset({"gh_open_pr", "mark_unable_to_reproduce", "abort_task"})
 _TERMINAL_REVIEW_TOOLS: frozenset[str] = frozenset({"submit_pr_review", "abort_task"})
 _TERMINAL_RELEASE_TOOLS: frozenset[str] = frozenset({"release_retag", "abort_task"})
+_TERMINAL_INTAKE_TOOLS: frozenset[str] = frozenset({"gh_open_pr", "dismiss_diagnostic", "abort_task"})
 
 
 def _task_timeout(settings: Settings, repo_profile: RepoProfile, task_kind: str) -> float:
     """Return the turn timeout for a task kind."""
     if task_kind == "handle_release_ci":
         return repo_profile.release.task_timeout_seconds
+    if task_kind == "handle_intake" and repo_profile.intake.task_timeout_seconds is not None:
+        return repo_profile.intake.task_timeout_seconds
     return settings.task_timeout_seconds
 
 
@@ -329,6 +355,8 @@ def _needs_completion_reminder(
         return not (tools_called & _TERMINAL_REVIEW_TOOLS)
     if task_kind == "handle_release_ci":
         return not (tools_called & _TERMINAL_RELEASE_TOOLS)
+    if task_kind == "handle_intake":
+        return not (tools_called & _TERMINAL_INTAKE_TOOLS)
     if task_kind != "triage_issue":
         return False
     return _verdict_opens_pr(inputs, bindings) and not (tools_called & _TERMINAL_TRIAGE_TOOLS)
@@ -532,6 +560,23 @@ def _build_prompt(
         assert inputs.release is not None
         renderer = persona.followup_release if resuming else persona.kickoff_release
         return renderer(repo=inputs.repo, release=inputs.release, workspace=inputs.workspace, profile=profile)
+    if task_kind == "handle_intake":
+        assert inputs.intake is not None
+        if inputs.intake.kind == "performance":
+            return persona.kickoff_performance(
+                repo=inputs.repo,
+                workspace=inputs.workspace,
+                diagnostic=inputs.intake.diagnostic,
+                repo_notes=repo_notes,
+                profile=profile,
+            )
+        return persona.kickoff_crash(
+            repo=inputs.repo,
+            workspace=inputs.workspace,
+            diagnostic=inputs.intake.diagnostic,
+            repo_notes=repo_notes,
+            profile=profile,
+        )
     if resuming and not inputs.light and inputs.keep_model is not None:
         assert inputs.issue is not None
         return persona.resume_moved(repo=inputs.repo, issue=inputs.issue, workspace=inputs.workspace, profile=profile)
@@ -788,10 +833,15 @@ def _run_rpc_blocking(
         directive, settings, model_pool=settings.model_pool_for_repo(repo_full)
     )
     is_release = task_kind == "handle_release_ci"
+    is_intake = task_kind == "handle_intake"
     release_models = repo_profile.release.models
+    intake_models = repo_profile.intake.models
     if is_release:
         model_pool = release_models or settings.release_model_pool
         picked_model = random.choice(release_models) if release_models else settings.pick_release_model()
+    elif is_intake and intake_models:
+        model_pool = intake_models
+        picked_model = random.choice(intake_models)
     else:
         model_pool = settings.model_pool_for_repo(repo_full)
         kept = inputs.keep_model
@@ -819,6 +869,13 @@ def _run_rpc_blocking(
             release=inputs.release,
             workspace=inputs.workspace,
             release_commit_prefix=repo_profile.release.commit_prefix,
+            profile=repo_profile,
+        )
+    elif is_intake:
+        append_system_prompt = persona.system_append_intake(
+            repo=inputs.repo,
+            workspace=inputs.workspace,
+            bot_login=inputs.settings.bot_login,
             profile=repo_profile,
         )
     elif task_kind == "review_pr":
@@ -917,10 +974,10 @@ def _run_rpc_blocking(
             phases = persona.seed_phases(task_kind, profile=repo_profile)
             if phases:
                 try:
-                    if task_kind in ("triage_issue", "review_pr") and not resuming:
+                    if task_kind in ("triage_issue", "review_pr", "handle_intake") and not resuming:
                         # Fresh kickoff tasks seed the full plan.
                         client.set_todos(phases)
-                    elif task_kind in ("triage_issue", "review_pr"):
+                    elif task_kind in ("triage_issue", "review_pr", "handle_intake"):
                         # Resumed kickoff tasks keep prior todo state from the
                         # JSONL transcript; re-seeding would clobber progress.
                         log.info(
@@ -1029,6 +1086,16 @@ async def run_task(
             expected_sha=release_row.current_sha,
             default_branch=inputs.release.default_branch,
         )
+    intake_binding: IntakeToolContext | None = None
+    if inputs.intake is not None:
+        intake_binding = IntakeToolContext(
+            key=inputs.intake.key,
+            kind=inputs.intake.kind,
+            repo=inputs.repo.full_name,
+            workspace_id=inputs.intake.workspace_id,
+            draft_pr=inputs.intake.draft_pr,
+            forbidden_tokens=inputs.intake.forbidden_tokens,
+        )
     bindings = ToolBindings(
         db=inputs.db,
         github=inputs.github,
@@ -1048,6 +1115,7 @@ async def run_task(
         light=inputs.light,
         abort=AbortController(),
         release=release_binding,
+        intake=intake_binding,
         repo_profile=repo_profile,
         artifact_cache=inputs.artifact_cache,
     )
@@ -1094,6 +1162,11 @@ async def run_task(
     else:
         if bindings.abort is not None and bindings.abort.handover:
             raise WorkSlotNeeded
+        if inputs.intake is not None and intake_binding is not None:
+            inputs.intake.pr_number = intake_binding.pr_number
+            inputs.intake.pr_url = intake_binding.pr_url
+            inputs.intake.dismissed_resolution = intake_binding.dismissed_resolution
+            inputs.intake.dismissed_reason = intake_binding.dismissed_reason
         # Outputs built from a contributor's PR head never enter the shared cache.
         if not review_mode:
             await asyncio.to_thread(_capture_artifact_caches, inputs)
@@ -1215,4 +1288,11 @@ def _capture_artifact_caches(inputs: TaskInputs) -> None:
         )
 
 
-__all__ = ["DirectiveInfo", "ReleaseTaskContext", "TaskInputs", "ThreadMessage", "run_task"]
+__all__ = [
+    "DirectiveInfo",
+    "ReleaseTaskContext",
+    "TaskInputs",
+    "IntakeTaskContext",
+    "ThreadMessage",
+    "run_task",
+]

@@ -6,6 +6,7 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .env
+.token
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm

@@ -14,6 +14,7 @@ export const PAGES: readonly ConsolePage[] = [
   { path: "/", label: "Overview", icon: "home", keywords: "dashboard home stats" },
   { path: "/queue", label: "Queue", icon: "layers", keywords: "lanes backlog pending promote" },
   { path: "/runs", label: "Runs", icon: "activity", keywords: "events history deliveries" },
+  { path: "/intake", label: "Intake", icon: "radio", keywords: "intake crashes performance profiles pull queue" },
   { path: "/notes", label: "Notes", icon: "book", keywords: "memory lessons regressions retro invariants pitfalls" },
   { path: "/logs", label: "Logs", icon: "terminal", keywords: "tail errors log" },
   { path: "/repos", label: "Repositories", icon: "grid", keywords: "repos projects" },

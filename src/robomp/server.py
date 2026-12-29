@@ -29,6 +29,7 @@ from robomp.db import (
 )
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import GitHubClient, ReactionSubject
+from robomp.intake import IntakePoller
 from robomp.issue_index import IssueIndexSync
 from robomp.proxy_client import GitHubProxyClient, ProxyGitTransport
 from robomp.queue import WorkerPool
@@ -195,6 +196,7 @@ def _build_state(settings: Settings, pool_factory: _PoolFactory) -> dict[str, An
         await recover_missed(settings=settings, db=db, github=github, repo=repo)
 
     index_sync = IssueIndexSync(settings=settings, db=db, github=github, on_synced=catch_up)
+    intake_poller = IntakePoller(settings=settings, db=db)
     return {
         "settings": settings,
         "db": db,
@@ -208,6 +210,7 @@ def _build_state(settings: Settings, pool_factory: _PoolFactory) -> dict[str, An
         "issue_index_sync": index_sync,
         "retro": retro,
         "retro_scheduler": retro_scheduler,
+        "intake_poller": intake_poller,
     }
 
 
@@ -228,9 +231,12 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
         await index_sync.start()
         retro_scheduler: RetroScheduler = app.state.bag["retro_scheduler"]
         await retro_scheduler.start()
+        intake_poller: IntakePoller = app.state.bag["intake_poller"]
+        await intake_poller.start()
         try:
             yield
         finally:
+            await intake_poller.stop()
             await retro_scheduler.stop()
             await index_sync.stop()
             await autoclose.stop()

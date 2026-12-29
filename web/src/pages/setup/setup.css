@@ -255,6 +255,93 @@
   color: var(--ink-3);
 }
 
+/* ─── Intake (Section 05) ─── */
+
+.su-in-anchor {
+  scroll-margin-top: 4rem;
+}
+
+.su-in-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.su-in-repo + .su-in-repo {
+  border-top: 1px solid var(--line-2);
+}
+
+.su-in-head-left,
+.su-in-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.su-in-body {
+  display: grid;
+  gap: 0.75rem;
+  padding: 0.875rem;
+}
+
+.su-in-switches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.625rem 1.25rem;
+}
+
+.su-in-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+.su-in-tuning {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-items: start;
+  gap: 0.75rem;
+}
+
+.su-in-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.su-in-saved {
+  margin-left: auto;
+  font-size: var(--t-sm);
+}
+
+.su-in-ref {
+  border-top: 1px solid var(--line);
+  padding: 0.625rem 0.875rem;
+  font-size: var(--t-sm);
+  color: var(--ink-2);
+}
+
+.su-in-ref summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.su-in-ref-body {
+  margin-top: 0.625rem;
+}
+
+@media (max-width: 760px) {
+  .su-in-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .su-in-tuning {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 639px) {
   .su-check {
     grid-template-columns: 4rem minmax(0, 1fr);

@@ -46,6 +46,8 @@ _M = TypeVar("_M", bound=BaseModel)
 _T = TypeVar("_T")
 
 _SLUG_PATTERN = r"^[a-z0-9][a-z0-9._-]*$"
+_ENV_VAR_PATTERN = r"^[A-Z][A-Z0-9_]{0,127}$"
+IntakeKind = Literal["crash", "performance"]
 _REPO_KEY_RE = re.compile(r"^[^/\s]+/[^/\s]+$")
 _BINARY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _ENV_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
@@ -619,6 +621,38 @@ class ReleaseConfig(_Frozen):
     models: tuple[str, ...] = ()
 
 
+class IntakeConfig(_Frozen):
+    """`[intake]`: pull-based crash and performance profile intake (see RFC 001).
+
+    The opaque intake base URL and scoped bearer token are read strictly from
+    environment variables (`url_env`, `token_env`) so manifests and repo files
+    never embed real backend URLs, paths, or credentials.
+    """
+
+    enabled: bool = False
+    url_env: str = Field("ROBOMP_INTAKE_URL", pattern=_ENV_VAR_PATTERN)
+    token_env: str = Field("ROBOMP_INTAKE_TOKEN", pattern=_ENV_VAR_PATTERN)
+    kinds: tuple[IntakeKind, ...] = ("crash", "performance")
+    poll_interval_seconds: float = Field(300.0, ge=5.0, le=86400.0)
+    heartbeat_interval_seconds: float = Field(300.0, ge=10.0, le=3600.0)
+    lease_seconds: int = Field(3600, ge=60, le=7200)
+    max_inflight: int = Field(1, ge=1, le=16)
+    draft_pr: bool = False
+    task_timeout_seconds: float | None = Field(None, gt=0)
+    models: tuple[str, ...] = ()
+
+    @field_validator("kinds", mode="after")
+    @classmethod
+    def _dedupe_kinds(cls, value: tuple[IntakeKind, ...]) -> tuple[IntakeKind, ...]:
+        return tuple(dict.fromkeys(value))
+
+    @model_validator(mode="after")
+    def _require_kinds_when_enabled(self) -> IntakeConfig:
+        if self.enabled and not self.kinds:
+            raise ValueError("intake.kinds must not be empty when intake.enabled is true")
+        return self
+
+
 class NotesConfig(_Frozen):
     """`[notes]`: post-merge regression blame analysis and per-repo institutional memory."""
 
@@ -694,6 +728,7 @@ class RepoProfile(_Frozen):
     pr_review: PrReviewConfig = Field(default_factory=PrReviewConfig)
     pr_template: PrTemplateConfig = Field(default_factory=PrTemplateConfig)
     release: ReleaseConfig = Field(default_factory=ReleaseConfig)
+    intake: IntakeConfig = Field(default_factory=IntakeConfig)
     notes: NotesConfig = Field(default_factory=NotesConfig)
     media: MediaConfig = Field(default_factory=MediaConfig)
 
@@ -745,6 +780,7 @@ class PolicyOverrides(_Frozen):
     pr_review: PrReviewConfig | None = None
     pr_template: PrTemplateConfig | None = None
     release: ReleaseConfig | None = None
+    intake: IntakeConfig | None = None
     notes: NotesConfig | None = None
     media: MediaConfig | None = None
     toolchains: ToolchainConfig | None = None
@@ -1085,7 +1121,19 @@ class FileConfig(PolicyOverrides):
             for entry in _merge_section(layers, "notes", NotesConfig).models:
                 for model in _split_models(entry):
                     models.setdefault(model)
+            for entry in _merge_section(layers, "intake", IntakeConfig).models:
+                for model in _split_models(entry):
+                    models.setdefault(model)
         return tuple(models)
+
+    def all_intake_env_vars(self) -> frozenset[str]:
+        """Every env var name referenced by any `[intake]` block in this manifest."""
+        names: set[str] = set()
+        for layers in self._policy_stacks(include_profiles=True):
+            cfg = _merge_section(layers, "intake", IntakeConfig)
+            names.add(cfg.url_env)
+            names.add(cfg.token_env)
+        return frozenset(names)
 
     def resolve_repo(
         self, repo: str, *, env_overrides: PolicyOverrides | None = None, scope_globals: bool = False
@@ -1131,6 +1179,7 @@ class FileConfig(PolicyOverrides):
             pr_review=_merge_section(layers, "pr_review", PrReviewConfig),
             pr_template=_merge_section(layers, "pr_template", PrTemplateConfig),
             release=_merge_section(layers, "release", ReleaseConfig),
+            intake=_merge_section(layers, "intake", IntakeConfig),
             notes=_merge_section(layers, "notes", NotesConfig),
             media=_merge_section(layers, "media", MediaConfig),
         )

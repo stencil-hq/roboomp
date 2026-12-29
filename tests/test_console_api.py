@@ -99,6 +99,7 @@ def test_overview_counts_runs_failures_and_throughput(settings: Settings) -> Non
         "failed_24h": 2,
         "skipped_24h": 1,
         "notes": 1,
+        "intake_active": 0,
     }
     (running,) = body["running"]
     assert running["delivery_id"] == "d-running"

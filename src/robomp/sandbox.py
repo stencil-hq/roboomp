@@ -154,7 +154,7 @@ def _safe_directory_env(repo_dir: Path) -> dict[str, str]:
     }
 
 
-def make_branch(*, issue_number: int, title: str, seed: str | None = None, prefix: str = "farm") -> str:
+def make_branch(*, issue_number: int | str, title: str, seed: str | None = None, prefix: str = "farm") -> str:
     return f"{prefix}/{_short_hex(seed or f'{issue_number}-{title}')}/{_slug(title or f'issue-{issue_number}')}"
 
 
@@ -1221,7 +1221,7 @@ class SandboxManager:
         self,
         *,
         repo: str,
-        number: int,
+        number: int | str,
         title: str,
         clone_url: str,
         default_branch: str,
@@ -1503,6 +1503,19 @@ class SandboxManager:
                 _close_workspace(ws_root)
                 shutil.rmtree(ws_root, ignore_errors=True)
 
+    def promote_workspace(self, *, repo: str, from_id: str, to_number: int) -> Path | None:
+        """Rename a diagnostic workspace to the opened PR's workspace so follow-ups resume its session."""
+        with self._repo_lock(repo):
+            src = self.workspace_root(repo, from_id)
+            dst = self.workspace_root(repo, to_number)
+            if not src.exists():
+                return dst if dst.exists() else None
+            if dst.exists():
+                _close_workspace(dst)
+                shutil.rmtree(dst, ignore_errors=True)
+            src.rename(dst)
+            return dst
+
     def reclaim_workspace_caches(self, *, repo: str, number: int | str) -> bool:
         """Strip re-creatable dependency caches from an idle workspace.
 
@@ -1542,7 +1555,7 @@ class SandboxManager:
             return 0
         count = 0
         for entry in sorted(self.root.iterdir()):
-            if entry.name == "_pool" or entry.name.startswith(".") or not entry.is_dir():
+            if entry.name in ("_pool", "_intake") or entry.name.startswith(".") or not entry.is_dir():
                 continue
             ws_config = self._profile_for_workspace_dir(entry.name).workspace
             staged = _stage_workspace_trash(

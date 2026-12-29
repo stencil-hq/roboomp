@@ -126,7 +126,12 @@ export function Sidebar() {
   // A count is shown only when there is something to count: an idle sidebar stays quiet.
   const pageCount = (pagePath: string) => {
     const now = counts();
-    const byPage: Record<string, number | undefined> = { "/queue": now?.queued, "/runs": now?.running, "/notes": now?.notes };
+    const byPage: Record<string, number | undefined> = {
+      "/queue": now?.queued,
+      "/runs": now?.running,
+      "/intake": now?.intake_active,
+      "/notes": now?.notes,
+    };
     return byPage[pagePath] || undefined;
   };
   const facts = () => {

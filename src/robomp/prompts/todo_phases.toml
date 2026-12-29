@@ -69,3 +69,24 @@ tasks = [
   "Commit with the mandated release subject",
   "Call release_retag and end the turn",
 ]
+
+[[handle_intake]]
+name = "Investigate"
+tasks = [
+  "Inspect the diagnostic data and locate the affected code path",
+  "Check git log and open PRs (gh_search_issues) to verify it is not already fixed or duplicated",
+]
+
+[[handle_intake]]
+name = "Reproduce & Fix"
+tasks = [
+  "Reproduce with a focused regression test or benchmark (repro_record)",
+  "Implement the cleanest root-cause fix or optimization and verify locally",
+]
+
+[[handle_intake]]
+name = "Publish"
+tasks = [
+  "Commit on the prepared branch with clean technical history",
+  "Call gh_open_pr (or dismiss_diagnostic if already fixed / not actionable)",
+]

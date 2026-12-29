@@ -5,6 +5,7 @@ from __future__ import annotations
 import heapq
 import itertools
 import json
+import os
 import sqlite3
 import threading
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
@@ -32,6 +33,8 @@ IssueState = Literal[
 ]
 
 ReleaseState = Literal["awaiting_ci", "fixing", "green", "failed", "superseded"]
+
+IntakeState = Literal["queued", "running", "pending_ack", "done", "dismissed", "released"]
 
 EventPool = Literal["housekeeping", "light", "work"]
 
@@ -297,6 +300,48 @@ CREATE TABLE IF NOT EXISTS retro_sync (
   repo         TEXT PRIMARY KEY,
   last_sha     TEXT NOT NULL,
   last_scanned TEXT NOT NULL
+);
+
+-- Durable local lease + acknowledgement ledger for pull-based intake items.
+CREATE TABLE IF NOT EXISTS intake_items (
+  key             TEXT PRIMARY KEY,
+  repo            TEXT NOT NULL,
+  kind            TEXT NOT NULL,
+  item_key        TEXT NOT NULL,
+  claim_id        TEXT NOT NULL,
+  lease_until     INTEGER NOT NULL,
+  delivery_id     TEXT NOT NULL UNIQUE,
+  workspace_id    TEXT NOT NULL,
+  state           TEXT NOT NULL
+    CHECK (state IN ('queued','running','pending_ack','done','dismissed','released')),
+  ack_status      TEXT,
+  ack_resolution  TEXT,
+  pr_number       INTEGER,
+  pr_url          TEXT,
+  ack_note        TEXT,
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL,
+  UNIQUE(repo, kind, item_key)
+);
+CREATE INDEX IF NOT EXISTS intake_items_state
+  ON intake_items(state, updated_at);
+CREATE INDEX IF NOT EXISTS intake_items_repo_state
+  ON intake_items(repo COLLATE NOCASE, state);
+
+-- Console-managed per-repo intake overrides (precedence over robomp.toml / env).
+-- Stored in chmod-0600 sqlite readable only by the orchestrator; never exposed to agent slots.
+CREATE TABLE IF NOT EXISTS intake_configs (
+  repo                       TEXT PRIMARY KEY,
+  enabled                    INTEGER NOT NULL DEFAULT 0,
+  base_url                   TEXT,
+  token                      TEXT,
+  kinds_json                 TEXT NOT NULL DEFAULT '["crash","performance"]',
+  poll_interval_seconds      REAL NOT NULL DEFAULT 300.0,
+  heartbeat_interval_seconds REAL NOT NULL DEFAULT 300.0,
+  lease_seconds              INTEGER NOT NULL DEFAULT 3600,
+  max_inflight               INTEGER NOT NULL DEFAULT 1,
+  draft_pr                   INTEGER NOT NULL DEFAULT 0,
+  updated_at                 TEXT NOT NULL
 );
 """
 
@@ -608,6 +653,85 @@ PendingClosureState = Literal["pending", "claimed", "closed", "cancelled"]
 
 
 @dataclass(slots=True, frozen=True)
+class IntakeItemRow:
+    key: str
+    repo: str
+    kind: str
+    item_key: str
+    claim_id: str
+    lease_until: int
+    delivery_id: str
+    workspace_id: str
+    state: IntakeState
+    ack_status: str | None
+    ack_resolution: str | None
+    pr_number: int | None
+    pr_url: str | None
+    ack_note: str | None
+    created_at: str
+    updated_at: str
+
+
+def _intake_item_from_row(row: sqlite3.Row) -> IntakeItemRow:
+    return IntakeItemRow(
+        key=str(row["key"]),
+        repo=str(row["repo"]),
+        kind=str(row["kind"]),
+        item_key=str(row["item_key"]),
+        claim_id=str(row["claim_id"]),
+        lease_until=int(row["lease_until"]),
+        delivery_id=str(row["delivery_id"]),
+        workspace_id=str(row["workspace_id"]),
+        state=row["state"],
+        ack_status=str(row["ack_status"]) if row["ack_status"] is not None else None,
+        ack_resolution=str(row["ack_resolution"]) if row["ack_resolution"] is not None else None,
+        pr_number=int(row["pr_number"]) if row["pr_number"] is not None else None,
+        pr_url=str(row["pr_url"]) if row["pr_url"] is not None else None,
+        ack_note=str(row["ack_note"]) if row["ack_note"] is not None else None,
+        created_at=str(row["created_at"]),
+        updated_at=str(row["updated_at"]),
+    )
+
+
+@dataclass(slots=True, frozen=True)
+class IntakeConfigRow:
+    """Console-saved per-repo intake configuration override."""
+
+    repo: str
+    enabled: bool
+    base_url: str | None
+    token: str | None
+    kinds: tuple[str, ...]
+    poll_interval_seconds: float
+    heartbeat_interval_seconds: float
+    lease_seconds: int
+    max_inflight: int
+    draft_pr: bool
+    updated_at: str
+
+
+def _intake_config_from_row(row: sqlite3.Row) -> IntakeConfigRow:
+    try:
+        parsed_kinds = json.loads(row["kinds_json"] or "[]")
+    except json.JSONDecodeError:
+        parsed_kinds = []
+    kinds = tuple(str(k) for k in parsed_kinds if k in ("crash", "performance"))
+    return IntakeConfigRow(
+        repo=str(row["repo"]),
+        enabled=bool(row["enabled"]),
+        base_url=str(row["base_url"]) if row["base_url"] else None,
+        token=str(row["token"]) if row["token"] else None,
+        kinds=kinds or ("crash", "performance"),
+        poll_interval_seconds=float(row["poll_interval_seconds"]),
+        heartbeat_interval_seconds=float(row["heartbeat_interval_seconds"]),
+        lease_seconds=int(row["lease_seconds"]),
+        max_inflight=int(row["max_inflight"]),
+        draft_pr=bool(row["draft_pr"]),
+        updated_at=str(row["updated_at"]),
+    )
+
+
+@dataclass(slots=True, frozen=True)
 class PendingClosureRow:
     issue_key: str
     repo: str
@@ -653,6 +777,17 @@ class Database:
             self._conn.executescript(SCHEMA)
         with self._txn():
             self._migrate()
+        self._restrict_file_permissions()
+
+    def _restrict_file_permissions(self) -> None:
+        """Keep the sqlite database private to the orchestrator UID (never readable by agent slots)."""
+        for suffix in ("", "-wal", "-shm"):
+            target = Path(f"{self.path}{suffix}")
+            try:
+                if target.exists():
+                    os.chmod(target, 0o600)
+            except OSError:
+                pass
 
     def _migrate(self) -> None:
         # SQLite-friendly forward migrations. Each is idempotent.
@@ -1280,6 +1415,9 @@ class Database:
                 "SELECT COUNT(*) FROM events WHERE state = 'skipped' AND received_at >= ?", (since,)
             ).fetchone()[0]
             notes = self._conn.execute("SELECT COUNT(*) FROM repo_notes WHERE status = 'active'").fetchone()[0]
+            intake_active = self._conn.execute(
+                "SELECT COUNT(*) FROM intake_items WHERE state IN ('queued', 'running')"
+            ).fetchone()[0]
         return {
             "queued": int(active.get("queued", 0)),
             "running": int(active.get("running", 0)),
@@ -1287,6 +1425,7 @@ class Database:
             "failed_24h": int(finished.get("failed", 0)),
             "skipped_24h": int(skipped),
             "notes": int(notes),
+            "intake_active": int(intake_active),
         }
 
     def finished_by_hour(self, since: str) -> list[tuple[str, str, int]]:
@@ -2799,6 +2938,315 @@ class Database:
                         if isinstance(item, int) and item > 0:
                             ids.add(item)
         return ids
+
+    # ------------------------------------------------------------------
+    # Intake items (pull-based crash & performance diagnostics)
+    # ------------------------------------------------------------------
+
+    def upsert_intake_item(
+        self,
+        *,
+        key: str,
+        repo: str,
+        kind: str,
+        item_key: str,
+        claim_id: str,
+        lease_until: int,
+        delivery_id: str,
+        workspace_id: str,
+        state: IntakeState = "queued",
+    ) -> IntakeItemRow:
+        """Insert or refresh a locally claimed intake item."""
+        now = _utcnow()
+        with self._txn() as conn:
+            conn.execute(
+                """
+                INSERT INTO intake_items (
+                  key, repo, kind, item_key, claim_id, lease_until,
+                  delivery_id, workspace_id, state,
+                  ack_status, ack_resolution, pr_number, pr_url, ack_note,
+                  created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, ?, ?)
+                ON CONFLICT(repo, kind, item_key) DO UPDATE SET
+                  key = excluded.key,
+                  claim_id = excluded.claim_id,
+                  lease_until = excluded.lease_until,
+                  delivery_id = excluded.delivery_id,
+                  workspace_id = excluded.workspace_id,
+                  state = excluded.state,
+                  ack_status = NULL,
+                  ack_resolution = NULL,
+                  pr_number = NULL,
+                  pr_url = NULL,
+                  ack_note = NULL,
+                  updated_at = excluded.updated_at
+                """,
+                (key, repo, kind, item_key, claim_id, int(lease_until), delivery_id, workspace_id, state, now, now),
+            )
+            row = conn.execute("SELECT * FROM intake_items WHERE key = ?", (key,)).fetchone()
+        assert row is not None
+        return _intake_item_from_row(row)
+
+    def get_intake_item(self, key: str) -> IntakeItemRow | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM intake_items WHERE key = ?", (key,)).fetchone()
+        return _intake_item_from_row(row) if row is not None else None
+
+    def get_intake_item_by_delivery(self, delivery_id: str) -> IntakeItemRow | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM intake_items WHERE delivery_id = ?", (delivery_id,)).fetchone()
+        return _intake_item_from_row(row) if row is not None else None
+
+    def set_intake_running(self, key: str) -> None:
+        now = _utcnow()
+        with self._txn() as conn:
+            conn.execute(
+                "UPDATE intake_items SET state = 'running', updated_at = ? WHERE key = ? AND state IN ('queued','running')",
+                (now, key),
+            )
+
+    def update_intake_lease(self, key: str, lease_until: int) -> None:
+        now = _utcnow()
+        with self._txn() as conn:
+            conn.execute(
+                "UPDATE intake_items SET lease_until = ?, updated_at = ? WHERE key = ?",
+                (int(lease_until), now, key),
+            )
+
+    def mark_intake_pending_ack(
+        self,
+        key: str,
+        *,
+        ack_status: str,
+        ack_resolution: str | None = None,
+        pr_number: int | None = None,
+        pr_url: str | None = None,
+        ack_note: str | None = None,
+    ) -> IntakeItemRow | None:
+        """Persist the desired backend acknowledgement so retries survive transient network blips."""
+        now = _utcnow()
+        with self._txn() as conn:
+            conn.execute(
+                """
+                UPDATE intake_items
+                SET state = 'pending_ack',
+                    ack_status = ?,
+                    ack_resolution = ?,
+                    pr_number = ?,
+                    pr_url = ?,
+                    ack_note = ?,
+                    updated_at = ?
+                WHERE key = ?
+                """,
+                (ack_status, ack_resolution, pr_number, pr_url, ack_note, now, key),
+            )
+            row = conn.execute("SELECT * FROM intake_items WHERE key = ?", (key,)).fetchone()
+        return _intake_item_from_row(row) if row is not None else None
+
+    def mark_intake_acked(self, key: str, *, final_state: IntakeState) -> None:
+        now = _utcnow()
+        with self._txn() as conn:
+            conn.execute(
+                "UPDATE intake_items SET state = ?, updated_at = ? WHERE key = ?",
+                (final_state, now, key),
+            )
+
+    def list_active_intake_items(self, repo: str | None = None) -> list[IntakeItemRow]:
+        with self._lock:
+            if repo is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM intake_items WHERE state IN ('queued','running') ORDER BY created_at ASC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM intake_items
+                    WHERE repo = ? COLLATE NOCASE AND state IN ('queued','running')
+                    ORDER BY created_at ASC
+                    """,
+                    (repo,),
+                ).fetchall()
+        return [_intake_item_from_row(r) for r in rows]
+
+    def list_pending_ack_intake_items(self, repo: str | None = None) -> list[IntakeItemRow]:
+        with self._lock:
+            if repo is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM intake_items WHERE state = 'pending_ack' ORDER BY updated_at ASC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM intake_items
+                    WHERE repo = ? COLLATE NOCASE AND state = 'pending_ack'
+                    ORDER BY updated_at ASC
+                    """,
+                    (repo,),
+                ).fetchall()
+        return [_intake_item_from_row(r) for r in rows]
+
+    def count_active_intake_items(self, repo: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM intake_items
+                WHERE repo = ? COLLATE NOCASE AND state IN ('queued','running')
+                """,
+                (repo,),
+            ).fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    def list_intake_items(
+        self,
+        *,
+        limit: int = 200,
+        repo: str | None = None,
+        kind: str | None = None,
+        state: str | None = None,
+    ) -> list[IntakeItemRow]:
+        """List recent intake rows, newest updated first."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if repo:
+            clauses.append("repo = ? COLLATE NOCASE")
+            params.append(repo)
+        if kind:
+            clauses.append("kind = ?")
+            params.append(kind)
+        if state:
+            if state == "active":
+                clauses.append("state IN ('queued', 'running')")
+            else:
+                clauses.append("state = ?")
+                params.append(state)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(int(limit), 500)))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM intake_items {where} ORDER BY updated_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [_intake_item_from_row(r) for r in rows]
+
+    def intake_summary_counts(self, repo: str | None = None) -> dict[str, int]:
+        """Aggregate counts across intake states for the Intake console page."""
+        where = "WHERE repo = ? COLLATE NOCASE" if repo else ""
+        params: tuple[Any, ...] = (repo,) if repo else ()
+        with self._lock:
+            by_state = dict(
+                self._conn.execute(
+                    f"SELECT state, COUNT(*) FROM intake_items {where} GROUP BY state",
+                    params,
+                ).fetchall()
+            )
+            pr_where = (
+                f"{where} AND pr_url IS NOT NULL AND pr_url != ''"
+                if where
+                else "WHERE pr_url IS NOT NULL AND pr_url != ''"
+            )
+            prs_opened = self._conn.execute(
+                f"SELECT COUNT(*) FROM intake_items {pr_where}",
+                params,
+            ).fetchone()[0]
+        queued = int(by_state.get("queued", 0))
+        running = int(by_state.get("running", 0))
+        return {
+            "active": queued + running,
+            "queued": queued,
+            "running": running,
+            "pending_ack": int(by_state.get("pending_ack", 0)),
+            "done": int(by_state.get("done", 0)),
+            "dismissed": int(by_state.get("dismissed", 0)),
+            "released": int(by_state.get("released", 0)),
+            "prs_opened": int(prs_opened),
+        }
+
+    # ------------------------------------------------------------------
+    # Console-managed intake configuration overrides
+    # ------------------------------------------------------------------
+
+    def get_intake_config(self, repo: str) -> IntakeConfigRow | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM intake_configs WHERE repo = ? COLLATE NOCASE",
+                (repo.lower(),),
+            ).fetchone()
+        return _intake_config_from_row(row) if row is not None else None
+
+    def list_intake_configs(self) -> list[IntakeConfigRow]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM intake_configs ORDER BY repo ASC").fetchall()
+        return [_intake_config_from_row(r) for r in rows]
+
+    def upsert_intake_config(
+        self,
+        *,
+        repo: str,
+        enabled: bool,
+        base_url: str | None,
+        token: str | None,
+        keep_existing_token: bool = False,
+        kinds: tuple[str, ...],
+        poll_interval_seconds: float,
+        heartbeat_interval_seconds: float,
+        lease_seconds: int,
+        max_inflight: int,
+        draft_pr: bool,
+    ) -> IntakeConfigRow:
+        """Persist a per-repo intake configuration override from the Setup console."""
+        repo_norm = repo.lower()
+        now = _utcnow()
+        kinds_json = json.dumps(list(dict.fromkeys(k for k in kinds if k in ("crash", "performance"))))
+        with self._txn() as conn:
+            existing = conn.execute(
+                "SELECT token FROM intake_configs WHERE repo = ?",
+                (repo_norm,),
+            ).fetchone()
+            stored_token = (existing["token"] if existing is not None else None) if keep_existing_token else token
+            conn.execute(
+                """
+                INSERT INTO intake_configs (
+                  repo, enabled, base_url, token, kinds_json,
+                  poll_interval_seconds, heartbeat_interval_seconds,
+                  lease_seconds, max_inflight, draft_pr, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(repo) DO UPDATE SET
+                  enabled = excluded.enabled,
+                  base_url = excluded.base_url,
+                  token = excluded.token,
+                  kinds_json = excluded.kinds_json,
+                  poll_interval_seconds = excluded.poll_interval_seconds,
+                  heartbeat_interval_seconds = excluded.heartbeat_interval_seconds,
+                  lease_seconds = excluded.lease_seconds,
+                  max_inflight = excluded.max_inflight,
+                  draft_pr = excluded.draft_pr,
+                  updated_at = excluded.updated_at
+                """,
+                (
+                    repo_norm,
+                    1 if enabled else 0,
+                    base_url,
+                    stored_token,
+                    kinds_json,
+                    float(poll_interval_seconds),
+                    float(heartbeat_interval_seconds),
+                    int(lease_seconds),
+                    int(max_inflight),
+                    1 if draft_pr else 0,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM intake_configs WHERE repo = ?", (repo_norm,)).fetchone()
+        self._restrict_file_permissions()
+        assert row is not None
+        return _intake_config_from_row(row)
+
+    def delete_intake_config(self, repo: str) -> bool:
+        with self._txn() as conn:
+            cur = conn.execute("DELETE FROM intake_configs WHERE repo = ? COLLATE NOCASE", (repo.lower(),))
+            return cur.rowcount > 0
 
 
 def _normalize_note_path(raw: str) -> str:

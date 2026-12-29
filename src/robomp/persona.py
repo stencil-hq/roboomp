@@ -527,6 +527,9 @@ def _policy_scope(
             "body_template": _pr_body_template(
                 template.required_sections, _FIX_GUIDANCE, closing_keyword=closing, issue_number=issue_number
             ),
+            "standalone_body_template": _pr_body_template(
+                template.required_sections, _FIX_GUIDANCE, closing_keyword=False, issue_number=None
+            ),
             "feature_body_template": _pr_body_template(
                 feature, _FEATURE_GUIDANCE, closing_keyword=closing, issue_number=issue_number
             ),
@@ -1169,6 +1172,70 @@ def followup_review(
     )
 
 
+def system_append_intake(
+    *,
+    repo: RepoInfo,
+    workspace: Workspace,
+    bot_login: str,
+    profile: RepoProfile | None = None,
+) -> str:
+    """System prompt for autonomous crash and performance diagnostic fix tasks."""
+    return _prompt(
+        "system_append_intake.md",
+        {
+            "repo": repo,
+            "workspace": workspace,
+            "bot_login": bot_login,
+        },
+        profile=profile,
+        default_branch=_repo_default_branch(repo),
+    )
+
+
+def kickoff_crash(
+    *,
+    repo: RepoInfo,
+    workspace: Workspace,
+    diagnostic: Mapping[str, Any],
+    repo_notes: str = "",
+    profile: RepoProfile | None = None,
+) -> str:
+    """Initial prompt for a crash diagnostic fix task."""
+    return _prompt(
+        "kickoff_crash.md",
+        {
+            "repo": repo,
+            "workspace": workspace,
+            "diagnostic": diagnostic,
+            "repo_notes": repo_notes,
+        },
+        profile=profile,
+        default_branch=_repo_default_branch(repo),
+    )
+
+
+def kickoff_performance(
+    *,
+    repo: RepoInfo,
+    workspace: Workspace,
+    diagnostic: Mapping[str, Any],
+    repo_notes: str = "",
+    profile: RepoProfile | None = None,
+) -> str:
+    """Initial prompt for a performance profile optimization task."""
+    return _prompt(
+        "kickoff_performance.md",
+        {
+            "repo": repo,
+            "workspace": workspace,
+            "diagnostic": diagnostic,
+            "repo_notes": repo_notes,
+        },
+        profile=profile,
+        default_branch=_repo_default_branch(repo),
+    )
+
+
 def unable_to_reproduce_comment(*, diagnosis: str, info_needed: str, profile: RepoProfile | None = None) -> str:
     return _prompt(
         "unable_to_reproduce_comment.md",
@@ -1303,6 +1370,22 @@ def _sample_scope(default_branch: str) -> dict[str, Any]:
         "header": "Duplicate of #1",
         "body": "Sample body",
         "hours": "4",
+        "diagnostic": {
+            "target": "linux-x86_64",
+            "version": "1.0.0",
+            "commit": "0" * 40,
+            "process": "app",
+            "thread": "main",
+            "location": "src/main.rs:10:5",
+            "system": "- `os`: linux",
+            "message": "index out of bounds",
+            "backtrace": "#00 app::main (src/main.rs:10:5)",
+            "log_path": str(root / "context" / "diagnostic_log.txt"),
+            "trace_ms": "15000",
+            "profile_summary": "- Events: 10",
+            "trace_path": str(root / "context" / "profile_trace.json"),
+            "summary_path": str(root / "context" / "profile_summary.md"),
+        },
     }
 
 
@@ -1435,7 +1518,9 @@ __all__ = [
     "host_tool_description",
     "host_tool_parameter_description",
     "kickoff",
+    "kickoff_crash",
     "kickoff_directive",
+    "kickoff_performance",
     "kickoff_pr_review",
     "kickoff_release",
     "kickoff_retro",
@@ -1449,6 +1534,7 @@ __all__ = [
     "system_append_pr_review",
     "system_append_release",
     "system_append_retro",
+    "system_append_intake",
     "unable_to_reproduce_comment",
     "validate_prompts",
 ]

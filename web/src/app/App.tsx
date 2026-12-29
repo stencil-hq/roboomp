@@ -14,6 +14,7 @@ import "./console.css";
 const QueuePage = lazy(() => import("../pages/queue"));
 const RunsPage = lazy(() => import("../pages/runs"));
 const RunPage = lazy(() => import("../pages/run"));
+const IntakePage = lazy(() => import("../pages/intake"));
 const LogsPage = lazy(() => import("../pages/logs"));
 const NotesPage = lazy(() => import("../pages/notes"));
 const ReposPage = lazy(() => import("../pages/repos"));
@@ -70,6 +71,7 @@ export function App() {
       <Route path="/queue" component={QueuePage} />
       <Route path="/runs" component={RunsPage} />
       <Route path="/runs/:delivery" component={RunPage} />
+      <Route path="/intake" component={IntakePage} />
       <Route path="/notes" component={NotesPage} />
       <Route path="/logs" component={LogsPage} />
       <Route path="/repos" component={ReposPage} />

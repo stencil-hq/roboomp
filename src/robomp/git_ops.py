@@ -22,7 +22,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -59,8 +59,41 @@ SECRET_ENV_KEYS: tuple[str, ...] = (
     "ROBOMP_WEBHOOK_TOKEN",
     "ROBOMP_REPLAY_TOKEN",
     "ROBOMP_GH_PROXY_HMAC_KEY",
+    "ROBOMP_INTAKE_TOKEN",
+    "ROBOMP_INTAKE_URL",
 )
 """Secrets that no child process may inherit: agents, repo commands and git all run code a PR can influence."""
+
+_SECRET_ENV_PREFIXES: tuple[str, ...] = (
+    "ROBOMP_INTAKE_TOKEN",
+    "ROBOMP_INTAKE_URL",
+)
+_EXTRA_SECRET_ENV_KEYS: set[str] = set()
+
+
+def register_secret_env_keys(keys: Iterable[str]) -> None:
+    """Register additional env var names (e.g. per-repo intake env vars) to scrub from child processes."""
+    for key in keys:
+        cleaned = str(key).strip()
+        if cleaned:
+            _EXTRA_SECRET_ENV_KEYS.add(cleaned)
+
+
+def is_secret_env_key(key: str) -> bool:
+    """Whether `key` must never be inherited by child processes (agents, git, hooks, builds)."""
+    if key in SECRET_ENV_KEYS or key in _EXTRA_SECRET_ENV_KEYS:
+        return True
+    return any(key.startswith(prefix) for prefix in _SECRET_ENV_PREFIXES)
+
+
+def secret_env_keys() -> tuple[str, ...]:
+    """Every currently known secret env key to mask explicitly in child process overlays."""
+    keys = set(SECRET_ENV_KEYS) | _EXTRA_SECRET_ENV_KEYS
+    for key in os.environ:
+        if is_secret_env_key(key):
+            keys.add(key)
+    return tuple(sorted(keys))
+
 
 # Repo config that makes git run a program during ordinary commands.
 _INERT_GIT_CONFIG = (("core.hooksPath", os.devnull), ("core.fsmonitor", "false"))
@@ -68,14 +101,13 @@ _INERT_GIT_CONFIG = (("core.hooksPath", os.devnull), ("core.fsmonitor", "false")
 
 def drop_secret_env() -> None:
     """Remove secrets from this process's environment once settings hold them, so no child can inherit them."""
-    for key in SECRET_ENV_KEYS:
-        os.environ.pop(key, None)
+    for key in list(os.environ):
+        if is_secret_env_key(key):
+            os.environ.pop(key, None)
 
 
 def _scrubbed_git_env() -> dict[str, str]:
-    env = dict(os.environ)
-    for key in SECRET_ENV_KEYS:
-        env.pop(key, None)
+    env = {key: value for key, value in os.environ.items() if not is_secret_env_key(key)}
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_ASKPASS"] = ""
     env["SSH_ASKPASS"] = ""
@@ -939,6 +971,9 @@ __all__ = [
     "clone",
     "drop_secret_env",
     "fetch_pr_head",
+    "is_secret_env_key",
+    "register_secret_env_keys",
+    "secret_env_keys",
     "fetch_prune",
     "fetch_ref",
     "git_env",

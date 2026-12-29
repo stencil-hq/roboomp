@@ -38,7 +38,7 @@ from robomp.blame import (
 )
 from robomp.config import Settings
 from robomp.db import Database, RepoNoteRow
-from robomp.git_ops import SECRET_ENV_KEYS
+from robomp.git_ops import secret_env_keys
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import GitHubError, RepoInfo
 from robomp.notes import (
@@ -356,7 +356,7 @@ class OmpRetroSynthesizer:
             rpc_env = _build_extra_env(self._settings)
             rpc_env.update(gateway_env(self._settings.gateway))
             rpc_env.update(slot_env)
-            for key in SECRET_ENV_KEYS:
+            for key in secret_env_keys():
                 rpc_env[key] = ""
 
             with RpcClient(

@@ -107,6 +107,13 @@ description = "Irrecoverably abandon this task WITHOUT posting any visible messa
 [abort_task.parameters]
 reason = "Internal diagnosis for the operator. Concrete, specific, blameless. NEVER shown to the reporter."
 
+[dismiss_diagnostic]
+description = "Close a crash or performance diagnostic task without opening a PR when the issue is already fixed on `{{default_branch}}`, duplicated by an open PR, unreproducible, or shows no actionable bottleneck in this repository's code. Diagnostic tasks only."
+
+[dismiss_diagnostic.parameters]
+resolution = "One of `already_fixed`, `duplicate`, `unreproducible`, `not_actionable`."
+reason = "Concise technical rationale. Stored internally only; never posted publicly."
+
 [fetch_issue_thread]
 description = "Fetch an issue or PR thread (body + comments) of the current repo: the originating issue by default, or `number` to read a duplicate candidate before judging it."
 

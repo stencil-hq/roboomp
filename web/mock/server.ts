@@ -17,6 +17,7 @@
 import type {
   BacklogResponse,
   ConfigResponse,
+  IntakeItem,
   LaneInfo,
   LogEntry,
   OverviewResponse,
@@ -25,6 +26,7 @@ import type {
   RunState,
   RunSummary,
   SetupResponse,
+  IntakeRepoConfig,
   TraceEntry,
 } from "../src/api/types";
 import {
@@ -80,6 +82,89 @@ const REPOS = [OMP, TERN];
 
 const runs: MockRun[] = buildRuns();
 const items = new Map(REPOS.map((repo) => [repo, buildItems(repo, runs)]));
+const intakeConfigs = new Map<string, IntakeRepoConfig>(
+  REPOS.map((repo, idx) => [
+    repo,
+    {
+      repo,
+      enabled: idx === 0,
+      config_source: idx === 0 ? "ui" : "config",
+      url_source: idx === 0 ? "ui" : "none",
+      token_source: idx === 0 ? "ui" : "none",
+      url_env: "ROBOMP_INTAKE_URL",
+      token_env: "ROBOMP_INTAKE_TOKEN",
+      url_configured: idx === 0,
+      token_configured: idx === 0,
+      base_url: idx === 0 ? "https://intake.example.com/v1/demo" : null,
+      kinds: ["crash", "performance"],
+      poll_interval_seconds: 300,
+      heartbeat_interval_seconds: 300,
+      lease_seconds: 3600,
+      max_inflight: 1,
+      draft_pr: false,
+      updated_at: idx === 0 ? iso(Date.now() - 15 * 60_000) : null,
+    },
+  ]),
+);
+const intakeItems: IntakeItem[] = [
+  {
+    key: `${OMP}#intake:crash:a1b2c3d4e5`,
+    repo: OMP,
+    kind: "crash",
+    delivery_id: runs[0]?.delivery_id ?? "intake-crash-1",
+    state: "running",
+    lease_until: Math.floor(Date.now() / 1000) + 2700,
+    pr_number: null,
+    pr_url: null,
+    ack_resolution: null,
+    ack_note: null,
+    target: "macos-arm64",
+    version: "1.4.2",
+    summary: "app::grid::Grid::resize (src/grid.rs:88:5)",
+    event_state: "running",
+    last_error: null,
+    created_at: iso(Date.now() - 8 * 60_000),
+    updated_at: iso(Date.now() - 40_000),
+  },
+  {
+    key: `${OMP}#intake:performance:f0e1d2c3b4`,
+    repo: OMP,
+    kind: "performance",
+    delivery_id: runs[1]?.delivery_id ?? "intake-perf-2",
+    state: "done",
+    lease_until: Math.floor(Date.now() / 1000) - 300,
+    pr_number: 412,
+    pr_url: `https://github.com/${OMP}/pull/412`,
+    ack_resolution: "pr_opened",
+    ack_note: null,
+    target: "macos-arm64",
+    version: "1.4.2",
+    summary: "20.0s trace · 148 KB",
+    event_state: "done",
+    last_error: null,
+    created_at: iso(Date.now() - 90 * 60_000),
+    updated_at: iso(Date.now() - 35 * 60_000),
+  },
+  {
+    key: `${TERN}#intake:crash:9988776655`,
+    repo: TERN,
+    kind: "crash",
+    delivery_id: runs[2]?.delivery_id ?? "intake-crash-3",
+    state: "dismissed",
+    lease_until: Math.floor(Date.now() / 1000) - 7200,
+    pr_number: null,
+    pr_url: null,
+    ack_resolution: "already_fixed",
+    ack_note: "Fixed on main in commit 8b3f1a2.",
+    target: "linux-x86_64",
+    version: "0.9.1",
+    summary: "renderer::atlas::evict (src/atlas.rs:142:9)",
+    event_state: "done",
+    last_error: null,
+    created_at: iso(Date.now() - 180 * 60_000),
+    updated_at: iso(Date.now() - 150 * 60_000),
+  },
+];
 const logs: LogEntry[] = [];
 let logSeq = 0;
 for (let i = 0; i < 900; i++) logs.push(makeLog(++logSeq, Date.now() - (900 - i) * 4000, runs));
@@ -156,6 +241,7 @@ function overview(): OverviewResponse {
       failed_24h: recent("failed").length,
       skipped_24h: runs.filter((run) => run.state === "skipped" && Date.parse(run.received_at) > day).length,
       notes: ALL_NOTES.filter((note) => note.status === "active").length,
+      intake_active: intakeItems.filter((item) => item.state === "queued" || item.state === "running").length,
     },
     lanes: lanes(),
     running: runs.filter((run) => run.state === "running").map(summary),
@@ -677,6 +763,113 @@ async function handle(request: Request): Promise<Response> {
     const repo = String((await body(request)).repo ?? "");
     if (!REPOS.includes(repo)) return fail(403, "repo not in allowlist");
     return json({ accepted: repo === TERN });
+  }
+
+  if (path === "/api/setup/intake" && method === "GET") {
+    return json({ repos: REPOS.map((repo) => intakeConfigs.get(repo)!) });
+  }
+  const intakeTestMatch = /^\/api\/setup\/intake\/([\w.-]+\/[\w.-]+)\/test$/.exec(path);
+  if (intakeTestMatch && method === "POST") {
+    const repo = intakeTestMatch[1];
+    if (!REPOS.includes(repo)) return fail(404, "repo not served");
+    const data = await body(request);
+    const cur = intakeConfigs.get(repo)!;
+    const url = String(data.base_url ?? cur.base_url ?? "").trim();
+    const hasTok = Boolean(String(data.token ?? "").trim()) || cur.token_configured;
+    if (!url || !hasTok) return fail(400, "base_url and bearer token are required");
+    return json({ ok: true, status: 409, detail: "Connected and authenticated (no items claimed)." });
+  }
+  const intakeRepoMatch = /^\/api\/setup\/intake\/([\w.-]+\/[\w.-]+)$/.exec(path);
+  if (intakeRepoMatch) {
+    const repo = intakeRepoMatch[1];
+    if (!REPOS.includes(repo)) return fail(404, "repo not served");
+    const cur = intakeConfigs.get(repo)!;
+    if (method === "POST") {
+      const data = await body(request);
+      const nextUrl = data.clear_url ? null : typeof data.base_url === "string" ? data.base_url.trim() || null : cur.base_url;
+      const nextHasTok = data.clear_token ? false : Boolean(String(data.token ?? "").trim()) || cur.token_configured;
+      const updated: IntakeRepoConfig = {
+        ...cur,
+        enabled: Boolean(data.enabled),
+        config_source: "ui",
+        base_url: nextUrl,
+        url_source: nextUrl ? "ui" : "none",
+        url_configured: Boolean(nextUrl),
+        token_source: nextHasTok ? "ui" : "none",
+        token_configured: nextHasTok,
+        kinds: Array.isArray(data.kinds) && data.kinds.length ? data.kinds : ["crash", "performance"],
+        poll_interval_seconds: Number(data.poll_interval_seconds ?? cur.poll_interval_seconds),
+        heartbeat_interval_seconds: Number(data.heartbeat_interval_seconds ?? cur.heartbeat_interval_seconds),
+        lease_seconds: Number(data.lease_seconds ?? cur.lease_seconds),
+        max_inflight: Number(data.max_inflight ?? cur.max_inflight),
+        draft_pr: Boolean(data.draft_pr),
+        updated_at: iso(Date.now()),
+      };
+      intakeConfigs.set(repo, updated);
+      return json({ repo: updated });
+    }
+    if (method === "DELETE") {
+      const reset: IntakeRepoConfig = {
+        ...cur,
+        enabled: false,
+        config_source: "config",
+        base_url: null,
+        url_source: "none",
+        url_configured: false,
+        token_source: "none",
+        token_configured: false,
+        updated_at: null,
+      };
+      intakeConfigs.set(repo, reset);
+      return json({ repo: reset });
+    }
+  }
+
+  if (path === "/api/intake" && method === "GET") {
+    const repoFilter = params.get("repo");
+    const kindFilter = params.get("kind");
+    const stateFilter = params.get("state");
+    const filtered = intakeItems.filter(
+      (item) =>
+        (!repoFilter || item.repo === repoFilter) &&
+        (!kindFilter || item.kind === kindFilter) &&
+        (!stateFilter || (stateFilter === "active" ? item.state === "queued" || item.state === "running" : item.state === stateFilter)),
+    );
+    const active = intakeItems.filter((i) => i.state === "queued" || i.state === "running").length;
+    return json({
+      summary: {
+        active,
+        queued: intakeItems.filter((i) => i.state === "queued").length,
+        running: intakeItems.filter((i) => i.state === "running").length,
+        pending_ack: intakeItems.filter((i) => i.state === "pending_ack").length,
+        done: intakeItems.filter((i) => i.state === "done").length,
+        dismissed: intakeItems.filter((i) => i.state === "dismissed").length,
+        released: intakeItems.filter((i) => i.state === "released").length,
+        prs_opened: intakeItems.filter((i) => Boolean(i.pr_url)).length,
+      },
+      repos: REPOS.map((repo) => {
+        const cfg = intakeConfigs.get(repo)!;
+        return {
+          repo,
+          enabled: cfg.enabled,
+          config_source: cfg.config_source,
+          url_configured: cfg.url_configured,
+          token_configured: cfg.token_configured,
+          kinds: cfg.kinds,
+          max_inflight: cfg.max_inflight,
+          active: intakeItems.filter((i) => i.repo === repo && (i.state === "queued" || i.state === "running")).length,
+          poll_interval_seconds: cfg.poll_interval_seconds,
+          last_poll_at: cfg.enabled ? iso(Date.now() - 45_000) : null,
+          last_error: null,
+          last_claimed: cfg.enabled ? 1 : 0,
+        };
+      }),
+      items: filtered,
+    });
+  }
+  if (path === "/api/intake/poll" && method === "POST") {
+    await Bun.sleep(300);
+    return json({ queued: 0 });
   }
 
   return fail(404, "not found");

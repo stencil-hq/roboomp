@@ -3,7 +3,18 @@
 
 export type RunState = "queued" | "running" | "done" | "failed" | "skipped";
 
-export type RunKind = "triage" | "comment" | "pr_comment" | "review" | "review_followup" | "refusal" | "release_ci" | "cleanup" | "other";
+export type RunKind =
+  | "triage"
+  | "comment"
+  | "pr_comment"
+  | "review"
+  | "review_followup"
+  | "refusal"
+  | "release_ci"
+  | "crash"
+  | "performance"
+  | "cleanup"
+  | "other";
 
 export interface RunSummary {
   delivery_id: string;
@@ -97,6 +108,8 @@ export interface OverviewCounts {
   skipped_24h: number;
   /** Active institutional-memory notes. */
   notes: number;
+  /** Queued or running pull-based intake items. */
+  intake_active?: number;
 }
 
 export interface ThroughputBucket {
@@ -407,6 +420,129 @@ export interface WebhookResponse {
 
 export interface InvitationResponse {
   accepted: boolean;
+}
+
+// ─── Intake (Setup + Intake progress) ───
+
+export type IntakeKind = "crash" | "performance";
+export type IntakeSecretSource = "ui" | "env" | "none";
+export type IntakeState = "queued" | "running" | "pending_ack" | "done" | "dismissed" | "released";
+
+export interface IntakeRepoConfig {
+  repo: string;
+  enabled: boolean;
+  config_source: "ui" | "config";
+  url_source: IntakeSecretSource;
+  token_source: IntakeSecretSource;
+  url_env: string;
+  token_env: string;
+  url_configured: boolean;
+  token_configured: boolean;
+  /** Only populated when `url_source === "ui"`; env-injected URLs remain opaque. */
+  base_url: string | null;
+  kinds: IntakeKind[];
+  poll_interval_seconds: number;
+  heartbeat_interval_seconds: number;
+  lease_seconds: number;
+  max_inflight: number;
+  draft_pr: boolean;
+  updated_at: string | null;
+}
+
+export interface SetupIntakeResponse {
+  repos: IntakeRepoConfig[];
+}
+
+export interface IntakeConfigUpdate {
+  enabled: boolean;
+  base_url?: string | null;
+  clear_url?: boolean;
+  token?: string | null;
+  clear_token?: boolean;
+  kinds: IntakeKind[];
+  poll_interval_seconds: number;
+  heartbeat_interval_seconds: number;
+  lease_seconds: number;
+  max_inflight: number;
+  draft_pr: boolean;
+}
+
+export interface IntakeConfigSaveResponse {
+  repo: IntakeRepoConfig;
+}
+
+export interface IntakeProbeRequest {
+  base_url?: string | null;
+  token?: string | null;
+}
+
+export interface IntakeProbeResponse {
+  ok: boolean;
+  status: number | null;
+  detail: string;
+}
+
+export interface IntakeSummary {
+  active: number;
+  queued: number;
+  running: number;
+  pending_ack: number;
+  done: number;
+  dismissed: number;
+  released: number;
+  prs_opened: number;
+}
+
+export interface IntakeRepoStatus {
+  repo: string;
+  enabled: boolean;
+  config_source: "ui" | "config";
+  url_configured: boolean;
+  token_configured: boolean;
+  kinds: IntakeKind[];
+  max_inflight: number;
+  active: number;
+  poll_interval_seconds: number;
+  last_poll_at: string | null;
+  last_error: string | null;
+  last_claimed: number;
+}
+
+export interface IntakeItem {
+  key: string;
+  repo: string;
+  kind: IntakeKind;
+  delivery_id: string;
+  state: IntakeState;
+  lease_until: number;
+  pr_number: number | null;
+  pr_url: string | null;
+  ack_resolution: string | null;
+  ack_note: string | null;
+  target: string | null;
+  version: string | null;
+  summary: string | null;
+  event_state: RunState | null;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface IntakeQuery {
+  repo?: string;
+  kind?: IntakeKind | "";
+  state?: IntakeState | "active" | "";
+  limit?: number;
+}
+
+export interface IntakeResponse {
+  summary: IntakeSummary;
+  repos: IntakeRepoStatus[];
+  items: IntakeItem[];
+}
+
+export interface IntakePollResponse {
+  queued: number;
 }
 
 // ─── SSE event payloads ───

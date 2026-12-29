@@ -25,10 +25,25 @@ from robomp.github_client import (
     parse_issue_payload,
 )
 from robomp.github_events import RouteDecision
+from robomp.intake import (
+    cleanup_intake_staging,
+    intake_host,
+    intake_staging_dir,
+    resolve_intake_runtime,
+    try_ack_intake_item,
+)
 from robomp.repo_build import resolve_repo_build
-from robomp.sandbox import GitTransport, SandboxManager, Workspace, _slot_subprocess_kwargs
+from robomp.sandbox import GitTransport, SandboxManager, Workspace, _slot_subprocess_kwargs, write_as_slot
 from robomp.steering import Speaker
-from robomp.worker import DirectiveInfo, ReleaseTaskContext, TaskInputs, ThreadMessage, run_task
+from robomp.trace_summary import crash_location, format_crash_backtrace, format_system_specs, scrub_text
+from robomp.worker import (
+    DirectiveInfo,
+    IntakeTaskContext,
+    ReleaseTaskContext,
+    TaskInputs,
+    ThreadMessage,
+    run_task,
+)
 
 log = logging.getLogger(__name__)
 
@@ -1242,12 +1257,213 @@ async def cleanup_workspace(
     log.info("cleanup", extra={"key": issue_row.key, "state": target_state})
 
 
+def _copy_staged_intake_files(
+    *,
+    settings: Settings,
+    workspace: Workspace,
+    workspace_id: str,
+    slot_uid: int | None,
+) -> dict[str, str]:
+    """Copy staged sanitized diagnostic artifacts into `workspace.context_dir` owned by `slot_uid`."""
+    stage_dir = intake_staging_dir(settings.workspace_root, workspace_id)
+    copied: dict[str, str] = {}
+    for key, filename in (
+        ("trace_path", "profile_trace.json"),
+        ("summary_path", "profile_summary.md"),
+        ("log_path", "diagnostic_log.txt"),
+    ):
+        src = stage_dir / filename
+        dst = workspace.context_dir / filename
+        if src.is_file():
+            content = src.read_text(encoding="utf-8", errors="replace")
+            write_as_slot(dst, content, slot_uid, slot_group=settings.slot_group)
+            copied[key] = str(dst)
+        elif dst.is_file():
+            # Resumed attempt: staging was already moved into context_dir.
+            copied[key] = str(dst)
+    cleanup_intake_staging(settings.workspace_root, workspace_id)
+    return copied
+
+
+async def handle_intake(
+    *,
+    settings: Settings,
+    db: Database,
+    github: GitHubBackend,
+    sandbox: SandboxManager,
+    git_transport: GitTransport,
+    payload: Mapping[str, Any],
+    delivery_id: str,
+    attempts: int = 0,
+    slot_uid: int | None = None,
+) -> None:
+    """Investigate a pulled crash or performance diagnostic and open a PR or dismiss it."""
+    intake_key = str(payload.get("intake_key") or "")
+    item_row = db.get_intake_item(intake_key) or db.get_intake_item_by_delivery(delivery_id)
+    if item_row is None:
+        log.warning("skip: intake item missing from local db", extra={"delivery": delivery_id, "key": intake_key})
+        return
+    if item_row.state in ("done", "dismissed", "pending_ack", "released"):
+        log.info("skip: intake item already finished", extra={"key": item_row.key, "state": item_row.state})
+        return
+
+    db.set_intake_running(item_row.key)
+    repo_full = item_row.repo
+    diagnostic_raw = payload.get("diagnostic")
+    if not isinstance(diagnostic_raw, Mapping):
+        diagnostic_raw = {}
+
+    repo = await github.get_repo(repo_full)
+    branch_title = "fix-crash" if item_row.kind == "crash" else "optimize-perf"
+    workspace = await _prepare_workspace(
+        sandbox.ensure_workspace,
+        settings=settings,
+        github=github,
+        repo=repo.full_name,
+        number=item_row.workspace_id,
+        title=branch_title,
+        clone_url=repo.clone_url,
+        default_branch=repo.default_branch,
+        author_name=settings.resolved_author_name,
+        author_email=settings.git_author_email,
+        slot_uid=slot_uid,
+    )
+    context_paths = await asyncio.to_thread(
+        _copy_staged_intake_files,
+        settings=settings,
+        workspace=workspace,
+        workspace_id=item_row.workspace_id,
+        slot_uid=slot_uid,
+    )
+
+    crash_obj = diagnostic_raw.get("crash") if isinstance(diagnostic_raw.get("crash"), Mapping) else {}
+    perf_obj = diagnostic_raw.get("performance") if isinstance(diagnostic_raw.get("performance"), Mapping) else {}
+    prompt_diagnostic: dict[str, Any] = {
+        "target": scrub_text(str(diagnostic_raw.get("target") or "unknown")),
+        "version": scrub_text(str(diagnostic_raw.get("version") or "unknown")),
+        "commit": scrub_text(str(diagnostic_raw.get("commit") or "unknown")),
+        "process": scrub_text(str(diagnostic_raw.get("process") or "app")),
+        "system": format_system_specs(
+            diagnostic_raw.get("system") if isinstance(diagnostic_raw.get("system"), Mapping) else None
+        ),
+        "log_path": context_paths.get("log_path", ""),
+    }
+    if item_row.kind == "crash":
+        prompt_diagnostic.update(
+            {
+                "thread": scrub_text(str(crash_obj.get("thread") or "")),
+                "location": crash_location(crash_obj),
+                "message": scrub_text(str(crash_obj.get("message") or "(no panic message)")),
+                "backtrace": format_crash_backtrace(crash_obj),
+            }
+        )
+    else:
+        prompt_diagnostic.update(
+            {
+                "trace_ms": str(perf_obj.get("trace_ms") or 0),
+                "profile_summary": str(diagnostic_raw.get("profile_summary") or "(no summary)"),
+                "trace_path": context_paths.get("trace_path", ""),
+                "summary_path": context_paths.get("summary_path", ""),
+            }
+        )
+
+    runtime_cfg = resolve_intake_runtime(settings, db, repo_full)
+    forbidden: list[str] = [item_row.item_key, item_row.claim_id]
+    host = intake_host(runtime_cfg.base_url)
+    if host:
+        forbidden.append(host)
+
+    intake_ctx = IntakeTaskContext(
+        key=item_row.key,
+        kind=item_row.kind,
+        workspace_id=item_row.workspace_id,
+        diagnostic=prompt_diagnostic,
+        draft_pr=runtime_cfg.draft_pr,
+        forbidden_tokens=tuple(tok for tok in forbidden if tok),
+    )
+    inputs = TaskInputs(
+        settings=settings,
+        db=db,
+        github=github,
+        git_transport=git_transport,
+        repo=repo,
+        workspace=workspace,
+        delivery_id=delivery_id,
+        attempts=attempts,
+        slot_uid=slot_uid,
+        artifact_cache=sandbox.artifact_cache,
+        intake=intake_ctx,
+    )
+
+    try:
+        await run_task(task_kind="handle_intake", inputs=inputs)
+    except Exception:
+        # Leave workspace/state alone if interrupted for shutdown retry; if this
+        # was the final failure, release the server lease so it can retry or retire.
+        if attempts >= settings.event_max_retries:
+            await _run_workspace_op(sandbox.remove_workspace, repo=repo.full_name, number=item_row.workspace_id)
+            pending = db.mark_intake_pending_ack(
+                item_row.key,
+                ack_status="release",
+                ack_note="worker run failed",
+            )
+            if pending is not None:
+                await try_ack_intake_item(settings=settings, db=db, item=pending)
+        raise
+
+    if intake_ctx.pr_number is not None:
+        # Promote the diagnostic workspace to the opened PR's workspace so follow-up
+        # review comments resume the same session and PR merge/close cleans it up.
+        promoted = await _run_workspace_op(
+            sandbox.promote_workspace,
+            repo=repo.full_name,
+            from_id=item_row.workspace_id,
+            to_number=intake_ctx.pr_number,
+        )
+        if promoted is not None:
+            db.upsert_issue(
+                key=issue_key(repo.full_name, intake_ctx.pr_number),
+                repo=repo.full_name,
+                number=intake_ctx.pr_number,
+                state="opened",
+                branch=workspace.branch,
+                session_dir=str(promoted / ".omp-session"),
+                pr_number=intake_ctx.pr_number,
+            )
+        pending = db.mark_intake_pending_ack(
+            item_row.key,
+            ack_status="done",
+            ack_resolution="pr_opened",
+            pr_number=intake_ctx.pr_number,
+            pr_url=intake_ctx.pr_url,
+        )
+    elif intake_ctx.dismissed_resolution is not None:
+        await _run_workspace_op(sandbox.remove_workspace, repo=repo.full_name, number=item_row.workspace_id)
+        pending = db.mark_intake_pending_ack(
+            item_row.key,
+            ack_status="dismissed",
+            ack_resolution=intake_ctx.dismissed_resolution,
+            ack_note=intake_ctx.dismissed_reason,
+        )
+    else:
+        await _run_workspace_op(sandbox.remove_workspace, repo=repo.full_name, number=item_row.workspace_id)
+        pending = db.mark_intake_pending_ack(
+            item_row.key,
+            ack_status="release",
+            ack_note="task ended without PR or dismissal",
+        )
+
+    if pending is not None:
+        await try_ack_intake_item(settings=settings, db=db, item=pending)
+
+
 __all__ = [
     "cleanup_workspace",
     "handle_comment",
-    "handle_release_ci",
     "handle_pr_conversation",
+    "handle_release_ci",
     "handle_review",
+    "handle_intake",
     "review_pr",
     "triage_issue",
 ]

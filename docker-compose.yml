@@ -71,6 +71,9 @@ services:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      # Optional pull-based intake (orchestrator only; stripped after load).
+      ROBOMP_INTAKE_URL: ${ROBOMP_INTAKE_URL:-}
+      ROBOMP_INTAKE_TOKEN: ${ROBOMP_INTAKE_TOKEN:-}
 
       # --- slots ---
       # The entrypoint provisions one unix user per slot from this value, so it

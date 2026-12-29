@@ -10,6 +10,9 @@ import { qs, repoSegment } from "./query";
 import type {
   BacklogResponse,
   ConfigResponse,
+  IntakePollResponse,
+  IntakeQuery,
+  IntakeResponse,
   InvitationResponse,
   LabelsResponse,
   LogsQuery,
@@ -29,6 +32,11 @@ import type {
   RunsResponse,
   SessionResponse,
   SetupResponse,
+  SetupIntakeResponse,
+  IntakeConfigSaveResponse,
+  IntakeConfigUpdate,
+  IntakeProbeRequest,
+  IntakeProbeResponse,
   ToolsResponse,
   TraceEntry,
   TraceQuery,
@@ -168,6 +176,17 @@ export const api = {
   syncLabels: (repo: string, dryRun: boolean, o?: GetOpts) => post<LabelsResponse>(`/api/setup/repos/${repoSegment(repo)}/labels`, { dry_run: dryRun }, o),
   ensureWebhook: (repo: string, o?: GetOpts) => post<WebhookResponse>(`/api/setup/repos/${repoSegment(repo)}/webhook`, undefined, o),
   acceptInvitation: (repo: string, o?: GetOpts) => post<InvitationResponse>("/api/setup/invitations/accept", { repo }, o),
+
+  setupIntake: (o?: GetOpts) => request<SetupIntakeResponse>("/api/setup/intake", o),
+  saveIntakeConfig: (repo: string, body: IntakeConfigUpdate, o?: GetOpts) =>
+    post<IntakeConfigSaveResponse>(`/api/setup/intake/${repoSegment(repo)}`, body, o),
+  resetIntakeConfig: (repo: string, o?: GetOpts) =>
+    request<IntakeConfigSaveResponse>(`/api/setup/intake/${repoSegment(repo)}`, { method: "DELETE", ...o }),
+  testIntakeConfig: (repo: string, body: IntakeProbeRequest, o?: GetOpts) =>
+    post<IntakeProbeResponse>(`/api/setup/intake/${repoSegment(repo)}/test`, body, o),
+
+  intake: (q: IntakeQuery = {}, o?: GetOpts) => request<IntakeResponse>(`/api/intake${qs(q)}`, o),
+  intakePoll: (repo?: string, o?: GetOpts) => post<IntakePollResponse>("/api/intake/poll", repo ? { repo } : {}, o),
 };
 
 /** SSE endpoint URLs (cursor is appended by `createEventStream`). */

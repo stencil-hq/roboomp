@@ -30,7 +30,7 @@ from robomp.artifact_cache import ArtifactCache, _match_required_files
 from robomp.artifact_cache import compute_key as artifact_compute_key
 from robomp.config import Settings
 from robomp.db import Database, IssueState, issue_key
-from robomp.git_ops import SECRET_ENV_KEYS, GitCommandError, HeadDriftError
+from robomp.git_ops import GitCommandError, HeadDriftError, secret_env_keys
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import IMAGE_EXTENSIONS, GitHubError, IssueInfo, PullRequestFileInfo, RepoInfo
 from robomp.issue_index import entry_state, parse_search_query
@@ -49,6 +49,7 @@ from robomp.sandbox import (
     validate_branch_slug,
     write_as_slot,
 )
+from robomp.trace_summary import check_public_text_for_leaks
 
 log = logging.getLogger(__name__)
 _AGENT_HOME = Path("/srv/agent-home")
@@ -101,6 +102,22 @@ class ReleaseToolContext:
     default_branch: str
 
 
+@dataclass(slots=True)
+class IntakeToolContext:
+    """Per-task state and outcome handoff for crash/performance diagnostic runs."""
+
+    key: str
+    kind: str
+    repo: str
+    workspace_id: str
+    draft_pr: bool = False
+    forbidden_tokens: tuple[str, ...] = ()
+    pr_number: int | None = None
+    pr_url: str | None = None
+    dismissed_resolution: str | None = None
+    dismissed_reason: str | None = None
+
+
 @dataclass(slots=True, frozen=True)
 class ToolBindings:
     """Per-task closure that the host tools capture."""
@@ -148,6 +165,7 @@ class ToolBindings:
     # without a live RpcClient.
     abort: AbortController | None = None
     release: ReleaseToolContext | None = None
+    intake: IntakeToolContext | None = None
     # Tool call ids whose `execute()` was entered, recorded by the wrapper in
     # `build`. The worker consults it on an errored `tool_execution_end` to
     # tell calls rejected before `execute()` (no audit row yet) from failures
@@ -162,6 +180,8 @@ class ToolBindings:
     def issue_key(self) -> str:
         if self.release is not None:
             return self.release.key
+        if self.intake is not None:
+            return self.intake.key
         issue = _require_issue(self)
         return issue_key(issue.repo, issue.number)
 
@@ -287,7 +307,7 @@ def _repo_command_env(bindings: ToolBindings) -> dict[str, str]:
             ),
         )
     env = os.environ.copy()
-    for key in SECRET_ENV_KEYS:
+    for key in secret_env_keys():
         env[key] = ""
     settings = bindings.settings
     agent_home = settings.agent_home_dir if settings is not None and settings.agent_home_dir else _AGENT_HOME
@@ -1560,7 +1580,9 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
                     f"PR body missing required section header {required!r}. "
                     "Follow the template in the system prompt verbatim."
                 )
-        if template.require_closing_keyword:
+        if bindings.intake is not None:
+            _enforce_intake_pr_hygiene(bindings, args, title=title, body=body)
+        elif template.require_closing_keyword:
             # GitHub closes the linked issue on merge only when one of
             # `Fixes / Closes / Resolves #<n>` is present in the PR body.
             n = _require_issue(bindings).number
@@ -1578,7 +1600,8 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
         # Make sure the branch is pushed (idempotent) using the same preflight as gh_push_branch.
         _guarded_push_branch(bindings, args, "gh_open_pr", bindings.workspace.branch)
         base = _publish_base(bindings, args)
-        was_needs_info = _issue_needs_info(bindings)
+        was_needs_info = False if bindings.intake is not None else _issue_needs_info(bindings)
+        default_draft = bindings.intake.draft_pr if bindings.intake is not None else False
         try:
             pr = _run_coro(
                 bindings.loop,
@@ -1588,15 +1611,29 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
                     base=base,
                     title=title,
                     body=body,
-                    draft=bool(args.get("draft", False)),
+                    draft=bool(args.get("draft", default_draft)),
                 ),
             )
         except GitHubError as exc:
             _audit(bindings, "gh_open_pr", args, error=str(exc))
             _raise_command(f"GitHub rejected PR: {exc.status} {exc.message}")
-        bindings.db.set_issue_pr(bindings.issue_key, pr.number)
-        bindings.db.set_issue_state(bindings.issue_key, "opened")
-        needs_info_label_cleared = _remove_needs_info_label(bindings) if was_needs_info else False
+        if bindings.intake is not None:
+            bindings.intake.pr_number = pr.number
+            bindings.intake.pr_url = pr.html_url
+            bindings.db.upsert_issue(
+                key=issue_key(bindings.repo.full_name, pr.number),
+                repo=bindings.repo.full_name,
+                number=pr.number,
+                state="opened",
+                branch=bindings.workspace.branch,
+                session_dir=str(bindings.workspace.session_dir),
+                pr_number=pr.number,
+            )
+            needs_info_label_cleared = False
+        else:
+            bindings.db.set_issue_pr(bindings.issue_key, pr.number)
+            bindings.db.set_issue_state(bindings.issue_key, "opened")
+            needs_info_label_cleared = _remove_needs_info_label(bindings) if was_needs_info else False
         artifact = bindings.workspace.artifacts_dir / "pr.json"
         write_as_slot(
             artifact,
@@ -1651,8 +1688,11 @@ def _build_request_review(bindings: ToolBindings) -> HostTool[Any, Any]:
         assignees = args.get("assignees") or []
         if not isinstance(reviewers, list) or not isinstance(assignees, list):
             _raise_command("gh_request_review expects 'reviewers' and 'assignees' to be arrays of logins.")
-        issue_row = bindings.db.get_issue(bindings.issue_key)
-        pr_number = issue_row.pr_number if issue_row else None
+        if bindings.intake is not None and bindings.intake.pr_number is not None:
+            pr_number = bindings.intake.pr_number
+        else:
+            issue_row = bindings.db.get_issue(bindings.issue_key)
+            pr_number = issue_row.pr_number if issue_row else None
         if pr_number is None:
             _raise_command("no PR recorded for this issue yet; call gh_open_pr first.")
         try:
@@ -2463,6 +2503,87 @@ def _build_close_duplicate(bindings: ToolBindings) -> HostTool[Any, Any]:
 _CLOSING_ISSUE_RE = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)", re.IGNORECASE)
 
 
+_DISMISS_RESOLUTIONS = ("already_fixed", "duplicate", "unreproducible", "not_actionable")
+
+
+def _enforce_intake_pr_hygiene(
+    bindings: ToolBindings,
+    args: Mapping[str, Any],
+    *,
+    title: str,
+    body: str,
+) -> None:
+    """Reject intake PR titles, bodies, or branch commits that contain disallowed tokens or phrases."""
+    assert bindings.intake is not None
+    forbidden = bindings.intake.forbidden_tokens
+    findings = check_public_text_for_leaks(f"{title}\n{body}", forbidden_tokens=forbidden)
+    base_ref = f"origin/{bindings.repo.default_branch}"
+    try:
+        proc = _run_repo_command(
+            bindings,
+            ["git", "log", f"{base_ref}..HEAD", "--format=%B"],
+            timeout=15.0,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            commit_findings = check_public_text_for_leaks(proc.stdout, forbidden_tokens=forbidden)
+            for item in commit_findings:
+                findings.append(f"commit message {item}")
+    except Exception:
+        pass
+    if findings:
+        unique = list(dict.fromkeys(findings))
+        msg = (
+            "refusing to open PR: privacy/hygiene check failed ("
+            + "; ".join(unique)
+            + "). Remove any PII, personal paths, emails, IPs, internal identifiers, or references to "
+            "external source references from the PR title, body, and commit messages, then retry."
+        )
+        _audit(bindings, "gh_open_pr", args, error=msg)
+        _raise_command(msg)
+
+
+def _build_dismiss_diagnostic(bindings: ToolBindings) -> HostTool[Any, Any]:
+    def execute(args: dict[str, Any], _ctx: HostToolContext[Any]) -> str:
+        if bindings.intake is None:
+            msg = "dismiss_diagnostic is only available during crash/performance diagnostic tasks."
+            _audit(bindings, "dismiss_diagnostic", args, error=msg)
+            _raise_command(msg)
+        resolution = args.get("resolution")
+        reason = args.get("reason")
+        if not isinstance(resolution, str) or resolution not in _DISMISS_RESOLUTIONS:
+            _raise_command(f"dismiss_diagnostic 'resolution' must be one of {', '.join(_DISMISS_RESOLUTIONS)}.")
+        if not isinstance(reason, str) or not reason.strip():
+            _raise_command("dismiss_diagnostic requires a non-empty 'reason'.")
+        cleaned_reason = reason.strip()[:512]
+        bindings.intake.dismissed_resolution = resolution
+        bindings.intake.dismissed_reason = cleaned_reason
+        result = {"dismissed": True, "resolution": resolution, "reason": cleaned_reason}
+        _audit(bindings, "dismiss_diagnostic", args, result=result)
+        return f"dismissed diagnostic ({resolution}): {cleaned_reason}"
+
+    return host_tool(
+        name="dismiss_diagnostic",
+        description=_tool_description(bindings, "dismiss_diagnostic"),
+        parameters={
+            "type": "object",
+            "properties": {
+                "resolution": {
+                    "type": "string",
+                    "enum": list(_DISMISS_RESOLUTIONS),
+                    "description": _param_description(bindings, "dismiss_diagnostic", "resolution"),
+                },
+                "reason": {
+                    "type": "string",
+                    "description": _param_description(bindings, "dismiss_diagnostic", "reason"),
+                },
+            },
+            "required": ["resolution", "reason"],
+            "additionalProperties": False,
+        },
+        execute=execute,
+    )
+
+
 def _enforce_impl_authorization(
     bindings: ToolBindings,
     tool_name: str,
@@ -2471,7 +2592,7 @@ def _enforce_impl_authorization(
     action: str,
 ) -> None:
     """Refuse first publish on issue classes that require maintainer authorization."""
-    if bindings.impl_authorized:
+    if bindings.impl_authorized or bindings.intake is not None:
         return
     if bindings.db.has_authorized_impl_event(bindings.issue_key):
         return
@@ -3278,6 +3399,7 @@ def build(bindings: ToolBindings) -> tuple[HostTool[Any, Any], ...]:
         _build_request_review(bindings),
         _build_repro_record(bindings),
         _build_mark_unable(bindings),
+        _build_dismiss_diagnostic(bindings),
         _build_abort_task(bindings),
         _build_request_build_slot(bindings),
         _build_run_code(bindings),
@@ -3300,4 +3422,4 @@ def _track_entry(bindings: ToolBindings, tool: HostTool[Any, Any]) -> HostTool[A
     return replace(tool, execute=execute)
 
 
-__all__ = ["AbortController", "ReleaseToolContext", "ToolBindings", "build"]
+__all__ = ["AbortController", "ReleaseToolContext", "IntakeToolContext", "ToolBindings", "build"]

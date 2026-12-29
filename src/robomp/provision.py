@@ -41,7 +41,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
-from robomp.git_ops import SECRET_ENV_KEYS
+from robomp.git_ops import is_secret_env_key
 from robomp.repo_config import GatewayConfig, ToolchainConfig
 
 if TYPE_CHECKING:
@@ -604,7 +604,7 @@ def provision_all(
     running installers.
     """
     inherited = os.environ if environ is None else environ
-    env = {key: value for key, value in inherited.items() if key not in SECRET_ENV_KEYS}
+    env = {key: value for key, value in inherited.items() if not is_secret_env_key(key)}
     manifests = settings.manifests
     gateway = settings.gateway
 

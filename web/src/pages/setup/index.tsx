@@ -15,6 +15,7 @@ import { Loading, Unreachable, useTitle } from "../../app/kit";
 import { useApp } from "../../app/state";
 import { LabelSyncModal } from "./labels";
 import { type CheckSummary, fixCopyText, fixParts, type SectionId, sectionOf, statusTone, summarize } from "./model";
+import { IntakeSetupSection } from "./intake";
 import "./setup.css";
 
 interface ActionState {
@@ -353,6 +354,8 @@ export default function SetupPage() {
                 </For>
               </Show>
             </Section>
+
+            <IntakeSetupSection number={5} cols={MAIN} now={now()} />
 
             <AddRepoPane />
           </>
