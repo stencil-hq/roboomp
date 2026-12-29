@@ -7,9 +7,9 @@ import itertools
 import json
 import sqlite3
 import threading
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -18,6 +18,15 @@ from robomp.github_client import IssueIndexEntry
 
 EventState = Literal["queued", "running", "done", "failed", "skipped"]
 INACTIVE_EVENT_STATES: tuple[EventState, ...] = ("done", "failed", "skipped")
+_COALESCED_ERROR = "coalesced: superseded by newer review event"
+_POOL_ORDER_FILTER = """
+  AND NOT EXISTS (
+    SELECT 1 FROM events AS older
+    WHERE older.state = 'queued'
+      AND older.issue_key = queued.issue_key COLLATE NOCASE
+      AND (older.received_at, older.rowid) < (queued.received_at, queued.rowid)
+      AND older.pool != queued.pool
+  )"""
 
 IssueState = Literal[
     "new",
@@ -794,8 +803,9 @@ class Database:
         exclude_repos: Collection[str] = (),
         exclude_keys: Collection[str] = (),
         pool: EventPool | None = None,
+        review_group: Callable[[EventRow], Hashable | None] | None = None,
     ) -> EventRow | None:
-        """Atomically dequeue one unblocked queued event into running state.
+        """Atomically claim an unblocked event and any fresh reviewer findings it replaces.
 
         Events whose repo matches ``exclude_repos`` (case-insensitive) are
         skipped; events without a repo are never excluded. ``exclude_keys``
@@ -803,6 +813,9 @@ class Database:
         events without one. ``pool`` restricts the claim to one pool;
         no event overtakes an older queued one of its own issue from another
         pool, so neither a close nor a comment runs before the triage it follows.
+
+        In the work pool, a review group keeps its dispatch position but runs
+        the newest eligible delivery unless the first was promoted.
         """
         repos = sorted({r.lower() for r in exclude_repos})
         keys = sorted({k.lower() for k in exclude_keys})
@@ -814,23 +827,14 @@ class Database:
                 f" AND lower(coalesce(queued.issue_key, queued.delivery_id)) NOT IN ({','.join('?' * len(keys))})"
             )
         if pool is not None:
-            filters += """
-                  AND queued.pool = ?
-                  AND NOT EXISTS (
-                    SELECT 1
-                    FROM events AS older
-                    WHERE older.state = 'queued'
-                      AND older.issue_key = queued.issue_key COLLATE NOCASE
-                      AND older.received_at < queued.received_at
-                      AND older.pool != queued.pool
-                  )"""
+            filters += f" AND queued.pool = ? {_POOL_ORDER_FILTER}"
         with self._txn() as conn:
             now = _utcnow()
             row = conn.execute(
                 """
                 SELECT queued.delivery_id, queued.event_type, queued.repo, queued.issue_key,
                        queued.payload_json, queued.received_at, queued.state, queued.attempts,
-                       queued.last_error
+                       queued.last_error, queued.priority
                 FROM events AS queued
                 WHERE queued.state = 'queued'
                   AND (queued.available_at IS NULL OR queued.available_at <= ?)
@@ -844,29 +848,71 @@ class Database:
                         AND running.issue_key = queued.issue_key COLLATE NOCASE
                     )
                   )
-                ORDER BY queued.priority DESC, queued.received_at
+                ORDER BY queued.priority DESC, queued.received_at, queued.rowid
                 LIMIT 1
                 """.replace("{filters}", filters),
                 (now, *repos, *keys, *(() if pool is None else (pool,))),
             ).fetchone()
             if row is None:
                 return None
+            event = _event_row_from_db_row(row)
+            if (
+                review_group is not None
+                and pool == "work"
+                and event.repo
+                and event.issue_key
+                and event.attempts == 0
+                and event.last_error is None
+            ):
+                group = review_group(event)
+                if group is not None:
+                    event = self._claim_review_group(conn, event, group, review_group, row["priority"], now)
             conn.execute(
                 "UPDATE events SET state='running', attempts=attempts+1, resume_on_start=0, started_at=? "
                 "WHERE delivery_id=?",
-                (now, row["delivery_id"]),
+                (now, event.delivery_id),
             )
-            return EventRow(
-                delivery_id=row["delivery_id"],
-                event_type=row["event_type"],
-                repo=row["repo"],
-                issue_key=row["issue_key"],
-                payload=json.loads(row["payload_json"]),
-                received_at=row["received_at"],
-                state="running",
-                attempts=int(row["attempts"]) + 1,
-                last_error=row["last_error"],
+            return replace(event, state="running", attempts=event.attempts + 1)
+
+    @staticmethod
+    def _claim_review_group(
+        conn: sqlite3.Connection,
+        first: EventRow,
+        group: Hashable,
+        review_group: Callable[[EventRow], Hashable | None],
+        priority: int,
+        now: str,
+    ) -> EventRow:
+        candidates = conn.execute(
+            f"""
+            SELECT delivery_id, event_type, repo, issue_key, payload_json, received_at, state, attempts, last_error
+            FROM events AS queued
+            WHERE issue_key = ? COLLATE NOCASE AND repo = ? COLLATE NOCASE
+              AND pool = 'work' AND state = 'queued' AND attempts = 0 AND last_error IS NULL
+              AND (available_at IS NULL OR available_at <= ?)
+              AND event_type IN ('issue_comment', 'pull_request_review_comment')
+              {_POOL_ORDER_FILTER}
+            ORDER BY received_at DESC, rowid DESC
+            """,
+            (first.issue_key, first.repo, now),
+        )
+        survivor = first if priority else None
+        superseded: list[str] = []
+        for row in candidates:
+            event = first if row["delivery_id"] == first.delivery_id else _event_row_from_db_row(row)
+            if event is not first and review_group(event) != group:
+                continue
+            if survivor is None:
+                survivor = event
+            elif event.delivery_id != survivor.delivery_id:
+                superseded.append(event.delivery_id)
+        assert survivor is not None
+        if superseded:
+            conn.executemany(
+                "UPDATE events SET state='skipped', last_error=?, finished_at=? WHERE delivery_id=?",
+                ((f"{_COALESCED_ERROR} {survivor.delivery_id}", now, delivery) for delivery in superseded),
             )
+        return survivor
 
     def mark_event(self, delivery_id: str, state: EventState, *, error: str | None = None) -> None:
         with self._lock:
@@ -1055,6 +1101,52 @@ class Database:
             attempts=int(row["attempts"]),
             last_error=row["last_error"],
         )
+
+    def list_coalesced_review_events(self, delivery_id: str) -> list[EventRow]:
+        """Load the findings folded into this delivery, oldest first.
+
+        Earlier dispatchers could link successive survivors in a chain. For
+        older unlinked markers, recover only the immediately preceding group.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                WITH RECURSIVE survivor AS (
+                  SELECT rowid, issue_key, repo, received_at FROM events WHERE delivery_id = ?
+                ), siblings(delivery_id) AS (
+                  SELECT ?
+                  UNION
+                  SELECT child.delivery_id
+                  FROM siblings AS parent
+                  CROSS JOIN survivor AS s
+                  JOIN events AS child
+                    ON child.issue_key = s.issue_key COLLATE NOCASE
+                   AND child.repo = s.repo COLLATE NOCASE
+                   AND child.state = 'skipped'
+                   AND child.last_error = ? || ' ' || parent.delivery_id
+                )
+                SELECT e.delivery_id, e.event_type, e.repo, e.issue_key, e.payload_json,
+                       e.received_at, e.state, e.attempts, e.last_error
+                FROM survivor AS s
+                JOIN events AS e ON e.issue_key = s.issue_key COLLATE NOCASE AND e.repo = s.repo COLLATE NOCASE
+                WHERE e.state = 'skipped' AND e.delivery_id <> ? AND (
+                  e.delivery_id IN (SELECT delivery_id FROM siblings)
+                  OR (
+                    e.last_error = ? AND (e.received_at, e.rowid) < (s.received_at, s.rowid)
+                    AND NOT EXISTS (
+                      SELECT 1 FROM events AS mid
+                      WHERE mid.issue_key = s.issue_key COLLATE NOCASE AND mid.repo = s.repo COLLATE NOCASE
+                        AND mid.state <> 'skipped'
+                        AND (mid.received_at, mid.rowid) > (e.received_at, e.rowid)
+                        AND (mid.received_at, mid.rowid) < (s.received_at, s.rowid)
+                    )
+                  )
+                )
+                ORDER BY e.received_at, e.rowid
+                """,
+                (delivery_id, delivery_id, _COALESCED_ERROR, delivery_id, _COALESCED_ERROR),
+            ).fetchall()
+        return [_event_row_from_db_row(row) for row in rows]
 
     def has_authorized_impl_event(self, issue_key: str) -> bool:
         """Return whether a non-skipped event on this issue carried implementation authorization."""
@@ -1473,7 +1565,7 @@ class Database:
                 f"SELECT MAX(priority) FROM events WHERE state = 'queued' AND delivery_id <> ? AND {lane_filter}",
                 (delivery_id, *params),
             ).fetchone()[0]
-            priority = int(row["priority"]) if top is None else max(int(row["priority"]), int(top) + 1)
+            priority = max(int(row["priority"]), 1 if top is None else int(top) + 1)
             conn.execute("UPDATE events SET priority = ? WHERE delivery_id = ?", (priority, delivery_id))
             return priority
 

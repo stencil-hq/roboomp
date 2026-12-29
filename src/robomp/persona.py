@@ -49,7 +49,7 @@ from robomp.sandbox import Workspace
 from robomp.steering import Speaker
 
 if TYPE_CHECKING:
-    from robomp.worker import ReleaseTaskContext
+    from robomp.worker import ReleaseTaskContext, ThreadMessage
 
 _BUNDLED_PACKAGE = "robomp.prompts"
 STANDARD_FRAGMENTS: tuple[str, ...] = (
@@ -985,44 +985,72 @@ def dirty_state_reminder(
     )
 
 
-def _render_thread(messages: tuple, standings: Mapping[str, str] = MappingProxyType({})) -> str:
-    """Render a `tuple[ThreadMessage, ...]` as a markdown block for prompt embed.
+_THREAD_BUDGET_CHARS = 150_000
 
-    Duck-typed: any object with `.kind / .author / .body / .created_at` and
-    optional `.path / .line / .state` works. Kept here (not in worker.py) so
-    persona owns the prompt-shape.
 
-    `standings` labels lowercase logins with whose word they carry.
-    """
+def _thread_block(m: ThreadMessage, standings: Mapping[str, str] = MappingProxyType({})) -> str:
+    author = m.author or "unknown"
+    if standing := standings.get(author.lower()):
+        author += f" ({standing})"
+    if m.kind in ("issue_body", "pr_body"):
+        header = f"### @{author} — {'PR body' if m.kind == 'pr_body' else 'issue body'}"
+    elif m.kind == "review_comment":
+        path = getattr(m, "path", None)
+        line = getattr(m, "line", None)
+        start_line = getattr(m, "start_line", None)
+        anchor = f"`{path}`" if path else "(unknown location)"
+        if isinstance(line, int):
+            anchor += f":L{start_line}-L{line}" if isinstance(start_line, int) and start_line != line else f":L{line}"
+        header = f"### @{author} — review comment on {anchor}"
+    elif m.kind == "review":
+        header = f"### @{author} — review ({getattr(m, 'state', None) or 'COMMENTED'})"
+    else:
+        header = f"### @{author} — comment"
+    if m.created_at:
+        header += f" *({m.created_at})*"
+    return f"{header}\n\n{(m.body or '').rstrip()}".rstrip()
+
+
+def _render_thread(messages: tuple[ThreadMessage, ...], standings: Mapping[str, str] = MappingProxyType({})) -> str:
     if not messages:
         return "(no prior conversation)"
-    parts: list[str] = []
-    for m in messages:
-        kind = getattr(m, "kind", "comment")
-        author = getattr(m, "author", "") or "unknown"
-        if standing := standings.get(author.lower()):
-            author += f" ({standing})"
-        body = getattr(m, "body", "") or ""
-        ts = getattr(m, "created_at", "") or ""
-        if kind in ("issue_body", "pr_body"):
-            header = f"### @{author} — {'PR body' if kind == 'pr_body' else 'issue body'}"
-        elif kind == "review_comment":
-            path = getattr(m, "path", None)
-            line = getattr(m, "line", None)
-            anchor = f"`{path}`" + (f":L{line}" if isinstance(line, int) else "")
-            header = f"### @{author} — review comment on {anchor}"
-        elif kind == "review":
-            state = getattr(m, "state", None) or "COMMENTED"
-            header = f"### @{author} — review ({state})"
-        else:
-            header = f"### @{author} — comment"
-        if ts:
-            header += f" *({ts})*"
-        parts.append(header)
-        parts.append("")
-        parts.append(body.rstrip())
-        parts.append("")
-    return "\n".join(parts).rstrip()
+    blocks = [_thread_block(m, standings) for m in messages]
+    if sum(map(len, blocks)) + 2 * (len(blocks) - 1) <= _THREAD_BUDGET_CHARS:
+        return "\n\n".join(blocks)
+
+    # Keep the newest entry, then unresolved reviews and recent context.
+    content_budget = _THREAD_BUDGET_CHARS - 160
+    newest = len(blocks) - 1
+    if len(blocks[newest]) > content_budget:
+        blocks[newest] = blocks[newest][:content_budget] + "\n\n…newest entry shortened for length…"
+    kept = {newest}
+    remaining = content_budget - len(blocks[newest])
+    for unresolved in (True, False):
+        for i in range(newest - 1, -1, -1):
+            if (
+                messages[i].kind == "review" and getattr(messages[i], "state", None) not in ("APPROVED", "DISMISSED")
+            ) != unresolved:
+                continue
+            size = len(blocks[i]) + 2
+            if size <= remaining:
+                kept.add(i)
+                remaining -= size
+    omitted = len(blocks) - len(kept)
+    parts = [f"…{omitted} earlier entries omitted for length…"] if omitted else []
+    parts.extend(blocks[i] for i in sorted(kept))
+    return "\n\n".join(parts)
+
+
+def _with_review_findings(prompt: str, feedback: tuple[ThreadMessage, ...]) -> str:
+    if not feedback:
+        return prompt
+    findings = "\n\n".join(_thread_block(message) for message in feedback)
+    return (
+        f"{prompt.rstrip()}\n\n## Additional findings in this review batch\n\n"
+        "MUST address all unresolved findings together in one follow-up. "
+        "NEVER repeat a reply or change for a finding already resolved.\n\n"
+        f"{findings}"
+    )
 
 
 def kickoff_directive(
@@ -1116,10 +1144,11 @@ def directive(
     directive: Any,
     pr_status: str,
     pr_number: int | None = None,
+    coalesced_feedback: tuple[ThreadMessage, ...] = (),
     profile: RepoProfile | None = None,
 ) -> str:
     """Follow-up flavor for a comment that is a maintainer directive."""
-    return _prompt(
+    prompt = _prompt(
         "directive.md",
         {
             "repo": repo,
@@ -1136,6 +1165,7 @@ def directive(
         default_branch=_repo_default_branch(repo),
         issue_number=issue.number,
     )
+    return _with_review_findings(prompt, coalesced_feedback)
 
 
 def followup_review(
@@ -1148,9 +1178,11 @@ def followup_review(
     comment_path: str,
     comment_line_range: str,
     speaker: Speaker = Speaker(),
+    thread: tuple[ThreadMessage, ...] = (),
+    coalesced_feedback: tuple[ThreadMessage, ...] = (),
     profile: RepoProfile | None = None,
 ) -> str:
-    return _prompt(
+    prompt = _prompt(
         "followup_review.md",
         {
             "repo": repo,
@@ -1163,10 +1195,12 @@ def followup_review(
                 "line_range": comment_line_range,
             },
             "speaker": speaker,
+            "thread": _render_thread(thread) if thread else "",
         },
         profile=profile,
         default_branch=_repo_default_branch(repo),
     )
+    return _with_review_findings(prompt, coalesced_feedback)
 
 
 def unable_to_reproduce_comment(*, diagnosis: str, info_needed: str, profile: RepoProfile | None = None) -> str:

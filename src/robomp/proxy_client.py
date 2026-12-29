@@ -813,6 +813,7 @@ def _review_comment_from(data: Any) -> ReviewCommentInfo:
     if not isinstance(data, dict):
         raise GitHubError(500, "proxy returned malformed review_comment payload")
     line = data.get("line")
+    start_line = data.get("start_line")
     return ReviewCommentInfo(
         id=int(data.get("id") or 0),
         author=str(data.get("author") or ""),
@@ -820,6 +821,7 @@ def _review_comment_from(data: Any) -> ReviewCommentInfo:
         path=str(data.get("path") or ""),
         line=line if isinstance(line, int) else None,
         created_at=str(data.get("created_at") or ""),
+        start_line=start_line if isinstance(start_line, int) else None,
     )
 
 

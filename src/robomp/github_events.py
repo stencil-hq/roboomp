@@ -74,6 +74,48 @@ def _login_matches_bot(login: str | None, bot_login: str) -> bool:
     return bool(normalized_login) and normalized_login == _normalize_bot_login(bot_login)
 
 
+def review_comment_pr_number(event_type: str, payload: Mapping[str, Any]) -> int | None:
+    """Return the PR number of a conversation or inline comment creation."""
+    if payload.get("action") != "created":
+        return None
+    if event_type == "issue_comment":
+        pr = payload.get("issue")
+        if not isinstance(pr, Mapping) or "pull_request" not in pr:
+            return None
+    elif event_type == "pull_request_review_comment" and "review" not in payload:
+        pr = payload.get("pull_request")
+    else:
+        return None
+    number = pr.get("number") if isinstance(pr, Mapping) else None
+    return number if isinstance(number, int) and number > 0 else None
+
+
+def _reviewer_bot_login(login: str | None, reviewer_bots: frozenset[str]) -> str | None:
+    raw = login.lower() if login else ""
+    normalized = raw.removesuffix("[bot]")
+    if normalized in reviewer_bots:
+        return normalized
+    return raw if raw in reviewer_bots else None
+
+
+def reviewer_directive_author(payload: Mapping[str, Any], reviewer_bots: frozenset[str]) -> str | None:
+    """Return the configured reviewer behind an admitted, actionable directive."""
+    directive = payload.get("_robomp_directive")
+    comment = payload.get("comment")
+    if not isinstance(directive, Mapping) or not isinstance(comment, Mapping) or directive.get("authorizes_impl"):
+        return None
+    body = directive.get("body")
+    if not isinstance(body, str) or not body.strip():
+        return None
+    user = comment.get("user")
+    if not isinstance(user, Mapping):
+        return None
+    login = str(user.get("login") or "")
+    if not _login_matches_bot(login, directive.get("author")):
+        return None
+    return _reviewer_bot_login(login, reviewer_bots)
+
+
 def _login_matches_personal_repo_owner(
     login: str | None,
     repository: Mapping[str, Any] | None,
@@ -326,24 +368,14 @@ def route(
                 return resolved
         return issue_key(repo, pr_number)  # type: ignore[arg-type]
 
-    def _reviewer_bot_login(user: Mapping[str, Any] | None) -> str | None:
-        """Return the normalized login if this user is a configured reviewer bot."""
-        if not isinstance(user, Mapping):
-            return None
-        raw_login = str(user.get("login") or "").lower()
-        if not raw_login:
-            return None
-        login = raw_login.removesuffix("[bot]")
-        if login in reviewer_bots:
-            return login
-        return raw_login if raw_login in reviewer_bots else None
+    def _reviewer_login(user: Mapping[str, Any] | None) -> str | None:
+        return _reviewer_bot_login(str(user.get("login") or ""), reviewer_bots) if isinstance(user, Mapping) else None
 
-    def _directive_kwargs(comment: Mapping[str, Any] | None, login: str | None, assoc: str | None) -> dict[str, Any]:
+    def _directive_kwargs(
+        comment: Mapping[str, Any], login: str | None, assoc: str | None, rb_login: str | None
+    ) -> dict[str, Any]:
         """Decide whether this comment is a directive (reviewer-bot OR maintainer-mention)."""
-        if not isinstance(comment, Mapping):
-            return {}
         body = str(comment.get("body") or "")
-        rb_login = _reviewer_bot_login(comment.get("user"))
         if rb_login is not None:
             # Reviewer bots like chatgpt-codex-connector speak authoritatively
             # already — no `@bot` mention required; pass the full body through.
@@ -393,7 +425,7 @@ def route(
 
     if event_type == "issue_comment" and action == "created":
         comment = payload.get("comment") or {}
-        rb_login = _reviewer_bot_login(comment.get("user"))
+        rb_login = _reviewer_login(comment.get("user"))
         if rb_login is None and _is_bot_account(comment.get("user"), bot_login):
             return RouteDecision("skip", None, repo, None, "bot/self comment")
         issue = payload.get("issue") or {}
@@ -419,7 +451,7 @@ def route(
                     f"issue_comment.created on PR #{number}",
                     submitter=login,
                     association=assoc,
-                    **_directive_kwargs(comment, login, assoc),
+                    **_directive_kwargs(comment, login, assoc, rb_login),
                 )
             return RouteDecision("skip", None, repo, issue_key(repo, number), "incoming PR comments ignored")
         key = issue_key(repo, number)
@@ -433,7 +465,7 @@ def route(
             "issue_comment.created",
             submitter=login,
             association=assoc,
-            **_directive_kwargs(comment, login, assoc),
+            **_directive_kwargs(comment, login, assoc, rb_login),
         )
 
     if event_type == "pull_request" and (
@@ -453,7 +485,7 @@ def route(
 
     if event_type == "pull_request_review_comment" and action == "created":
         comment = payload.get("comment") or {}
-        rb_login = _reviewer_bot_login(comment.get("user"))
+        rb_login = _reviewer_login(comment.get("user"))
         if rb_login is None and _is_bot_account(comment.get("user"), bot_login):
             return RouteDecision("skip", None, repo, None, "bot/self review comment")
         pr = payload.get("pull_request") or {}
@@ -474,7 +506,7 @@ def route(
             "pull_request_review_comment.created",
             submitter=login,
             association=assoc,
-            **_directive_kwargs(comment, login, assoc),
+            **_directive_kwargs(comment, login, assoc, rb_login),
         )
 
     if event_type == "pull_request" and action == "closed":
@@ -524,6 +556,8 @@ __all__ = [
     "is_maintainer",
     "is_implementation_authorizer",
     "rate_limit_cap",
+    "review_comment_pr_number",
+    "reviewer_directive_author",
     "route",
     "verify_signature",
 ]

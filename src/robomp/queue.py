@@ -19,6 +19,7 @@ from robomp.config import Settings
 from robomp.db import Database, EventRow
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import ReactionSubject
+from robomp.github_events import review_comment_pr_number, reviewer_directive_author
 from robomp.provision import trim_slot_caches
 from robomp.sandbox import GitTransport, SandboxManager, _reap_slot, _slot_permissions_active
 from robomp.slot_pool import SlotPool
@@ -273,6 +274,14 @@ class WorkerPool:
         except Exception:
             log.exception("dispatch loop crashed")
 
+    def _review_group(self, row: EventRow) -> int | None:
+        number = review_comment_pr_number(row.event_type, row.payload)
+        if number is None or not row.repo:
+            return None
+        return (
+            number if reviewer_directive_author(row.payload, self.settings.reviewer_bots_for_repo(row.repo)) else None
+        )
+
     async def _claim_next_unique(self) -> EventRow | None:
         """Claim the next event whose issue isn't already inflight.
 
@@ -299,7 +308,11 @@ class WorkerPool:
             if len(self._work) >= self.settings.max_concurrency:
                 return None
             row = await asyncio.to_thread(
-                self.db.claim_next_event, exclude_repos=self._full_lane_repos(), exclude_keys=busy, pool="work"
+                self.db.claim_next_event,
+                exclude_repos=self._full_lane_repos(),
+                exclude_keys=busy,
+                pool="work",
+                review_group=self._review_group,
             )
             if row is None:
                 return None

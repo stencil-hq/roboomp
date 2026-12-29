@@ -105,6 +105,46 @@ def test_render_thread_orders_kinds_with_appropriate_headers() -> None:
     assert "two issues" in out
 
 
+def test_review_feedback_retains_all_findings_with_an_operator_prompt_override(tmp_path: Path) -> None:
+    _write(tmp_path / "followup_review.md", "Review {{comment.body}} on {{default_branch}}.\n")
+    _write(tmp_path / "followup_review.append.md", "Check the changed file.\n")
+    profile = RepoProfile(prompts_dirs=(tmp_path,))
+    huge_review = ThreadMessage(
+        "review_comment", "reviewer", "new finding " + "x" * 50_000 + " final detail", "", "src/file.py", 41
+    )
+    feedback = (ThreadMessage("comment", "reviewer", "old finding", ""), huge_review)
+
+    prompt = persona.followup_review(
+        repo=_Repo(),
+        workspace=_Workspace(),
+        pr_number=99,
+        comment_author="reviewer",
+        comment_body="current finding",
+        comment_path="src/sample.py",
+        comment_line_range=":L7",
+        coalesced_feedback=feedback,
+        profile=profile,
+    )
+
+    assert prompt.startswith("Review current finding on main.")
+    assert "Check the changed file." in prompt
+    assert "new finding" in prompt and "`src/file.py`:L41" in prompt
+    assert "old finding" in prompt and "final detail" in prompt
+
+
+def test_long_thread_keeps_unresolved_review_with_recent_context() -> None:
+    thread = (
+        ThreadMessage("review", "reviewer", "Unresolved review " + "x" * 90_000, "", state="CHANGES_REQUESTED"),
+        ThreadMessage("review", "someone", "Dismissed review " + "x" * 90_000, "", state="DISMISSED"),
+        ThreadMessage("comment", "another", "Most recent follow-up", ""),
+    )
+    rendered = persona._render_thread(thread)
+    assert len(rendered) <= 150_000
+    assert "Unresolved review" in rendered
+    assert "Most recent follow-up" in rendered
+    assert "Dismissed review" not in rendered
+
+
 def test_directive_prompt_embeds_thread_and_directive_body() -> None:
     thread = (
         ThreadMessage(kind="comment", author="alice", body="follow up please", created_at="2026-05-01T10:00:00Z"),

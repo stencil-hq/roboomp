@@ -266,6 +266,7 @@ class ReviewCommentInfo:
     path: str
     line: int | None
     created_at: str
+    start_line: int | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -806,17 +807,19 @@ class GitHubClient:
         for item in data or []:
             user = item.get("user") or {}
             line = item.get("line")
+            start_line = item.get("start_line")
             if not isinstance(line, int):
-                orig = item.get("original_line")
-                line = orig if isinstance(orig, int) else None
+                line = item.get("original_line")
+                start_line = item.get("original_start_line")
             out.append(
                 ReviewCommentInfo(
                     id=int(item.get("id") or 0),
                     author=str(user.get("login") or ""),
                     body=str(item.get("body") or ""),
                     path=str(item.get("path") or ""),
-                    line=line,
+                    line=line if isinstance(line, int) else None,
                     created_at=str(item.get("created_at") or ""),
+                    start_line=start_line if isinstance(start_line, int) else None,
                 )
             )
         return out

@@ -119,6 +119,8 @@ class ThreadMessage:
     path: str | None = None  # review_comment only
     line: int | None = None  # review_comment only
     state: str | None = None  # review only (APPROVED / CHANGES_REQUESTED / COMMENTED)
+    comment_id: int | None = None
+    start_line: int | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -525,6 +527,7 @@ def _build_prompt(
     pr: PullRequestInfo | None = None,
     directive: DirectiveInfo | None = None,
     thread: tuple[ThreadMessage, ...] = (),
+    coalesced_feedback: tuple[ThreadMessage, ...] = (),
     resuming: bool = False,
     repo_notes: str = "",
 ) -> str:
@@ -590,6 +593,7 @@ def _build_prompt(
                 directive=directive,
                 pr_status=pr_status,
                 pr_number=pr_number,
+                coalesced_feedback=coalesced_feedback,
                 profile=profile,
             )
         return persona.followup_comment(
@@ -626,6 +630,8 @@ def _build_prompt(
             comment_path=path,
             comment_line_range=line_range,
             speaker=inputs.speaker,
+            thread=thread,
+            coalesced_feedback=coalesced_feedback,
             profile=profile,
         )
     raise ValueError(f"unknown task kind: {task_kind!r}")
@@ -1004,6 +1010,7 @@ async def run_task(
     pr: PullRequestInfo | None = None,
     directive: DirectiveInfo | None = None,
     thread: tuple[ThreadMessage, ...] = (),
+    coalesced_feedback: tuple[ThreadMessage, ...] = (),
 ) -> str | None:
     """Async wrapper that runs the synchronous RPC driver on a worker thread."""
     review_mode = _is_pr_head_checkout(task_kind, inputs.workspace)
@@ -1074,6 +1081,7 @@ async def run_task(
         pr=pr,
         directive=directive,
         thread=thread,
+        coalesced_feedback=coalesced_feedback,
         resuming=resuming,
         repo_notes=repo_notes_md,
     )

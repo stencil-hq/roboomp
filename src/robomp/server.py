@@ -351,13 +351,18 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
         # accepted delivery while checking the rolling window against the tier cap.
         submitter = decision.submitter
         if submitter:
-            cap = github_events.rate_limit_cap(
-                submitter,
-                decision.association,
-                unlimited=cfg.rate_limit_unlimited | cfg.maintainer_logins,
-                default=cfg.rate_limit_default,
-                contributor=cfg.rate_limit_contributor,
-            )
+            cap = None
+            if (
+                not decision.directive
+                or github_events.reviewer_directive_author(payload, cfg.reviewer_bots_for_repo(repo_full)) is None
+            ):
+                cap = github_events.rate_limit_cap(
+                    submitter,
+                    decision.association,
+                    unlimited=cfg.rate_limit_unlimited | cfg.maintainer_logins,
+                    default=cfg.rate_limit_default,
+                    contributor=cfg.rate_limit_contributor,
+                )
             since = iso_seconds_ago(cfg.rate_limit_window_seconds)
             steered: str | None = None
             requests: int | None = None

@@ -7,9 +7,9 @@ from types import SimpleNamespace
 import pytest
 
 from robomp import tasks
-from robomp.github_client import IssueInfo, RepoInfo
+from robomp.github_client import CommentInfo, IssueInfo, RepoInfo
 from robomp.tasks import _attach_thread, _directive_from_payload
-from robomp.worker import DirectiveInfo
+from robomp.worker import DirectiveInfo, TaskInputs
 
 
 def test_directive_from_payload_parses_pragmas() -> None:
@@ -202,47 +202,49 @@ async def test_handle_pr_conversation_preserves_authorizes_impl_to_run_task(
 
         async def get_issue(self, repo: str, number: int) -> IssueInfo:
             assert repo == "octo/widget"
-            assert number == 42
+            assert number in (7, 42)
             return IssueInfo(
                 repo=repo,
                 number=number,
                 title="proposal",
-                body="issue body",
+                body="PR context" if number == 7 else "issue body",
                 state="open",
                 author="alice",
                 labels=("proposal",),
-                is_pull_request=False,
+                is_pull_request=number == 7,
             )
 
-    async def fake_attach_thread(
-        _github: object,
-        directive: DirectiveInfo | None,
-        repo: str,
-        number: int,
-        *,
-        is_pr: bool,
-    ) -> DirectiveInfo | None:
-        assert directive is not None
-        assert repo == "octo/widget"
-        assert number == 7
-        assert is_pr is True
-        captured["attached_authorizes_impl"] = directive.authorizes_impl
-        return directive
+        async def list_comments(self, repo: str, number: int) -> list[CommentInfo]:
+            assert (repo, number) == ("octo/widget", 7)
+            return [
+                CommentInfo(id=10, author="alice", body="Prior decision", created_at="2026-01-01T00:00:00Z"),
+                CommentInfo(
+                    id=99,
+                    author="owner",
+                    body=f"@{settings.bot_login} /thinking high\nShip the revised proposal.",
+                    created_at="2026-01-02T00:00:00Z",
+                ),
+            ]
+
+        async def list_review_comments(self, repo: str, number: int) -> list:
+            assert (repo, number) == ("octo/widget", 7)
+            return []
+
+        async def list_pr_reviews(self, repo: str, number: int) -> list:
+            assert (repo, number) == ("octo/widget", 7)
+            return []
 
     async def fake_run_task(
         *,
         task_kind: str,
-        inputs: object,
+        inputs: TaskInputs,
         pr_number: int | None = None,
         directive: DirectiveInfo | None = None,
         **_kwargs: object,
     ) -> None:
-        del inputs
-        captured["task_kind"] = task_kind
-        captured["pr_number"] = pr_number
-        captured["run_task_authorizes_impl"] = directive.authorizes_impl if directive is not None else None
+        assert inputs.issue is not None
+        captured.update(task_kind=task_kind, issue_number=inputs.issue.number, pr_number=pr_number, directive=directive)
 
-    monkeypatch.setattr(tasks, "_attach_thread", fake_attach_thread)
     monkeypatch.setattr(tasks, "run_task", fake_run_task)
 
     payload = _payload_with_directive(issue_number=7)
@@ -259,9 +261,14 @@ async def test_handle_pr_conversation_preserves_authorizes_impl_to_run_task(
         delivery_id="d-pr-comment",
     )
 
-    assert captured == {
-        "attached_authorizes_impl": True,
-        "task_kind": "handle_comment",
-        "pr_number": 7,
-        "run_task_authorizes_impl": True,
-    }
+    directive = captured.pop("directive")
+    assert captured == {"task_kind": "handle_comment", "issue_number": 42, "pr_number": 7}
+    assert isinstance(directive, DirectiveInfo)
+    assert directive.author == "owner"
+    assert directive.authorizes_impl is True
+    assert directive.body == "Ship the revised proposal."
+    assert directive.pragmas == (("thinking", "high"),)
+    assert [(message.kind, message.body) for message in directive.thread] == [
+        ("pr_body", "PR context"),
+        ("comment", "Prior decision"),
+    ]

@@ -362,6 +362,7 @@ def round_trip_app(proxy_settings: Settings):
                         "body": "nit",
                         "path": "a.py",
                         "line": 5,
+                        "start_line": 3,
                         "created_at": "2026-01-01T00:00:00Z",
                     }
                 ],
@@ -484,7 +485,7 @@ async def test_round_trip_all_endpoints(round_trip_app) -> None:
 
     rcs = await client.list_review_comments("octo/widget", 2)
     assert len(rcs) == 1 and isinstance(rcs[0], ReviewCommentInfo)
-    assert rcs[0].line == 5
+    assert (rcs[0].start_line, rcs[0].line) == (3, 5)
 
     prs = await client.list_pr_reviews("octo/widget", 2)
     assert len(prs) == 1 and isinstance(prs[0], PullRequestReviewInfo)

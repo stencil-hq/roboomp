@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from typing import Any, TypeVar
 
 import httpx
@@ -24,7 +25,13 @@ from robomp.github_client import (
     RepoInfo,
     parse_issue_payload,
 )
-from robomp.github_events import RouteDecision
+from robomp.github_events import (
+    RouteDecision,
+    extract_mention,
+    review_comment_pr_number,
+    reviewer_directive_author,
+)
+from robomp.pragmas import parse_pragmas
 from robomp.repo_build import resolve_repo_build
 from robomp.sandbox import GitTransport, SandboxManager, Workspace, _slot_subprocess_kwargs
 from robomp.steering import Speaker
@@ -202,7 +209,7 @@ async def _fetch_thread(
                     created_at="",  # not exposed by IssueInfo
                 )
             )
-    except GitHubError as exc:
+    except (GitHubError, httpx.HTTPError) as exc:
         log.warning("thread body fetch failed", extra={"repo": repo, "n": number, "err": str(exc)})
 
     # 2. Conversation comments (issue OR PR conversation).
@@ -214,9 +221,10 @@ async def _fetch_thread(
                     author=c.author,
                     body=c.body,
                     created_at=c.created_at,
+                    comment_id=c.id,
                 )
             )
-    except GitHubError as exc:
+    except (GitHubError, httpx.HTTPError) as exc:
         log.warning("thread comments fetch failed", extra={"err": str(exc)})
 
     if is_pr:
@@ -231,9 +239,11 @@ async def _fetch_thread(
                         created_at=r.created_at,
                         path=r.path,
                         line=r.line,
+                        comment_id=r.id,
+                        start_line=r.start_line,
                     )
                 )
-        except GitHubError as exc:
+        except (GitHubError, httpx.HTTPError) as exc:
             log.warning("thread review-comments fetch failed", extra={"err": str(exc)})
         # 4. Top-level reviews (summaries).
         try:
@@ -245,15 +255,120 @@ async def _fetch_thread(
                         body=rv.body,
                         created_at=rv.submitted_at,
                         state=rv.state,
+                        comment_id=rv.id,
                     )
                 )
-        except GitHubError as exc:
+        except (GitHubError, httpx.HTTPError) as exc:
             log.warning("thread reviews fetch failed", extra={"err": str(exc)})
 
     # ISO 8601 strings sort chronologically. Body has no timestamp so it
     # sorts first (empty string < any "2026-…" string).
     messages.sort(key=lambda m: m.created_at or "")
     return tuple(messages)
+
+
+async def _pr_thread(
+    github: GitHubBackend, repo: str, number: int, *, comment_kind: str, comment: CommentInfo
+) -> tuple[tuple[ThreadMessage, ...], ThreadMessage | None]:
+    thread = await _fetch_thread(github, repo, number, is_pr=True)
+    if comment.id:
+        for index, message in enumerate(thread):
+            if (message.kind, message.comment_id) == (comment_kind, comment.id):
+                return thread[:index] + thread[index + 1 :], _current_comment(comment.author, message)
+    return thread, None
+
+
+def _current_comment(author: str, message: ThreadMessage) -> ThreadMessage | None:
+    if message.author and author and message.author.casefold() != author.casefold():
+        return None
+    return message if message.body.strip() else None
+
+
+def _review_message(comment: CommentInfo, payload: Mapping[str, Any]) -> ThreadMessage:
+    anchor = payload.get("comment") or {}
+    line, start_line = anchor.get("line"), anchor.get("start_line")
+    if line is None:
+        line, start_line = anchor.get("original_line"), anchor.get("original_start_line")
+    return ThreadMessage(
+        kind="review_comment",
+        author=comment.author,
+        body=comment.body,
+        created_at=comment.created_at,
+        comment_id=comment.id,
+        path=anchor.get("path"),
+        line=line,
+        start_line=start_line,
+    )
+
+
+def _refresh_review_message(stored: ThreadMessage, live: ThreadMessage) -> ThreadMessage:
+    path = live.path or stored.path
+    line = live.line if live.line is not None else stored.line
+    start_line = stored.start_line if (path, line) == (stored.path, stored.line) else None
+    return replace(stored, body=live.body, path=path, line=line, start_line=live.start_line or start_line)
+
+
+def _refresh_pr_comment(
+    comment: CommentInfo,
+    directive: DirectiveInfo | None,
+    live: ThreadMessage | None,
+    *,
+    settings: Settings,
+    repo: str,
+    payload: Mapping[str, Any],
+) -> tuple[CommentInfo, DirectiveInfo | None]:
+    if live is None:
+        return comment, directive
+    if directive is not None:
+        # Route only once, at admission. A later edit cannot turn an ordinary
+        # comment into a directive or change the original authority decision.
+        reviewer = reviewer_directive_author(payload, settings.reviewer_bots_for_repo(repo))
+        content = live.body if reviewer is not None else extract_mention(live.body, settings.bot_login)
+        if content is None:
+            return comment, directive
+        body, pragmas = parse_pragmas(content)
+        if not body.strip():
+            return comment, directive
+        directive = replace(directive, body=body, pragmas=pragmas)
+    return replace(comment, body=live.body, created_at=live.created_at or comment.created_at), directive
+
+
+def _coalesced_feedback(
+    db: Database,
+    delivery_id: str,
+    pr_number: int,
+    thread: tuple[ThreadMessage, ...],
+    *,
+    trigger: tuple[str, int],
+) -> tuple[tuple[ThreadMessage, ...], tuple[ThreadMessage, ...]]:
+    siblings = db.list_coalesced_review_events(delivery_id)
+    if not siblings:
+        return thread, ()
+    # Conversation and inline comment IDs occupy separate namespaces.
+    live = {(message.kind, message.comment_id): message for message in thread if message.comment_id}
+    matched = set()
+    findings: dict[tuple[str, int | str], ThreadMessage] = {}
+    for event in siblings:
+        if review_comment_pr_number(event.event_type, event.payload) != pr_number:
+            continue
+        details = _comment_from_payload(event.payload)
+        if not details.body and (directive := _directive_from_payload(event.payload)) is not None:
+            details = replace(details, body=directive.body)
+        if event.event_type == "issue_comment":
+            stored = ThreadMessage("comment", details.author, details.body, details.created_at, comment_id=details.id)
+        else:
+            stored = _review_message(details, event.payload)
+        key = (stored.kind, details.id)
+        if details.id and key == trigger:
+            continue
+        if (message := live.get(key)) is not None:
+            matched.add(key)
+            if (current := _current_comment(stored.author, message)) is not None:
+                stored = _refresh_review_message(stored, current)
+        findings[(stored.kind, details.id or event.delivery_id)] = stored
+    if matched:
+        thread = tuple(message for message in thread if (message.kind, message.comment_id) not in matched)
+    return thread, tuple(findings.values())
 
 
 async def _attach_thread(
@@ -1017,15 +1132,18 @@ async def handle_review(
             session_dir=str(workspace.session_dir),
             pr_number=pr_number,
         )
-    comment = payload.get("comment") or {}
-    user = comment.get("user") or {}
+    comment = _comment_from_payload(payload)
+    thread, live = await _pr_thread(github, repo_full, pr_number, comment_kind="review_comment", comment=comment)
+    review = _review_message(comment, payload)
+    if live is not None:
+        review = _refresh_review_message(review, live)
+    thread, feedback = _coalesced_feedback(db, delivery_id, pr_number, thread, trigger=("review_comment", comment.id))
     review_payload = {
-        "author": str(user.get("login") or ""),
-        "body": str(comment.get("body") or ""),
-        "path": str(comment.get("path") or ""),
-        "line": comment.get("line"),
-        "start_line": comment.get("start_line"),
-        "original_line": comment.get("original_line"),
+        "author": review.author,
+        "body": review.body,
+        "path": review.path,
+        "line": review.line,
+        "start_line": review.start_line,
     }
     inputs = TaskInputs(
         settings=settings,
@@ -1046,6 +1164,8 @@ async def handle_review(
         inputs=inputs,
         pr_number=pr_number,
         review_payload=review_payload,
+        thread=thread,
+        coalesced_feedback=feedback,
     )
 
 
@@ -1197,11 +1317,14 @@ async def handle_pr_conversation(
         artifact_cache=sandbox.artifact_cache,
         speaker=_speaker_from_payload(payload),
     )
-    thread: tuple[ThreadMessage, ...] = ()
-    if directive is None:
-        thread = await _fetch_thread(github, repo_full, pr_number, is_pr=True)
-    else:
-        directive = await _attach_thread(github, directive, repo_full, pr_number, is_pr=True)
+    thread, live = await _pr_thread(github, repo_full, pr_number, comment_kind="comment", comment=comment)
+    comment, directive = _refresh_pr_comment(
+        comment, directive, live, settings=settings, repo=repo_full, payload=payload
+    )
+    feedback: tuple[ThreadMessage, ...] = ()
+    if directive is not None:
+        thread, feedback = _coalesced_feedback(db, delivery_id, pr_number, thread, trigger=("comment", comment.id))
+        directive = replace(directive, thread=thread)
     await run_task(
         task_kind="handle_comment",
         inputs=inputs,
@@ -1209,6 +1332,7 @@ async def handle_pr_conversation(
         pr_number=pr_number,
         directive=directive,
         thread=thread,
+        coalesced_feedback=feedback,
     )
 
 

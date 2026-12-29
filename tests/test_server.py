@@ -770,6 +770,99 @@ def test_webhook_maintainer_bypasses_rate_limit(
     }
 
 
+@pytest.mark.parametrize(
+    ("configured", "reviewer", "directive_author"),
+    [("@Review-Gate[BoT]", "Review-Gate[bot]", "review-gate[bot]"), ("@Review-Gate", "review-gate", "review-gate")],
+)
+def test_webhook_reviewer_cap_follows_effective_repo_policy(
+    configured: str,
+    reviewer: str,
+    directive_author: str,
+    env: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ROBOMP_RATE_LIMIT_DEFAULT", "1")
+    reset_settings_cache()
+    config_path = tmp_path / "robomp.toml"
+    config_path.write_text(
+        f"""
+[bot]
+reviewer_bots = ["@Default-Gate[bot]", "@Profile-Probe", "@Disabled-Probe"]
+
+[profiles.reviewed]
+reviewer_bots = ["{configured}"]
+
+[repos."example/reviewed"]
+profile = "reviewed"
+
+[repos."example/no-reviewer"]
+reviewer_bots = []
+
+[repos."example/inherited"]
+""",
+        encoding="utf-8",
+    )
+    cfg = load_settings(config_path)
+    cfg.ensure_paths()
+
+    with TestClient(_create_app(cfg)) as client:
+        for repo, login, directive, accepted in (
+            ("example/reviewed", reviewer, directive_author, 3),
+            ("example/inherited", "Default-Gate[bot]", "default-gate[bot]", 3),
+            ("example/reviewed", "profile-probe", None, 1),
+            ("example/no-reviewer", "disabled-probe", None, 1),
+        ):
+            for i in range(3):
+                delivery = f"{repo}:{login}:{i}"
+                payload = {
+                    "action": "created",
+                    "issue": {
+                        "number": 12,
+                        **({"pull_request": {}, "user": {"login": cfg.bot_login}} if directive else {}),
+                    },
+                    "comment": {"id": 100 + i, "user": {"login": login}, "body": f"Finding {i}"},
+                    "repository": {"full_name": repo},
+                }
+                raw = json.dumps(payload).encode()
+                response = client.post(
+                    "/webhook/github",
+                    content=raw,
+                    headers=_signed_headers("test-webhook-secret", raw, event="issue_comment", delivery=delivery),
+                )
+                assert response.status_code == 202
+                event = get_database(cfg.sqlite_path).get_event(delivery)
+                assert event is not None
+                if i < accepted:
+                    assert event.state == "queued"
+                    if directive:
+                        assert event.payload["_robomp_directive"]["author"] == directive
+                        assert event.payload["_robomp_speaker"]["role"] == "reviewer"
+                    else:
+                        assert "_robomp_directive" not in event.payload
+                else:
+                    assert response.json()["reason"] == "rate_limited"
+                    assert event.last_error.startswith("rate limit:")
+
+        # A human login with the same stem as an explicitly suffixed app is
+        # still a stranger on the bot's PR.
+        raw = json.dumps(
+            {
+                "action": "created",
+                "issue": {"number": 12, "pull_request": {}, "user": {"login": cfg.bot_login}},
+                "comment": {"id": 200, "user": {"login": "default-gate"}, "body": "Make this change"},
+                "repository": {"full_name": "example/inherited"},
+            }
+        ).encode()
+        response = client.post(
+            "/webhook/github",
+            content=raw,
+            headers=_signed_headers("test-webhook-secret", raw, event="issue_comment", delivery="untrusted"),
+        )
+        assert response.json()["state"] == "skipped"
+        assert "neither a maintainer nor the author" in get_database(cfg.sqlite_path).get_event("untrusted").last_error
+
+
 # -------- handler-level: bootstrap + reopen ----------------------------
 
 
@@ -902,7 +995,15 @@ async def test_handle_pr_conversation_unmapped_bot_pr_uses_pr_branch(
     async def _list_comments(self, repo_full: str, number: int):
         assert repo_full == "octo/widget"
         assert number == 900
-        return [CommentInfo(id=77, author="can1357", body="prior PR context", created_at="2026-05-14T00:00:00Z")]
+        return [
+            CommentInfo(id=77, author="reviewer", body="prior PR context", created_at="2026-05-14T00:00:00Z"),
+            CommentInfo(
+                id=10,
+                author="reviewer",
+                body=f"@{settings.bot_login} /thinking high\nPlease fix the updated report.",
+                created_at="2026-05-15T00:00:00Z",
+            ),
+        ]
 
     async def _list_review_comments(self, repo_full: str, number: int):
         assert repo_full == "octo/widget"
@@ -924,7 +1025,12 @@ async def test_handle_pr_conversation_unmapped_bot_pr_uses_pr_branch(
     payload = {
         "action": "created",
         "issue": {"number": 900, "pull_request": {"url": "https://api.github.com/repos/octo/widget/pulls/900"}},
-        "comment": {"user": {"login": "can1357"}, "body": "please fix", "id": 10, "created_at": "2026-05-15T00:00:00Z"},
+        "comment": {
+            "user": {"login": "reviewer"},
+            "body": "please fix",
+            "id": 10,
+            "created_at": "2026-05-15T00:00:00Z",
+        },
         "repository": {"full_name": "octo/widget"},
     }
     await tasks.handle_pr_conversation(
@@ -942,9 +1048,11 @@ async def test_handle_pr_conversation_unmapped_bot_pr_uses_pr_branch(
     assert call["task_kind"] == "handle_comment"
     assert call["pr_number"] == 900
     assert call["inputs"].issue.is_pull_request is True
+    assert call["comment"].body.endswith("Please fix the updated report.")
+    assert call["directive"] is None
     assert [(m.kind, m.author, m.body) for m in call["thread"]] == [
         ("pr_body", settings.bot_login, "PR body"),
-        ("comment", "can1357", "prior PR context"),
+        ("comment", "reviewer", "prior PR context"),
     ]
     assert sandbox.ensure_calls[0]["number"] == 900
     assert sandbox.ensure_calls[0]["existing_branch"] == "farm/abc12345/fix-flaky-parser"

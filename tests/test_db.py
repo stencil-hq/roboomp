@@ -31,6 +31,35 @@ def test_record_event_dedupes_by_delivery(db: Database) -> None:
     )
 
 
+def test_coalesced_review_ledger_survives_restart_without_leaking_to_later_runs(db: Database) -> None:
+    marker = "coalesced: superseded by newer review event"
+    for delivery, target in (("legacy", ""), ("first", "middle"), ("middle", "survivor"), ("survivor", None)):
+        db.record_event(
+            delivery_id=delivery,
+            event_type="pull_request_review_comment",
+            repo="octo/widget",
+            issue_key="octo/widget#7",
+            payload={"comment": {"body": delivery}},
+            state="skipped" if target is not None else "done",
+            last_error=(f"{marker} {target}" if target else marker) if target is not None else None,
+        )
+    db.record_event(
+        delivery_id="new-run",
+        event_type="issue_comment",
+        repo="octo/widget",
+        issue_key="octo/widget#7",
+        payload={},
+    )
+
+    with closing(Database(db.path)) as reopened:
+        assert [row.payload["comment"]["body"] for row in reopened.list_coalesced_review_events("survivor")] == [
+            "legacy",
+            "first",
+            "middle",
+        ]
+        assert reopened.list_coalesced_review_events("new-run") == []
+
+
 def test_claim_next_event_singleton_under_contention(db: Database) -> None:
     for i in range(5):
         db.record_event(
