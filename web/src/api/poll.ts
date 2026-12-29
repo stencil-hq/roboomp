@@ -4,7 +4,7 @@
 // streak raises one toast, later ones update nothing until recovery.
 
 import { type Accessor, batch, createEffect, createSignal, on, onCleanup } from "solid-js";
-import { toast } from "../ui";
+import { notify } from "./notify";
 import { ApiError } from "./client";
 import { healthSource } from "./health";
 
@@ -85,14 +85,14 @@ export function createPoll<T>(fn: (signal: AbortSignal) => Promise<T>, ms: numbe
         setError(err);
         setLoading(false);
       });
-      if (!health) return schedule();
+      // A 404 is the server's answer (the thing is gone), not a broken link; the page says so itself.
+      if (!health || err.status === 404) return schedule();
       health.fail();
       if (!failing) {
         failing = true;
-        toast("Connection problem", {
-          tone: "warning",
+        notify(`poll:${options.name ?? "poll"}`, "Connection problem", {
+          tone: "purple",
           description: `${options.name ?? "Live data"}: ${err.detail}. Retrying…`,
-          id: `poll:${options.name ?? "poll"}`,
         });
       }
     } finally {

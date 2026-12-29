@@ -1,17 +1,16 @@
-// Repositories: every served repo with its lane, open items, how many of them
-// robomp has handled, live work, failures and sync freshness. Data comes from
-// the shared overview poll (its `repos` equal GET /api/repos), so this page
-// adds no request of its own. Sort and filter live in the URL (?sort=, ?q=).
+// Repositories: every repo this instance serves, with index coverage, live
+// run counts and feature flags. Reads the shared overview poll (no extra
+// request). `?q=` filters by name or lane and `?sort=` orders the table.
 
 import { useSearchParams } from "@solidjs/router";
-import { createMemo, Index, type JSX, Show } from "solid-js";
+import { Badge, EmptyState, Icon, Input, LinkButton, Masthead, Pane, Progress, Stat, StatGroup, StatusDot, Table, Td, Th, Wall } from "@stencil-hq/ui";
+import { createMemo, Index, Show } from "solid-js";
 import { fmtCount, fmtPercent, fmtRelative, fmtTimestamp, repoPath } from "../../api/format";
 import { createNow } from "../../api/poll";
 import type { RepoSummary } from "../../api/types";
-import { PageHeader, useTitle } from "../../app/layout";
+import { followRow, Loading, Toolbar, Unreachable, useTitle } from "../../app/kit";
 import { useApp } from "../../app/state";
-import { Badge, Button, Card, Chip, EmptyState, Hero, Icon, Input, Stat, StatGroup, StatusDot, Table, Td, Th, Tr } from "../../ui";
-import { coverage, filterRepos, formatSort, nextSort, openItems, parseSort, type RepoSort, type RepoSortKey, sortRepos } from "./model";
+import { coverage, filterRepos, formatSort, nextSort, openItems, parseSort, type RepoSortKey, sortRepos } from "./model";
 import "./repos.css";
 
 export default function ReposPage() {
@@ -25,7 +24,7 @@ export default function ReposPage() {
   const rows = createMemo(() => sortRepos(filterRepos(all() ?? [], params.q ?? ""), sort()));
   const totals = createMemo(() => {
     const repos = all() ?? [];
-    const sum = (f: (r: RepoSummary) => number) => repos.reduce((n, r) => n + f(r), 0);
+    const sum = (pick: (repo: RepoSummary) => number) => repos.reduce((acc, repo) => acc + pick(repo), 0);
     return {
       open: sum(openItems),
       issues: sum((r) => r.open_issues),
@@ -38,292 +37,183 @@ export default function ReposPage() {
     };
   });
   const setSort = (key: RepoSortKey) => setParams({ sort: formatSort(nextSort(sort(), key)) }, { replace: true });
-  const down = () => !all() && app.overview.error() !== undefined;
+  /** A column's order for its header: the pointer shows only on the sorted one. */
+  const order = (key: RepoSortKey) => (sort().key === key ? (sort().desc ? "desc" : "asc") : "none");
 
   return (
-    <>
-      <Hero>
-        <div class="rb-page-hero">
-          <PageHeader
-            crumb="repos"
-            title="Repositories"
-            actions={
-              <Button href="/setup" icon={<Icon name="settings" size={14} />}>
-                Setup checks
-              </Button>
-            }
-          >
-            Every repository this instance serves: open items from the issue index, how many roboomp has handled, and what is in flight.
-          </PageHeader>
-          <StatGroup class="rb-rise rb-stagger-2" aria-label="Totals across repositories">
-            <Stat
-              label="Open items"
-              value={fmtCount(all() ? totals().open : undefined)}
-              delta={all() ? `${fmtCount(totals().issues)} issues · ${fmtCount(totals().prs)} PRs` : undefined}
-            />
-            <Stat
-              label="Handled"
-              value={all() && totals().open ? fmtPercent(Math.min(1, totals().handled / totals().open)) : "—"}
-              unit={all() && totals().open ? "%" : undefined}
-              delta={all() ? `${fmtCount(totals().handled)} of ${fmtCount(totals().open)} open` : undefined}
-            />
-            <Stat
-              label={
-                <>
-                  <StatusDot tone={totals().running > 0 ? "live" : "idle"} />
-                  Running
-                </>
-              }
-              value={fmtCount(all() ? totals().running : undefined)}
-              delta={all() ? `${fmtCount(totals().queued)} queued` : undefined}
-            />
-            <Stat
-              label="Failed 24h"
-              value={<span classList={{ "rp-fail": totals().failed > 0 }}>{fmtCount(all() ? totals().failed : undefined)}</span>}
-              delta={all() ? `${fmtCount(totals().done)} done` : undefined}
-            />
-          </StatGroup>
-        </div>
-      </Hero>
-
-      <div class="rb-page">
-        <div class="rp-toolbar rb-rise rb-stagger-3">
-          <Input
-            class="rp-search"
-            size="sm"
-            type="search"
-            placeholder="Filter by repo or lane"
-            aria-label="Filter repositories"
-            prefix={<Icon name="search" size={14} />}
-            value={params.q ?? ""}
-            onInput={(event) => setParams({ q: event.currentTarget.value || undefined }, { replace: true })}
+    <Wall>
+      <Masthead
+        cols={8}
+        rows={4}
+        eyebrow="Served repositories"
+        title="Repositories"
+        lede="Open items from the issue index, how many roboomp has handled, and what is in flight."
+        actions={
+          <LinkButton href="/setup" icon="settings">
+            Setup checks
+          </LinkButton>
+        }
+      />
+      <Pane class="rp-vitals" cols={8} rows={4} bleed>
+        <StatGroup aria-label="Totals across repositories">
+          <Stat
+            label="Open items"
+            value={fmtCount(all() ? totals().open : undefined)}
+            detail={all() ? `${fmtCount(totals().issues)} issues · ${fmtCount(totals().prs)} PRs` : undefined}
           />
-          <span class="rb-muted rp-count">
-            <Show when={all()}>
-              {rows().length === all()!.length ? `${rows().length} repositories` : `${rows().length} of ${all()!.length} repositories`}
-            </Show>
-          </span>
-        </div>
+          <Stat
+            label="Handled"
+            value={all() && totals().open ? fmtPercent(Math.min(1, totals().handled / totals().open)) : "—"}
+            unit={all() && totals().open ? "%" : undefined}
+            detail={all() ? `${fmtCount(totals().handled)} of ${fmtCount(totals().open)} open` : undefined}
+          />
+          <Stat label="Running" value={fmtCount(all() ? totals().running : undefined)} detail={all() ? `${fmtCount(totals().queued)} queued` : undefined} />
+          <Stat
+            label="Failed · 24h"
+            value={fmtCount(all() ? totals().failed : undefined)}
+            delta={totals().failed ? "failing" : undefined}
+            tone="red"
+            detail={all() ? `${fmtCount(totals().done)} done` : undefined}
+          />
+        </StatGroup>
+      </Pane>
 
+      <Toolbar>
+        <Input
+          class="is-wide"
+          type="search"
+          placeholder="Filter by repo or lane"
+          aria-label="Filter repositories"
+          prefix={<Icon name="search" size={14} aria-hidden="true" />}
+          value={params.q ?? ""}
+          onInput={(event) => setParams({ q: event.currentTarget.value || undefined }, { replace: true })}
+          spellcheck={false}
+          autocomplete="off"
+        />
+        <span class="console-toolbar-gap" />
+        <Show when={all()}>
+          {(repos) => (
+            <span class="console-toolbar-note" role="status">
+              {rows().length === repos().length ? `${rows().length} repositories` : `${rows().length} of ${repos().length} repositories`}
+            </span>
+          )}
+        </Show>
+      </Toolbar>
+
+      <Pane code="REP-01" title="Repositories" bleed>
         <Show
           when={rows().length}
           fallback={
-            <Card class="rb-rise rb-stagger-4">
-              <Show when={!down()} fallback={<BackendDown onRetry={() => void app.overview.refresh()} />}>
-                <EmptyState icon="repo" title={!all() ? "Loading…" : params.q ? "No repository matches" : "No repositories served"}>
-                  <Show when={all() && !params.q}>
-                    Add a <code class="rb-mono">[repos."owner/name"]</code> table to a manifest; the Setup page explains how.
-                  </Show>
-                  <Show when={all() && params.q}>Nothing matches “{params.q}”.</Show>
-                </EmptyState>
-              </Show>
-            </Card>
+            <Show when={all()} fallback={<Show when={app.overview.error()} fallback={<Loading lines={6} />}>{(error) => <Unreachable what="repositories" detail={error().detail} onRetry={() => void app.overview.refresh()} />}</Show>}>
+              <EmptyState icon="branch" title={params.q ? "No repository matches" : "No repositories served"}>
+                <Show when={params.q} fallback={<>Add a <code class="console-code">[repos."owner/name"]</code> table to a manifest; the Setup page explains how.</>}>
+                  Nothing matches “{params.q}”.
+                </Show>
+              </EmptyState>
+            </Show>
           }
         >
-          <Card flush class="rp-table rb-rise rb-stagger-4">
-            <Table>
-              <thead>
-                <tr>
-                  <SortTh sort={sort()} key="repo" onSort={setSort}>
-                    Repository
-                  </SortTh>
-                  <SortTh sort={sort()} key="lane" onSort={setSort}>
-                    Lane
-                  </SortTh>
-                  <SortTh sort={sort()} key="open" onSort={setSort} num>
-                    Open issues · PRs
-                  </SortTh>
-                  <SortTh sort={sort()} key="handled" onSort={setSort} num>
-                    Handled
-                  </SortTh>
-                  <SortTh sort={sort()} key="active" onSort={setSort} num>
-                    Running · queued
-                  </SortTh>
-                  <SortTh sort={sort()} key="failed" onSort={setSort} num>
-                    Failed 24h
-                  </SortTh>
-                  <SortTh sort={sort()} key="activity" onSort={setSort} num>
-                    Last activity
-                  </SortTh>
-                  <Th>Features</Th>
-                  <SortTh sort={sort()} key="synced" onSort={setSort} num>
-                    Index synced
-                  </SortTh>
-                </tr>
-              </thead>
-              <tbody>
-                <Index each={rows()}>
-                  {(repo, i) => (
-                    <Tr linked class="rb-rise" style={{ "--i": Math.min(i, 12) + 5 }}>
-                      <Td primary>
-                        <a class="rb-mono rp-name" href={repoPath(repo().repo)}>
-                          {repo().repo}
-                        </a>
-                      </Td>
-                      <Td mono>{repo().lane ?? "—"}</Td>
-                      <Td num>
-                        {fmtCount(repo().open_issues)}
-                        <span class="rp-sep">·</span>
-                        {fmtCount(repo().open_prs)}
-                      </Td>
-                      <Td num>
-                        <Coverage repo={repo()} />
-                      </Td>
-                      <Td num>
-                        <Active repo={repo()} />
-                      </Td>
-                      <Td num>
-                        <span classList={{ "rp-fail": repo().failed_24h > 0 }}>{fmtCount(repo().failed_24h)}</span>
-                      </Td>
-                      <Td num title={fmtTimestamp(repo().last_activity_at)}>
-                        {fmtRelative(repo().last_activity_at, now())}
-                      </Td>
-                      <Td>
-                        <Flags repo={repo()} />
-                      </Td>
-                      <Td num title={fmtTimestamp(repo().index_synced_at)}>
-                        <span classList={{ "rb-muted": !repo().index_synced_at }}>{repo().index_synced_at ? fmtRelative(repo().index_synced_at, now()) : "never"}</span>
-                      </Td>
-                    </Tr>
-                  )}
-                </Index>
-              </tbody>
-            </Table>
-          </Card>
-
-          <ul class="rp-cards" aria-label="Repositories">
-            <Index each={rows()}>
-              {(repo, i) => (
-                <li class="rb-rise" style={{ "--i": Math.min(i, 12) + 4 }}>
-                  <Card
-                    interactive
-                    class="rp-card"
-                    onClick={(event) => {
-                      if (!(event.target as Element).closest("a")) event.currentTarget.querySelector<HTMLAnchorElement>("a")?.click();
-                    }}
-                  >
-                    <div class="rp-card-head">
-                      <a class="rb-mono rp-name" href={repoPath(repo().repo)}>
+          <Table aria-label="Repositories">
+            <thead>
+              <tr>
+                <Th sort={order("repo")} onSort={() => setSort("repo")}>
+                  Repository
+                </Th>
+                <Th sort={order("lane")} onSort={() => setSort("lane")}>
+                  Lane
+                </Th>
+                <Th num sort={order("open")} onSort={() => setSort("open")}>
+                  Issues · PRs
+                </Th>
+                <Th sort={order("handled")} onSort={() => setSort("handled")}>
+                  Handled
+                </Th>
+                <Th num sort={order("active")} onSort={() => setSort("active")}>
+                  Live · queued
+                </Th>
+                <Th num sort={order("failed")} onSort={() => setSort("failed")}>
+                  Failed 24h
+                </Th>
+                <Th num sort={order("activity")} onSort={() => setSort("activity")}>
+                  Activity
+                </Th>
+                <Th>Features</Th>
+                <Th num sort={order("synced")} onSort={() => setSort("synced")}>
+                  Synced
+                </Th>
+              </tr>
+            </thead>
+            <tbody>
+              <Index each={rows()}>
+                {(repo) => (
+                  <tr class="console-row-link" onClick={followRow}>
+                    <Td primary mono>
+                      <a class="console-ref" href={repoPath(repo().repo)}>
                         {repo().repo}
                       </a>
-                      <Show when={repo().lane}>
-                        <Chip>{repo().lane}</Chip>
-                      </Show>
-                    </div>
-                    <dl class="rb-kv rp-card-kv">
-                      <div>
-                        <dt>Open issues · PRs</dt>
-                        <dd>
-                          {fmtCount(repo().open_issues)} · {fmtCount(repo().open_prs)}
-                        </dd>
-                      </div>
-                      <div>
-                        <dt>Running · queued</dt>
-                        <dd>
-                          <Active repo={repo()} />
-                        </dd>
-                      </div>
-                      <div>
-                        <dt>Failed 24h</dt>
-                        <dd classList={{ "rp-fail": repo().failed_24h > 0 }}>{fmtCount(repo().failed_24h)}</dd>
-                      </div>
-                      <div>
-                        <dt>Last activity</dt>
-                        <dd>{fmtRelative(repo().last_activity_at, now())}</dd>
-                      </div>
-                      <div>
-                        <dt>Index synced</dt>
-                        <dd>{repo().index_synced_at ? fmtRelative(repo().index_synced_at, now()) : "never"}</dd>
-                      </div>
-                    </dl>
-                    <div class="rp-card-foot">
-                      <Coverage repo={repo()} wide />
-                      <Flags repo={repo()} />
-                    </div>
-                  </Card>
-                </li>
-              )}
-            </Index>
-          </ul>
+                    </Td>
+                    <Td mono>{repo().lane ?? "—"}</Td>
+                    <Td num>
+                      {fmtCount(repo().open_issues)}
+                      <span class="rp-sep">·</span>
+                      {fmtCount(repo().open_prs)}
+                    </Td>
+                    <Td>
+                      <Coverage repo={repo()} />
+                    </Td>
+                    <Td num>
+                      <span class="rp-active" classList={{ "is-live": repo().running > 0 }}>
+                        <Show when={repo().running > 0}>
+                          <StatusDot tone="purple" />
+                        </Show>
+                        {repo().running}
+                      </span>
+                      <span class="rp-sep">·</span>
+                      <span classList={{ "console-quiet": repo().queued === 0 }}>{repo().queued}</span>
+                    </Td>
+                    <Td num class={repo().failed_24h > 0 ? "rp-fault" : undefined}>
+                      {fmtCount(repo().failed_24h)}
+                    </Td>
+                    <Td num title={fmtTimestamp(repo().last_activity_at)}>
+                      {fmtRelative(repo().last_activity_at, now())}
+                    </Td>
+                    <Td>
+                      <span class="rp-flags">
+                        <Show when={repo().pr_review_enabled}>
+                          <Badge>PR review</Badge>
+                        </Show>
+                        <Show when={repo().release_enabled}>
+                          <Badge>Releases</Badge>
+                        </Show>
+                        <Show when={!repo().pr_review_enabled && !repo().release_enabled}>—</Show>
+                      </span>
+                    </Td>
+                    <Td num title={fmtTimestamp(repo().index_synced_at)} class={repo().index_synced_at ? undefined : "console-quiet"}>
+                      {repo().index_synced_at ? fmtRelative(repo().index_synced_at, now()) : "never"}
+                    </Td>
+                  </tr>
+                )}
+              </Index>
+            </tbody>
+          </Table>
         </Show>
-      </div>
-    </>
+      </Pane>
+    </Wall>
   );
 }
 
-function SortTh(props: { sort: RepoSort; key: RepoSortKey; onSort: (key: RepoSortKey) => void; num?: boolean; children: JSX.Element }) {
-  const active = () => props.sort.key === props.key;
-  return (
-    <Th num={props.num} aria-sort={active() ? (props.sort.desc ? "descending" : "ascending") : "none"}>
-      <button type="button" class="rp-sort" classList={{ "rp-sort--active": active() }} onClick={() => props.onSort(props.key)}>
-        {props.children}
-        <Icon name={active() && !props.sort.desc ? "chevron-up" : "chevron-down"} size={12} />
-      </button>
-    </Th>
-  );
-}
-
-/** Handled count over a square cyan bar of handled/open. */
-export function Coverage(props: { repo: RepoSummary; wide?: boolean }) {
+/** How much of a repo's open work the bot has handled: the bar, the count and its share. */
+function Coverage(props: { repo: RepoSummary }) {
   const ratio = () => coverage(props.repo);
   return (
-    <span class="rp-cov" classList={{ "rp-cov--wide": props.wide }} title={ratio() === null ? "Nothing open" : `${fmtPercent(ratio()!)}% of open items handled`}>
-      <span class="rp-cov-num">
+    <span class="rp-cov" title={ratio() === null ? "Nothing open" : `${fmtPercent(ratio()!)}% of open items handled`}>
+      <Progress value={ratio() ?? 0} max={1} label={`${props.repo.handled} of ${openItems(props.repo)} open items handled`} />
+      <span class="mono">
         {fmtCount(props.repo.handled)}
         <Show when={ratio() !== null}>
-          <span class="rb-muted"> · {fmtPercent(ratio()!)}%</span>
+          <span class="console-quiet"> · {fmtPercent(ratio()!)}%</span>
         </Show>
       </span>
-      <span class="rp-cov-track" aria-hidden="true">
-        <i class="rb-bar-cell" style={{ "--rb-bar": ratio() ?? 0 }} />
-      </span>
     </span>
-  );
-}
-
-function Active(props: { repo: RepoSummary }) {
-  return (
-    <span class="rp-active">
-      <span classList={{ "rp-live": props.repo.running > 0 }}>
-        <Show when={props.repo.running > 0}>
-          <StatusDot tone="live" />
-        </Show>
-        {props.repo.running}
-      </span>
-      <span class="rp-sep">·</span>
-      <span classList={{ "rb-muted": props.repo.queued === 0 }}>{props.repo.queued}</span>
-    </span>
-  );
-}
-
-function Flags(props: { repo: RepoSummary }) {
-  return (
-    <span class="rb-row rp-flags">
-      <Show when={props.repo.pr_review_enabled}>
-        <Badge>PR review</Badge>
-      </Show>
-      <Show when={props.repo.release_enabled}>
-        <Badge>Releases</Badge>
-      </Show>
-      <Show when={!props.repo.pr_review_enabled && !props.repo.release_enabled}>
-        <span class="rb-muted">—</span>
-      </Show>
-    </span>
-  );
-}
-
-function BackendDown(props: { onRetry: () => void }) {
-  return (
-    <EmptyState
-      icon="alert"
-      title="The roboomp server is unreachable"
-      action={
-        <Button size="sm" icon={<Icon name="refresh" size={14} />} onClick={() => props.onRetry()}>
-          Retry now
-        </Button>
-      }
-    >
-      Repository data appears as soon as it answers again; the page retries every few seconds.
-    </EmptyState>
   );
 }

@@ -2,6 +2,7 @@
 // belongs to, per-section summaries ("3 of 4 passing"), the label-sync plan
 // counts, and splitting a `fix` instruction into prose and copyable commands.
 
+import type { Tone } from "@stencil-hq/ui";
 import type { Check, CheckStatus, LabelPlanEntry } from "../../api/types";
 
 export type SectionId = "config" | "runtime" | "forge";
@@ -18,7 +19,8 @@ export function sectionOf(check: Pick<Check, "id">): SectionId {
   return "runtime";
 }
 
-export type SummaryTone = "success" | "warning" | "danger" | "idle";
+/** How a check result is lit: blue passes, purple warns, red fails, neutral was skipped. */
+export type SummaryTone = Tone;
 
 export interface CheckSummary {
   ok: number;
@@ -38,11 +40,11 @@ export function summarize(checks: readonly Pick<Check, "status">[]): CheckSummar
   if (checks.length === 0) text = "no checks";
   else if (considered === 0) text = `${counts.skip} skipped`;
   else text = `${counts.ok} of ${considered} passing${counts.skip ? ` · ${counts.skip} skipped` : ""}`;
-  const tone: SummaryTone = counts.fail ? "danger" : counts.warn ? "warning" : counts.ok ? "success" : "idle";
+  const tone: SummaryTone = counts.fail ? "red" : counts.warn ? "purple" : counts.ok ? "blue" : "neutral";
   return { ...counts, text, tone };
 }
 
-const STATUS_TONE: Record<CheckStatus, SummaryTone> = { ok: "success", warn: "warning", fail: "danger", skip: "idle" };
+const STATUS_TONE: Record<CheckStatus, SummaryTone> = { ok: "blue", warn: "purple", fail: "red", skip: "neutral" };
 
 export function statusTone(status: CheckStatus): SummaryTone {
   return STATUS_TONE[status];

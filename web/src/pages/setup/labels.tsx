@@ -2,10 +2,11 @@
 // already ok, with color swatches); "Apply" runs it for real and shows the
 // result in place.
 
+import { Badge, Button, Callout, Modal, Table, Td, Th, toast, type Tone } from "@stencil-hq/ui";
 import { createEffect, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { ApiError, api } from "../../api/client";
 import type { LabelPlanEntry } from "../../api/types";
-import { Badge, Button, Callout, EmptyState, Modal, Table, Td, Th, toast } from "../../ui";
+import { Loading } from "../../app/kit";
 import { labelColor, labelPlan, sortLabelPlan } from "./model";
 
 type Phase =
@@ -15,11 +16,11 @@ type Phase =
   | { step: "done"; labels: LabelPlanEntry[] }
   | { step: "error"; detail: string };
 
-const ACTION_BADGE = {
-  create: { tone: "success", label: "Create" },
-  recolor: { tone: "warning", label: "Recolor" },
+const ACTION_BADGE: Record<LabelPlanEntry["action"], { tone: Tone; label: string }> = {
+  create: { tone: "blue", label: "Create" },
+  recolor: { tone: "purple", label: "Recolor" },
   ok: { tone: "neutral", label: "OK" },
-} as const;
+};
 
 export function LabelSyncModal(props: { repo: string | null; onClose: () => void }) {
   const [phase, setPhase] = createSignal<Phase>({ step: "loading" });
@@ -52,7 +53,7 @@ export function LabelSyncModal(props: { repo: string | null; onClose: () => void
       const { labels } = await api.syncLabels(repo, false, { silent: true });
       const applied = labelPlan(labels);
       setPhase({ step: "done", labels: sortLabelPlan(labels) });
-      toast(`Labels synced on ${repo}`, { tone: "success", description: `${applied.create} created · ${applied.recolor} recolored` });
+      toast(`Labels synced on ${repo}`, { tone: "blue", description: `${applied.create} created · ${applied.recolor} recolored` });
     } catch (error) {
       if (!(error instanceof ApiError)) throw error;
       setPhase({ step: "error", detail: `${error.status ? `${error.status} · ` : ""}${error.detail}` });
@@ -74,7 +75,7 @@ export function LabelSyncModal(props: { repo: string | null; onClose: () => void
     <Modal
       open={props.repo !== null}
       onClose={() => props.onClose()}
-      eyebrow={<span class="rb-mono">{props.repo}</span>}
+      eyebrow={props.repo ?? undefined}
       title="Sync labels"
       size="lg"
       actions={
@@ -93,11 +94,11 @@ export function LabelSyncModal(props: { repo: string | null; onClose: () => void
         </>
       }
     >
-      <Show when={phase().step !== "loading"} fallback={<EmptyState compact title="Comparing the repository's labels with the taxonomy…" />}>
+      <Show when={phase().step !== "loading"} fallback={<Loading lines={6} label="Comparing the repository's labels with the taxonomy" />}>
         <Show
           when={failure() === null}
           fallback={
-            <Callout tone="danger" lead="Could not sync the labels.">
+            <Callout tone="red" lead="Could not sync the labels.">
               {failure()}
             </Callout>
           }
@@ -114,12 +115,12 @@ export function LabelSyncModal(props: { repo: string | null; onClose: () => void
               }
             >
               {(applied) => (
-                <Callout tone="success" lead="Synced.">
+                <Callout tone="blue" lead="Synced.">
                   {applied().create} created, {applied().recolor} recolored, {applied().ok} already matched.
                 </Callout>
               )}
             </Show>
-            <Table dense>
+            <Table dense aria-label="Label changes">
               <thead>
                 <tr>
                   <Th>Label</Th>
@@ -132,9 +133,9 @@ export function LabelSyncModal(props: { repo: string | null; onClose: () => void
                   {(label) => {
                     const color = labelColor(label.color);
                     return (
-                      <tr classList={{ "su-label-row--ok": label.action === "ok" }}>
+                      <tr classList={{ "is-settled": label.action === "ok" }}>
                         <Td primary>
-                          <span class="su-label-chip" style={color ? { "--su-swatch": color } : undefined}>
+                          <span class="su-label" style={color ? { "--su-swatch": color } : undefined}>
                             {label.name}
                           </span>
                         </Td>

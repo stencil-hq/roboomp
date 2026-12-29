@@ -286,6 +286,31 @@ export interface ReleasesResponse {
   releases: ReleaseRow[];
 }
 
+/** One institutional-memory note (db.RepoNoteRow). */
+export interface RepoNote {
+  id: number;
+  repo: string;
+  kind: "invariant" | "sibling_checklist" | "pitfall" | "review_lesson";
+  status: "active" | "superseded" | "stale" | "graduated";
+  title: string;
+  body: string;
+  paths: string[];
+  symbols: string[];
+  origin_kind: string;
+  fix_sha: string | null;
+  culprit_sha: string | null;
+  related_prs: number[];
+  reinforcements: number;
+  hits: number;
+  superseded_by: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NotesResponse {
+  notes: RepoNote[];
+}
+
 export interface BacklogItem {
   number: number;
   kind: "issue" | "pr";

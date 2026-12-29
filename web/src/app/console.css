@@ -1,0 +1,743 @@
+/* The console's own furniture around `@stencil-hq/ui`: the bar's contents (the
+   package's `AppBar` belongs to Stencil accounts, so the console lays out its
+   own from the same keys), roboomp's tile, the unlock plate, and the parts
+   more than one page shows. Everything is prefixed `console-`. */
+
+/* ─── Bar ─── */
+
+/* Inside `.shell-bar`, whose sizes are fixed px whatever the page's rem. */
+.console-bar {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: 100%;
+}
+
+/* The skip link is the bar's first stop and shows only while it has focus. */
+.console-skip {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--line-3);
+  border-radius: var(--r-key);
+  background: var(--raised);
+  color: var(--ink);
+  font: 500 11px / 1 var(--font-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  transform: translateY(-300%);
+}
+
+.console-skip:focus {
+  transform: none;
+}
+
+.console-brand {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  border-radius: var(--r-tile);
+  color: var(--ink);
+  font-size: 16px;
+  line-height: 1;
+  letter-spacing: -0.03em;
+  white-space: nowrap;
+}
+
+.console-brand-word {
+  font-weight: 600;
+}
+
+/* roboomp's tile: a small screen, pinned dark, the glyph in ink and its antenna light in blue.
+   The glyph keeps its drawn size of 16px inside the 20px tile; scaled, its one-pixel strokes would blur. */
+.console-mark {
+  /* The bar's content is 63px tall, so what it centres sits on a half pixel; the tile is nudged onto the grid. */
+  position: relative;
+  top: 0.5px;
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: var(--r-tile);
+  background: var(--well);
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--line-3);
+}
+
+.console-mark svg {
+  width: 16px;
+  height: 16px;
+  fill: currentColor;
+}
+
+.console-mark-lit {
+  fill: var(--blue);
+}
+
+/* The line the brand began: the page, and what the page is showing. It gives way first. */
+.console-crumbs {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+  color: var(--ink-2);
+  font-size: 14px;
+  white-space: nowrap;
+}
+
+.console-crumb {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.console-crumb--page {
+  flex: none;
+  color: var(--ink);
+  font-weight: 500;
+}
+
+a.console-crumb:hover {
+  text-decoration: underline;
+  text-decoration-color: var(--line-3);
+  text-underline-offset: 3px;
+}
+
+.console-crumb--trail {
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+.console-bar-end {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+/* Whether what the page shows is live. */
+.console-link {
+  display: inline-flex;
+  align-items: center;
+  height: 34px;
+  padding: 0 6px;
+}
+
+.console-link .status {
+  gap: 8px;
+  font: 500 11px / 1 var(--font-mono);
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+}
+
+.console-link .status-dot {
+  width: 8px;
+  height: 8px;
+}
+
+/* A square key the size of the search and polarity keys beside it. */
+.console-key {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-key);
+  background: var(--line);
+  color: var(--ink);
+  transition:
+    transform var(--dur-press) var(--ease),
+    border-color var(--dur-hover) var(--ease);
+}
+
+.console-key:hover {
+  border-color: var(--line-3);
+}
+
+.console-key:active {
+  transform: translateY(1px);
+}
+
+/* Library parts mounted in the bar keep its fixed px sizes. */
+.shell-bar .icon--14 {
+  width: 14px;
+  height: 14px;
+}
+
+.shell-bar .icon--16 {
+  width: 16px;
+  height: 16px;
+}
+
+/* A folded chassis keeps the tile, the light and the keys. */
+.shell.is-compact .console-brand-word,
+.shell.is-compact .console-crumbs {
+  display: none;
+}
+
+/* The light keeps its word for assistive tech. */
+.shell.is-compact .console-link .status > span {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* ─── Chassis ─── */
+
+/* The skip link lands here; the pages are not a control, so no ring. */
+.console-main:focus {
+  outline: none;
+}
+
+/* The instance plate at the sidebar foot: denser rows than a facts sheet in a pane. */
+.console-instance .facts-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.5rem;
+  min-height: 0;
+  padding: 0.3125rem 0;
+}
+
+.console-instance .facts-row:first-child {
+  border-top: 0;
+}
+
+.console-instance .facts dt {
+  overflow: hidden;
+  overflow-wrap: normal;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.console-instance .facts dd.mono {
+  font-size: var(--t-xs);
+  white-space: nowrap;
+}
+
+/* ─── Shared parts ─── */
+
+/* A page's wall, and the height of whatever it has docked under the bar. */
+.console-page {
+  --console-dock: 0px;
+}
+
+/* A masthead whose title is a sentence or a machine name, not a word: lettered smaller, on the same plate. */
+.console-title {
+  display: block;
+  font-size: 2rem;
+  line-height: 1.08;
+  letter-spacing: -0.035em;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+
+.console-title.mono {
+  font-size: 1.75rem;
+  letter-spacing: -0.045em;
+}
+
+/* The facts under a masthead title: machine strings and when they were last true. */
+.console-lede {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.125rem 1.125rem;
+  min-width: 0;
+  font-size: var(--t-ui);
+  overflow-wrap: anywhere;
+}
+
+.console-lede > span {
+  min-width: 0;
+}
+
+.console-lede .mono {
+  color: var(--ink);
+  font-size: var(--t-sm);
+}
+
+/* A run's handle: mono `owner/repo#n`, leading to the run. */
+.console-run-key {
+  color: var(--ink);
+  font-size: var(--t-sm);
+  white-space: nowrap;
+}
+
+.console-run-key:hover,
+.console-ref:hover {
+  color: var(--blue-ink);
+  text-decoration: underline;
+  text-decoration-color: var(--blue-edge);
+  text-underline-offset: 3px;
+}
+
+/* The handle as a run's title cell carries it: only where the table has dropped its Target column. */
+.console-run-key.is-stacked {
+  display: none;
+}
+
+.console-run-title {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* A run state inside a table: the light and its word at the table's size. */
+.console-state .status {
+  font-size: inherit;
+  white-space: nowrap;
+}
+
+/* Square disclosure marker: a plus when folded; the upright retracts and the square fills when open. */
+.console-fold {
+  position: relative;
+  flex: none;
+  width: 0.6875rem;
+  height: 0.6875rem;
+  border: 1px solid var(--line-3);
+  background: var(--raised);
+  color: var(--ink-2);
+  transition:
+    background-color var(--dur-hover) var(--ease),
+    border-color var(--dur-hover) var(--ease),
+    color var(--dur-hover) var(--ease);
+}
+
+.console-fold::before,
+.console-fold::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  background: currentColor;
+  transform: translate(-50%, -50%);
+}
+
+.console-fold::before {
+  width: 0.3125rem;
+  height: 1px;
+}
+
+.console-fold::after {
+  width: 1px;
+  height: 0.3125rem;
+  transition: transform var(--dur-move) var(--ease-out);
+}
+
+.console-fold.is-open {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: var(--on-ink);
+}
+
+.console-fold.is-open::after {
+  transform: translate(-50%, -50%) scaleY(0);
+}
+
+/* A readout whose value is a word, not a figure: set a size down, beside its light.
+   An `em`, because the package letters every `span` inside a readout as its unit. */
+.console-stat-word {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.625rem;
+  font-size: var(--t-xl);
+  font-style: normal;
+  letter-spacing: -0.03em;
+}
+
+/* Lettering that says less than its neighbours: units, absences, asides. */
+.console-quiet {
+  color: var(--ink-3);
+}
+
+.console-loading {
+  padding: 0.875rem;
+}
+
+/* ─── Tables that are the page ─── */
+
+/* The table scrolls with the page, not inside a frame, so its head can dock
+   under the bar and whatever the page has docked there. */
+.table-wrap:has(> .console-page-table) {
+  max-height: none;
+  overflow: visible;
+}
+
+.console-page-table thead th {
+  top: calc(var(--shell-bar) + var(--console-dock));
+}
+
+/* Columns a table gives up as the wall narrows, so the title keeps its room: the wide ones first.
+   On a phone the table goes back into its frame and scrolls sideways. */
+@media (max-width: 1199px) {
+  .table .console-wide {
+    display: none;
+  }
+}
+
+@media (max-width: 959px) {
+  .table .console-narrow {
+    display: none;
+  }
+}
+
+@media (max-width: 639px) {
+  .table-wrap:has(> .console-page-table) {
+    overflow-x: auto;
+  }
+
+  .console-page-table thead th {
+    top: 0;
+  }
+}
+
+/* A row that leads somewhere: a press anywhere on it follows its link. */
+.table tbody tr.console-row-link {
+  cursor: pointer;
+}
+
+/* The cell a row is read by: it takes the width the other columns leave and cuts with an ellipsis. */
+.table td.console-cell-title {
+  width: 100%;
+  min-width: 10rem;
+  max-width: 0;
+}
+
+/* Its header holds the width when the body has no rows yet. */
+.table th.console-cell-title {
+  width: 100%;
+}
+
+/* A cell whose machine string may run long (a model, a username): it keeps to a width and cuts with an ellipsis. */
+.table td.console-clip {
+  max-width: 11rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* A fault under a title, in the machine's own words. */
+.console-fault {
+  display: block;
+  overflow: hidden;
+  color: var(--red-ink);
+  font-family: var(--font-mono);
+  font-size: var(--t-xs);
+  line-height: 1.125rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* At phone width a run is read top to bottom: handle, title, error. The Target column goes,
+   the title takes two lines and the error three, and every cell hangs from the first line. */
+@media (max-width: 639px) {
+  .table .console-col-key {
+    display: none;
+  }
+
+  .console-run-key.is-stacked {
+    display: block;
+    overflow: hidden;
+    color: var(--ink-3);
+    font-size: var(--t-xs);
+    font-weight: 400;
+    text-overflow: ellipsis;
+  }
+
+  .table tbody tr:has(> .console-cell-title) > td {
+    padding-block: 0.375rem;
+    line-height: 1.25rem;
+    vertical-align: top;
+  }
+
+  .table td.console-cell-title {
+    white-space: normal;
+  }
+
+  .console-run-title,
+  .console-cell-title > .console-fault {
+    display: -webkit-box;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+  }
+
+  .console-cell-title > .console-fault {
+    -webkit-line-clamp: 3;
+  }
+}
+
+/* A cell holding keys: as narrow as they are, at the row's end. */
+.table td.console-cell-keys {
+  width: 1%;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.console-cell-keys > .btn + .btn {
+  margin-left: 0.25rem;
+}
+
+/* ─── Toolbar ─── */
+
+.console-toolbar {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 0;
+  margin: 1px;
+  padding: 0 0.875rem;
+  border-radius: var(--r-tile);
+  background: var(--pane);
+  box-shadow: inset 0 1px 0 var(--key-top);
+}
+
+.console-toolbar.is-sticky {
+  position: sticky;
+  top: var(--shell-bar);
+  z-index: 3;
+  box-shadow:
+    inset 0 1px 0 var(--key-top),
+    0 1px 0 var(--seam-lo);
+}
+
+/* Glass above a solid docked strip would show only what the strip hides, and the black log plate turns it grey. */
+body:has(.console-toolbar.is-sticky) .shell-bar {
+  background: var(--pane);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+/* On a phone a strip of filters wraps to several rows, too much of the view to keep docked; a strip of tabs stays. */
+@media (max-width: 639px) {
+  .console-toolbar.is-sticky:has(form) {
+    position: static;
+  }
+}
+
+.console-toolbar-row,
+.console-toolbar-row > form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.625rem;
+  min-width: 0;
+}
+
+.console-toolbar-row {
+  padding-block: 0.625rem;
+}
+
+.console-toolbar-row > form {
+  flex: 1;
+}
+
+.console-toolbar .field-box {
+  flex: 0 1 11rem;
+}
+
+.console-toolbar .field-box.is-wide {
+  flex: 1 1 14rem;
+  max-width: 24rem;
+}
+
+.console-tabstrip {
+  flex: 1;
+  min-width: 0;
+}
+
+.console-tabstrip > .tabs {
+  width: fit-content;
+  max-width: 100%;
+}
+
+/* Pushes what follows to the strip's far end. */
+.console-toolbar-gap {
+  flex: 1;
+}
+
+.console-toolbar-note {
+  color: var(--ink-3);
+  font: 400 var(--t-xs) / 1.3 var(--font-mono);
+  white-space: nowrap;
+}
+
+/* ─── Bays ─── */
+
+/* Readouts that are also keys. Each bay is a plate of its own: the wall's seam shows between them. */
+.console-bays {
+  display: grid;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  gap: 2px;
+  min-width: 0;
+  margin: 1px;
+}
+
+.console-bay {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 0.75rem 0.875rem;
+  border: 0;
+  border-radius: var(--r-tile);
+  background: var(--pane);
+  color: var(--ink);
+  text-align: left;
+  box-shadow: inset 0 1px 0 var(--key-top);
+  transition:
+    background-color var(--dur-hover) var(--ease),
+    box-shadow var(--dur-hover) var(--ease);
+}
+
+.console-bay:hover {
+  background: var(--raised);
+}
+
+.console-bay:focus-visible {
+  outline-offset: -2px;
+}
+
+.console-bay[aria-pressed="true"] {
+  background: linear-gradient(var(--blue-wash), var(--blue-wash)), var(--pane);
+  box-shadow: inset 0 2px 0 var(--blue);
+}
+
+.console-bay-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  min-height: 1.25rem;
+}
+
+.console-bay-value {
+  margin-top: 0.5rem;
+  font-size: var(--t-2xl);
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: -0.045em;
+  font-variant-numeric: tabular-nums;
+}
+
+.console-bay[aria-pressed="true"] .console-bay-value {
+  color: var(--blue-ink);
+}
+
+.console-bay-note {
+  margin-top: 0.25rem;
+  overflow: hidden;
+  color: var(--ink-3);
+  font-size: var(--t-sm);
+  line-height: 1.25rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 639px) {
+  .console-bays {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-auto-flow: row;
+  }
+}
+
+/* A code plate holding a long text: it wraps, and past a screenful scrolls inside itself. */
+.console-code-scroll .code-block-body {
+  max-height: 26rem;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* A glass key that floats at the foot of a live stream while the reader is away from its end.
+   It rides the bottom of the view for as long as its pane is in it, and takes no room of its own. */
+.console-pill {
+  position: sticky;
+  bottom: 1.25rem;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: fit-content;
+  height: 2.25rem;
+  margin: -2.25rem auto 0;
+  padding: 0 0.875rem;
+  border: 1px solid var(--glass-line);
+  border-radius: var(--r-glass);
+  background: var(--glass-strong);
+  box-shadow:
+    inset 0 1px 0 var(--glass-hi),
+    var(--glass-shadow);
+  -webkit-backdrop-filter: blur(18px) saturate(170%);
+  backdrop-filter: blur(18px) saturate(170%);
+  color: var(--ink);
+  font-size: var(--t-sm);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.console-pill-count {
+  color: var(--purple-ink);
+  font: 500 var(--t-xs) / 1 var(--font-mono);
+}
+
+/* A machine string inside running copy: a command, a variable, a path. */
+.console-code {
+  padding: 0.0625rem 0.3125rem;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-tile);
+  background: var(--well);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 0.875em;
+}
+
+/* ─── Unlock gate ─── */
+
+/* The lettered plate starts two tiles in and one down; the key plate names its own place. */
+.console-gate .wall > .masthead {
+  --tile-col: 3;
+  --tile-row: 2;
+}
+
+.console-gate-form {
+  display: grid;
+  gap: 1rem;
+  justify-items: start;
+}
+
+.console-gate-form > .field,
+.console-gate-form > .callout {
+  width: 100%;
+}
+
+.console-gate-wait {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  color: var(--ink-2);
+}
+
+/* Inside a stencilled strip, where everything else is upper case: names keep their own case. */
+.console-gate-env {
+  color: var(--ink);
+  text-transform: none;
+}

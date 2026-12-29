@@ -5,18 +5,19 @@
   "author": "Stencil Labs, Inc.",
   "license": "MIT",
   "type": "module",
-  "description": "roboomp operator console: SolidJS + Vite, Geist Glass design system, served by roboomp's FastAPI app.",
+  "description": "roboomp operator console: SolidJS + Vite on the Stencil design system (vendored in vendor/stencil-ui), served by roboomp's FastAPI app.",
   "scripts": {
     "dev": "vite",
     "dev:mock": "bun --watch mock/server.ts",
     "build": "vite build",
     "preview": "vite preview",
     "check:types": "tsc --noEmit",
+    "vendor:ui": "bun \"${STENCIL_UI:-../../scl.so/packages/ui}/scripts/build-vendor.ts\" \"$PWD\" && bun install --force",
     "test": "bun test src"
   },
   "dependencies": {
     "@solidjs/router": "^0.15",
-    "geist": "^1.10.0",
+    "@stencil-hq/ui": "file:./vendor/stencil-ui",
     "solid-js": "^1.9.20"
   },
   "devDependencies": {

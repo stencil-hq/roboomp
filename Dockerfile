@@ -23,6 +23,8 @@ FROM oven/bun:1.4.5-slim AS web-builder
 
 WORKDIR /work/web
 COPY web/package.json web/bun.lock ./
+# `@stencil-hq/ui` is a `file:` dependency on the vendored copy, so it has to be there before the install.
+COPY web/vendor/ ./vendor/
 RUN bun install --frozen-lockfile
 COPY web/ ./
 RUN bun run build

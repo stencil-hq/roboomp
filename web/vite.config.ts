@@ -59,6 +59,9 @@ function injectDevConfig(): Plugin {
 export default defineConfig({
   plugins: [solid(), injectDevConfig(), syncStaticBundle()],
   base: "/",
+  // The vendored design system (`vendor/stencil-ui`) is one ESM file that is
+  // regenerated in place: served as it is, a refresh never meets a stale pre-bundle.
+  optimizeDeps: { exclude: ["@stencil-hq/ui"] },
   build: {
     outDir,
     emptyOutDir: true,

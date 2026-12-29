@@ -2,23 +2,34 @@
 // prefix / title), plus actions. Also the global "Triage issue" dialog.
 
 import { useNavigate } from "@solidjs/router";
+import { Button, type CommandGroup, type CommandItem, CommandMenu, Field, flipTheme, Input, Modal, theme } from "@stencil-hq/ui";
 import { createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
 import { auth } from "../api/auth";
 import { api, runAction } from "../api/client";
 import { parseIssueRef, repoPath, runPath, runTarget, stateLabel } from "../api/format";
 import type { RunSummary } from "../api/types";
-import { Button, type CommandGroup, CommandMenu, Field, Input, Modal, onHotkey } from "../ui";
 import { lockConsole } from "./Chrome";
+import { fuzzyScore } from "./fuzzy";
+import { PAGES, REPO_ICON } from "./pages";
 import { useApp } from "./state";
 
-const PAGES = [
-  { path: "/", label: "Overview", icon: "home", keywords: "dashboard home stats" },
-  { path: "/queue", label: "Queue", icon: "queue", keywords: "lanes backlog pending promote" },
-  { path: "/runs", label: "Runs", icon: "activity", keywords: "events history deliveries" },
-  { path: "/logs", label: "Logs", icon: "terminal", keywords: "tail errors log" },
-  { path: "/repos", label: "Repositories", icon: "grid", keywords: "repos projects" },
-  { path: "/setup", label: "Setup", icon: "settings", keywords: "doctor checks config webhook labels" },
-] as const;
+/** A palette row, plus the words it answers to without showing them. */
+interface Entry extends CommandItem {
+  keywords?: string;
+}
+
+/** The entries `query` matches, best first: a match in the label outranks one in the hidden words. */
+function matching(query: string, entries: Entry[]): Entry[] {
+  if (!query.trim()) return entries;
+  const scored: { entry: Entry; score: number }[] = [];
+  for (const entry of entries) {
+    const label = fuzzyScore(query, entry.label);
+    const hidden = label === null ? fuzzyScore(query, `${entry.description ?? ""} ${entry.keywords ?? ""}`) : null;
+    const score = label ?? (hidden === null ? null : hidden - 50);
+    if (score !== null) scored.push({ entry, score });
+  }
+  return scored.sort((a, b) => b.score - a.score).map((row) => row.entry);
+}
 
 export function CommandPalette() {
   const app = useApp();
@@ -26,8 +37,6 @@ export function CommandPalette() {
   const [query, setQuery] = createSignal("");
   const [runs, setRuns] = createSignal<RunSummary[]>([]);
   const [loading, setLoading] = createSignal(false);
-
-  onHotkey("mod+k", () => app.setCommandOpen(!app.commandOpen()));
 
   let timer = 0;
   let controller: AbortController | null = null;
@@ -62,15 +71,10 @@ export function CommandPalette() {
     controller?.abort();
   });
 
-  const close = () => {
-    app.setCommandOpen(false);
-    setQuery("");
-  };
-
   const groups = createMemo<CommandGroup[]>(() => {
     const repos = app.config()?.repos ?? [];
     const ref = parseIssueRef(query());
-    const actions: CommandGroup["items"] = [];
+    const actions: Entry[] = [];
     if (app.canMutate()) {
       actions.push({
         id: "act:triage",
@@ -83,7 +87,7 @@ export function CommandPalette() {
         actions.push({
           id: `act:sweep:${repo}`,
           label: `Sweep backlog for ${repo}`,
-          icon: "inbox",
+          icon: "layers",
           keywords: "backlog queue untouched",
           onSelect: () => navigate(`${repoPath(repo)}?tab=backlog`),
         });
@@ -91,60 +95,78 @@ export function CommandPalette() {
       actions.push({
         id: "act:online",
         label: "Run online checks",
-        icon: "shield",
+        icon: "shield-check",
         keywords: "doctor setup forge webhook",
         onSelect: () => navigate("/setup?online=1"),
       });
-      if (auth() === "unlocked") {
-        actions.push({ id: "act:lock", label: "Lock console", icon: "lock", keywords: "logout sign out session", onSelect: () => void lockConsole() });
-      }
+    }
+    actions.push({
+      id: "act:theme",
+      label: theme() === "light" ? "Switch to dark theme" : "Switch to light theme",
+      icon: theme() === "light" ? "moon" : "sun",
+      hint: "T",
+      keywords: "appearance polarity light dark mode",
+      onSelect: () => flipTheme(),
+    });
+    if (auth() === "unlocked") {
+      actions.push({ id: "act:lock", label: "Lock console", icon: "lock", keywords: "logout sign out session", onSelect: () => void lockConsole() });
     }
     return [
       {
+        label: "Pages",
+        items: matching(
+          query(),
+          PAGES.map((page) => ({
+            id: `page:${page.path}`,
+            label: page.label,
+            icon: page.icon,
+            hint: page.path,
+            keywords: page.keywords,
+            onSelect: () => navigate(page.path),
+          })),
+        ),
+      },
+      {
+        label: "Repositories",
+        items: matching(
+          query(),
+          repos.map((repo) => ({
+            id: `repo:${repo}`,
+            label: repo,
+            icon: REPO_ICON,
+            keywords: "repository",
+            onSelect: () => navigate(repoPath(repo)),
+          })),
+        ),
+      },
+      {
+        // Already filtered by the server.
         label: "Runs",
-        filter: false,
         items: runs().map((run) => ({
           id: `run:${run.delivery_id}`,
-          label: `${runTarget(run)}${run.title ? ` · ${run.title}` : ""}`,
+          label: runTarget(run),
+          description: run.title ?? undefined,
           icon: "activity",
           hint: stateLabel(run.state),
           onSelect: () => navigate(runPath(run.delivery_id)),
         })),
       },
-      {
-        label: "Pages",
-        items: PAGES.map((page) => ({
-          id: `page:${page.path}`,
-          label: page.label,
-          icon: page.icon,
-          keywords: page.keywords,
-          onSelect: () => navigate(page.path),
-        })),
-      },
-      {
-        label: "Repositories",
-        items: repos.map((repo) => ({
-          id: `repo:${repo}`,
-          label: repo,
-          icon: "repo",
-          keywords: "repository",
-          onSelect: () => navigate(repoPath(repo)),
-        })),
-      },
-      { label: "Actions", items: actions },
+      { label: "Actions", items: matching(query(), actions) },
     ];
   });
 
   return (
     <CommandMenu
       open={app.commandOpen()}
-      onClose={close}
+      onClose={() => {
+        app.setCommandOpen(false);
+        setQuery("");
+      }}
       query={query()}
       onQueryChange={setQuery}
       groups={groups()}
       loading={loading()}
       placeholder="Jump to a page, repo, or run (owner/repo#123, delivery id)…"
-      emptyText={loading() ? "Searching runs…" : "No matches"}
     />
   );
 }
@@ -161,6 +183,7 @@ export function TriageDialog() {
     }),
   );
   const ref = () => parseIssueRef(value());
+  const invalid = () => Boolean(value().trim() && !ref());
   const submit = async (event?: Event) => {
     event?.preventDefault();
     const parsed = ref();
@@ -184,26 +207,23 @@ export function TriageDialog() {
           <Button variant="ghost" onClick={app.closeTriage}>
             Cancel
           </Button>
-          <Button variant="primary" busy={busy()} disabled={!ref()} onClick={() => void submit()}>
+          <Button variant="primary" icon="sparkle" busy={busy()} disabled={!ref()} onClick={() => void submit()}>
             Queue triage
           </Button>
         </>
       }
     >
-      <form class="rb-triage-form" onSubmit={(event) => void submit(event)}>
+      <form onSubmit={(event) => void submit(event)}>
         <Field
           label="Issue"
-          for="rb-triage-issue"
           helper="owner/repo#123 or an issue URL. The repo must be served by this instance."
-          error={value().trim() && !ref() ? "Not an issue reference" : undefined}
+          error={invalid() ? "Not an issue reference" : undefined}
         >
           <Input
-            id="rb-triage-issue"
-            data-autofocus
+            data-autofocus=""
             placeholder="can1357/oh-my-pi#412"
             value={value()}
             onInput={(event) => setValue(event.currentTarget.value)}
-            error={Boolean(value().trim() && !ref())}
             autocomplete="off"
             spellcheck={false}
           />

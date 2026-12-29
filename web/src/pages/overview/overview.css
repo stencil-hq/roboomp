@@ -1,204 +1,153 @@
 /* Overview page. Scoped with an `ov-` prefix. */
 
-.ov-chart-empty {
-  font-size: 13px;
-  padding: 32px 0;
-  text-align: center;
+/* ─── Vitals: four readouts, two by two, each four tiles by two ─── */
+
+.ov-vitals .stat-group {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  height: 100%;
+  border: 0;
 }
 
-/* ─── Running now ─── */
-
-.ov-running {
-  list-style: none;
-  margin: 0;
-  padding: 0;
+/* On the compact wall every plate is as tall as its content. */
+@media (max-width: 1079px) {
+  .ov-vitals .stat-group {
+    grid-template-rows: none;
+    grid-auto-rows: 9.5rem;
+  }
 }
 
-.ov-run {
-  align-items: start;
-  border-top: 1px solid var(--rb-border-subtle);
-  display: grid;
-  gap: 12px;
-  grid-template-columns: 8px minmax(0, 1fr) auto;
-  padding: 12px 16px;
-  transition: background-color 0.12s var(--rb-ease);
+/* ─── Runs: the handle, then the title over one machine line ─── */
+
+/* Every cell hangs from the first line, so the handle, the title and the readings share a baseline. */
+.ov-runs tbody td {
+  padding-block: 0.625rem;
+  line-height: 1.25rem;
+  vertical-align: top;
 }
 
-.ov-run:hover {
-  background: rgba(255, 255, 255, 0.02);
-}
-
-.ov-run-dot {
-  margin-top: 6px;
-}
-
-.ov-run-main {
-  display: grid;
-  gap: 4px;
-  min-width: 0;
-}
-
-.ov-run-head {
-  min-width: 0;
-}
-
-.ov-run-tail {
-  align-items: center;
-  border-radius: var(--rb-radius-chip);
-  color: var(--rb-text-tertiary);
-  display: flex;
-  font-family: var(--rb-font-mono);
-  font-size: 12px;
-  gap: 6px;
-  min-width: 0;
-}
-
-.ov-run-tail:hover {
-  color: var(--rb-text-secondary);
-}
-
-.ov-run-tail > .rb-icon {
-  color: var(--rb-signal);
-  flex: none;
-}
-
-.ov-run-tail--error {
-  color: var(--rb-danger-800);
-}
-
-.ov-run-meta {
-  align-items: center;
-  display: flex;
-  gap: 10px;
-  justify-content: flex-end;
-}
-
-.ov-run-model {
-  color: var(--rb-text-tertiary);
-  font-size: 12px;
-  max-width: 18ch;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.table td.ov-key {
   white-space: nowrap;
 }
 
-.ov-run-elapsed {
-  color: var(--rb-text-primary);
-  font-size: 12.5px;
-  min-width: 6ch;
-  text-align: right;
+.ov-key > .status {
+  margin-right: 0.625rem;
 }
 
-@media (max-width: 640px) {
-  .ov-run {
-    grid-template-columns: 8px minmax(0, 1fr);
-  }
+/* The live tail of a running run: its last trace entry, leading to the whole trace. */
+.ov-tail {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  min-width: 0;
+  color: var(--ink-3);
+  font-size: var(--t-xs);
+  line-height: 1.125rem;
+  transition: color var(--dur-hover) var(--ease);
+}
 
-  .ov-run-meta {
-    grid-column: 2;
-    justify-content: flex-start;
-  }
+.ov-tail > .icon {
+  flex: none;
+}
+
+.ov-tail > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ov-tail:hover {
+  color: var(--ink);
+}
+
+.ov-tail.is-fault {
+  color: var(--red-ink);
 }
 
 /* ─── Lanes ─── */
 
 .ov-lanes {
-  list-style: none;
-  margin: 0;
-  padding: 0;
+  display: grid;
 }
 
 .ov-lane {
-  border-top: 1px solid var(--rb-border-subtle);
   display: grid;
-  gap: 8px;
-  padding: 12px 16px 14px;
+  gap: 0.5rem;
+  padding: 0.75rem 0.875rem 0.8125rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.ov-lane:last-child {
+  border-bottom: 0;
 }
 
 .ov-lane-head {
-  align-items: baseline;
   display: flex;
-  font-size: 12.5px;
-  gap: 12px;
-  justify-content: space-between;
+  align-items: center;
+  gap: 0.625rem;
+  min-width: 0;
 }
 
 .ov-lane-name {
-  color: var(--rb-text-primary);
-  font-size: 13px;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--t-ui);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ov-lane-count {
+  flex: none;
+  color: var(--ink-3);
+  font-size: var(--t-sm);
+}
+
+.ov-lane-count b {
+  color: var(--ink);
+  font-weight: 500;
 }
 
 .ov-lane-repos {
-  font-size: 12.5px;
   overflow: hidden;
+  color: var(--ink-3);
+  font-size: var(--t-sm);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-/* Slot cells: square marks, live (purple) while busy. */
-.ov-slots {
-  align-items: center;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
+/* ─── Repositories ─── */
+
+/* How much of a repo's open work the bot has handled: the bar, then the count. */
+.table td.ov-handled {
+  min-width: 8.5rem;
 }
 
-.ov-slot {
-  background-image: conic-gradient(rgba(255, 255, 255, 0.09) 90deg, transparent 90deg 180deg, rgba(255, 255, 255, 0.09) 180deg 270deg, transparent 270deg);
-  background-size: 2px 2px;
-  box-shadow: inset 0 0 0 1px var(--rb-border-default);
-  display: block;
-  height: 14px;
-  width: 14px;
+.ov-handled > .progress {
+  display: inline-block;
+  width: 4.5rem;
+  margin-right: 0.625rem;
+  vertical-align: middle;
 }
 
-.ov-slot--busy {
-  background: var(--rb-signal);
-  box-shadow: 0 0 10px -2px color-mix(in oklab, var(--rb-signal) 60%, transparent);
+.ov-handled > .mono {
+  font-size: var(--t-sm);
 }
 
-/* ─── Tables ─── */
-
-.ov-cell-target .rb-target-title {
-  max-width: 30ch;
+.table td.ov-num-live {
+  color: var(--purple-ink);
+  font-weight: 500;
 }
 
-.ov-error {
-  color: var(--rb-danger-800);
-  display: block;
-  font-size: 12px;
-  max-width: 38ch;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.table td.ov-num-fault {
+  color: var(--red-ink);
+  font-weight: 500;
 }
 
-.ov-handled {
-  align-items: flex-end;
+.ov-features {
   display: inline-flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 56px;
-}
-
-.ov-handled > .rb-bar-cell {
-  height: 4px;
-}
-
-.ov-live-num {
-  color: var(--rb-signal-900);
-}
-
-.ov-fail-num {
-  color: var(--rb-danger-800);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .ov-run {
-    transition: none;
-  }
-}
-
-.ov-chart {
-  padding: 0 16px 14px;
+  align-items: center;
+  gap: 0.375rem;
+  color: var(--ink-4);
 }

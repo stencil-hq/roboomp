@@ -1,17 +1,21 @@
-// Topbar and sidebar of the console shell.
+// The console's bar and sidebar, for the design system's `Shell`.
 
 import { useLocation } from "@solidjs/router";
-import { createEffect, createMemo, For, on, Show } from "solid-js";
+import { Facts, Icon, NavGroup, NavHeading, NavRow, onHotkey, SearchKey, ShellMenuButton, SidebarCard, StatusDot, ThemeSwitch, type Tone, TopbarSlash } from "@stencil-hq/ui";
+import { createEffect, createMemo, For, Show } from "solid-js";
 import { auth, setAuth } from "../api/auth";
 import { api, runAction } from "../api/client";
 import { fmtDuration, repoPath } from "../api/format";
-import { connection } from "../api/health";
+import { type Connection, connection } from "../api/health";
 import { createNow } from "../api/poll";
-import { Icon, IconButton, NavGroup, NavHeading, NavRow, SearchTrigger, ShellMenuButton, SidebarCard, StatusDot, TopbarSlash, useShellNav } from "../ui";
-import { RobompMark } from "./layout";
+import { RobompMark } from "./brand";
+import { PAGES, pageAt, pageTrail, REPO_ICON } from "./pages";
 import { useApp } from "./state";
 
 const DOCS_URL = "https://github.com/stencil-hq/roboomp#readme";
+
+/** Id of the element the pages render into: the target of the bar's skip link. */
+export const MAIN_ID = "console-main";
 
 /** Ends this browser's console session (DELETE /api/session) and returns to the gate. */
 export async function lockConsole(): Promise<void> {
@@ -19,37 +23,89 @@ export async function lockConsole(): Promise<void> {
   if (result) setAuth("locked");
 }
 
+const LINK: Record<Connection, { tone: Tone; label: string }> = {
+  live: { tone: "purple", label: "Live" },
+  reconnecting: { tone: "red", label: "Reconnecting" },
+  idle: { tone: "neutral", label: "Connecting" },
+};
+
+/** The lockup: roboomp's tile and the console's name (`ROBOMP_BRAND_NAME`, `roboomp` unless an operator set it), leading home. */
+export function Brand(props: { name: string }) {
+  return (
+    <a class="console-brand" href="/" aria-label={`${props.name} overview`}>
+      <RobompMark />
+      <b class="console-brand-word">{props.name}</b>
+    </a>
+  );
+}
+
 export function Topbar() {
   const app = useApp();
-  const state = connection;
+  const location = useLocation();
+  const page = createMemo(() => pageAt(location.pathname));
+  const trail = () => {
+    const current = page();
+    return current ? pageTrail(location.pathname, current) : "";
+  };
+  const openSearch = () => app.setCommandOpen(true);
+  // The Runs list keeps `/` for its own filter field; ⌘K still opens the palette there.
+  const slashIsFree = () => location.pathname !== "/runs";
+  createEffect(() => {
+    if (slashIsFree()) return;
+    onHotkey("mod+k", () => {
+      if (!app.commandOpen()) openSearch();
+    });
+  });
+
   return (
-    <>
-      <ShellMenuButton />
-      <a class="rb-brand" href="/" aria-label="roboomp overview">
-        <RobompMark class="rb-brand-mark" />
-        roboomp
+    <div class="console-bar">
+      {/* The router owns link clicks and would only rewrite the hash: the skip moves focus itself. */}
+      <a
+        class="console-skip"
+        href={`#${MAIN_ID}`}
+        on:click={(event) => {
+          event.preventDefault();
+          document.getElementById(MAIN_ID)?.focus();
+        }}
+      >
+        Skip to content
       </a>
-      <TopbarSlash />
-      <span class="rb-crumb" title={app.config()?.instance.bot_login ? `@${app.config()?.instance.bot_login}` : undefined}>
-        {app.brand()}
-      </span>
-      <span class="rb-topbar-spacer" />
-      <div class="rb-topbar-tools">
-        <SearchTrigger placeholder="Search runs, repos, pages…" onClick={() => app.setCommandOpen(true)} />
-        <span class="rb-live" data-state={state()} role="status" aria-live="polite">
-          <StatusDot tone={state() === "live" ? "live" : state() === "reconnecting" ? "warning" : "idle"} ping={state() === "live"} />
-          <span class="rb-live-word">{state() === "live" ? "live" : state() === "reconnecting" ? "reconnecting" : "connecting"}</span>
-        </span>
-        <Show when={auth() === "unlocked"}>
-          <IconButton label="Lock console" onClick={() => void lockConsole()}>
-            <Icon name="lock" />
-          </IconButton>
+      <ShellMenuButton />
+      <Brand name={app.brand()} />
+      <nav class="console-crumbs" aria-label="Location">
+        <Show when={page()}>
+          {(current) => (
+            <>
+              <TopbarSlash />
+              <a class="console-crumb console-crumb--page" href={current().path} aria-current={trail() ? undefined : "page"}>
+                {current().label}
+              </a>
+            </>
+          )}
         </Show>
-        <a class="rb-icon-btn" href={DOCS_URL} target="_blank" rel="noopener noreferrer" aria-label="Documentation" title="Documentation">
-          <Icon name="book" />
+        <Show when={trail()}>
+          <TopbarSlash />
+          <span class="console-crumb console-crumb--trail mono" aria-current="page" title={trail()}>
+            {trail()}
+          </span>
+        </Show>
+      </nav>
+      <div class="console-bar-end">
+        <span class="console-link" role="status" aria-live="polite">
+          <StatusDot tone={LINK[connection()].tone} ping={connection() === "live"} label={LINK[connection()].label} />
+        </span>
+        <SearchKey open={app.commandOpen()} onOpen={openSearch} label="Search runs, repositories and pages" hotkeys={slashIsFree()} />
+        <ThemeSwitch />
+        <Show when={auth() === "unlocked"}>
+          <button type="button" class="console-key" aria-label="Lock console" title="Lock console" onClick={() => void lockConsole()}>
+            <Icon name="lock" size={14} aria-hidden="true" />
+          </button>
+        </Show>
+        <a class="console-key" href={DOCS_URL} target="_blank" rel="noopener noreferrer" aria-label="Documentation" title="Documentation">
+          <Icon name="book" size={14} aria-hidden="true" />
         </a>
       </div>
-    </>
+    </div>
   );
 }
 
@@ -58,9 +114,7 @@ export function Sidebar() {
   const location = useLocation();
   const now = createNow(30_000);
   const path = () => location.pathname;
-  const nav = useShellNav();
-  createEffect(on(path, () => nav.setOpen(false), { defer: true }));
-  const under = (prefix: string) => path() === prefix || path().startsWith(`${prefix}/`);
+  const current = createMemo(() => pageAt(path()));
   const counts = () => app.overview.data()?.counts;
   const repoCounts = createMemo(() => {
     const out = new Map<string, number>();
@@ -69,80 +123,64 @@ export function Sidebar() {
   });
   const repos = () => app.config()?.repos ?? app.overview.data()?.repos.map((r) => r.repo) ?? [];
   const lanes = () => app.overview.data()?.lanes ?? app.config()?.lanes ?? [];
-  const uptime = () => {
-    const started = app.config()?.instance.started_at;
-    return started ? fmtDuration((now() - Date.parse(started)) / 1000) : null;
+  // A count is shown only when there is something to count: an idle sidebar stays quiet.
+  const pageCount = (pagePath: string) => (pagePath === "/queue" ? counts()?.queued : pagePath === "/runs" ? counts()?.running : 0) || undefined;
+  const facts = () => {
+    const instance = app.config()?.instance;
+    const items: { label: string; value: string; mono: boolean }[] = [];
+    if (instance?.bot_login) items.push({ label: "Bot", value: `@${instance.bot_login}`, mono: true });
+    if (instance?.started_at) items.push({ label: "Uptime", value: fmtDuration((now() - Date.parse(instance.started_at)) / 1000), mono: true });
+    for (const lane of lanes()) {
+      items.push({ label: lane.name, value: `${lane.running}/${lane.capacity}${lane.queued ? ` · ${lane.queued} queued` : ""}`, mono: true });
+    }
+    return items;
   };
 
   return (
     <>
-      <NavGroup label="Operate">
+      <NavGroup>
         <NavHeading>Operate</NavHeading>
-        <NavRow href="/" active={path() === "/"} icon={<Icon name="home" />}>
-          Overview
-        </NavRow>
-        <NavRow href="/queue" active={under("/queue")} icon={<Icon name="queue" />} count={counts()?.queued}>
-          Queue
-        </NavRow>
-        <NavRow href="/runs" active={under("/runs")} icon={<Icon name="activity" />} count={counts()?.running}>
-          Runs
-        </NavRow>
-        <NavRow href="/logs" active={under("/logs")} icon={<Icon name="terminal" />}>
-          Logs
-        </NavRow>
+        <For each={PAGES.filter((page) => page.path !== "/repos" && page.path !== "/setup")}>
+          {(page) => (
+            <NavRow href={page.path} active={current() === page} icon={page.icon} count={pageCount(page.path)}>
+              {page.label}
+            </NavRow>
+          )}
+        </For>
       </NavGroup>
 
-      <NavGroup label="Repositories">
-        <NavHeading
-          action={
-            <a href="/repos" aria-label="All repositories" title="All repositories">
-              <Icon name="grid" size={14} />
-            </a>
-          }
-        >
-          Repositories
-        </NavHeading>
-        <Show when={path() === "/repos"}>
-          <NavRow href="/repos" active icon={<Icon name="grid" />}>
-            All repositories
-          </NavRow>
-        </Show>
+      <NavGroup>
+        <NavHeading>Repositories</NavHeading>
+        <NavRow href="/repos" active={path() === "/repos"} icon="grid">
+          All repositories
+        </NavRow>
         <For each={repos()}>
           {(repo) => (
-            <NavRow href={repoPath(repo)} active={under(repoPath(repo))} icon={<Icon name="repo" />} count={repoCounts().get(repo)} mono title={repo}>
+            <NavRow
+              class="mono"
+              href={repoPath(repo)}
+              active={path() === repoPath(repo) || path().startsWith(`${repoPath(repo)}/`)}
+              icon={REPO_ICON}
+              count={repoCounts().get(repo) || undefined}
+              title={repo}
+            >
               {repo}
             </NavRow>
           )}
         </For>
       </NavGroup>
 
-      <NavGroup label="Configure">
+      <NavGroup>
         <NavHeading>Configure</NavHeading>
-        <NavRow href="/setup" active={under("/setup")} icon={<Icon name="settings" />}>
+        <NavRow href="/setup" active={current()?.path === "/setup"} icon="settings">
           Setup
         </NavRow>
       </NavGroup>
 
-      <SidebarCard title={app.config() ? `roboomp ${app.config()?.instance.version}` : "roboomp"} icon={<Icon name="robot" size={14} />}>
-        <div class="rb-side-meta">
-          <Show when={uptime()}>
-            <div class="rb-side-meta-row">
-              <span>Uptime</span>
-              <b>{uptime()}</b>
-            </div>
-          </Show>
-          <For each={lanes()}>
-            {(lane) => (
-              <div class="rb-side-meta-row">
-                <span class="rb-truncate">Lane {lane.name}</span>
-                <b>
-                  {lane.running}/{lane.capacity}
-                  <Show when={lane.queued}>{` · ${lane.queued}q`}</Show>
-                </b>
-              </div>
-            )}
-          </For>
-        </div>
+      <SidebarCard class="console-instance" title={app.config() ? `roboomp ${app.config()?.instance.version}` : "roboomp"} icon="server">
+        <Show when={facts().length} fallback="Reading the instance…">
+          <Facts items={facts()} />
+        </Show>
       </SidebarCard>
     </>
   );

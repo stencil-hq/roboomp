@@ -1,15 +1,15 @@
-// Root: router (history mode), auth gate, app state, shell chrome, ⌘K, toasts.
+// Root: router (history mode), auth gate, app state, the chassis, ⌘K, toasts.
 
 import { Route, Router, type RouteSectionProps } from "@solidjs/router";
-import { lazy } from "solid-js";
+import { LinkButton, Shell, StatusPage, Toaster, theme } from "@stencil-hq/ui";
+import { createEffect, lazy } from "solid-js";
 import OverviewPage from "../pages/overview";
-import { Button, Shell, Toaster } from "../ui";
 import { AuthGate } from "./AuthGate";
-import { Sidebar, Topbar } from "./Chrome";
+import { MAIN_ID, Sidebar, Topbar } from "./Chrome";
 import { CommandPalette, TriageDialog } from "./Commands";
-import { Placeholder } from "./Placeholder";
+import { useTitle } from "./kit";
 import { AppProvider } from "./state";
-import "./app.css";
+import "./console.css";
 
 const QueuePage = lazy(() => import("../pages/queue"));
 const RunsPage = lazy(() => import("../pages/runs"));
@@ -20,12 +20,20 @@ const RepoPage = lazy(() => import("../pages/repo"));
 const SetupPage = lazy(() => import("../pages/setup"));
 
 function Root(props: RouteSectionProps) {
+  // The browser's own chrome follows the wall: the flip has already swapped the tokens when `theme` changes.
+  createEffect(() => {
+    theme();
+    const wall = getComputedStyle(document.documentElement).getPropertyValue("--wall").trim();
+    if (wall) document.querySelector('meta[name="theme-color"]')?.setAttribute("content", wall);
+  });
   return (
     <>
       <AuthGate>
         <AppProvider>
           <Shell topbar={<Topbar />} sidebar={<Sidebar />}>
-            {props.children}
+            <div id={MAIN_ID} class="console-main" tabIndex={-1}>
+              {props.children}
+            </div>
           </Shell>
           <CommandPalette />
           <TriageDialog />
@@ -37,15 +45,19 @@ function Root(props: RouteSectionProps) {
 }
 
 function NotFound() {
+  useTitle(() => "Not found");
   return (
-    <Placeholder crumb="404" title="Not found" icon="ban">
-      <span>Nothing lives at this address.</span>
-      <span class="rb-row">
-        <Button href="/" variant="secondary" size="sm">
+    <StatusPage
+      code="404"
+      title="Not found"
+      actions={
+        <LinkButton href="/" icon="home">
           Back to overview
-        </Button>
-      </span>
-    </Placeholder>
+        </LinkButton>
+      }
+    >
+      Nothing lives at this address.
+    </StatusPage>
   );
 }
 

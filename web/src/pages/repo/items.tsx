@@ -3,14 +3,14 @@
 // appends cursor pages that stay until the filters change.
 
 import { useSearchParams } from "@solidjs/router";
+import { Badge, Button, Chip, EmptyState, Icon, Input, Pane, SegmentedControl, Table, Td, Th } from "@stencil-hq/ui";
 import { createEffect, createMemo, createSignal, Index, on, onCleanup, Show } from "solid-js";
 import { ApiError, api } from "../../api/client";
-import { fmtCount, fmtRelative, fmtTimestamp, runPath, stateLabel, stateTone } from "../../api/format";
+import { fmtCount, fmtRelative, fmtTimestamp, runPath } from "../../api/format";
 import { createPoll } from "../../api/poll";
 import type { RepoItem } from "../../api/types";
-import { Badge, Button, Card, Chip, EmptyState, Icon, Input, SegmentedControl, StatusDot, Table, Td, Th, Tr } from "../../ui";
+import { Loading, StateMark, Toolbar, Unreachable } from "../../app/kit";
 import { type ItemFilters, itemsQuery, labelsView, mergeItems, parseItemFilters, robompBadge } from "./model";
-import { Unreachable } from "./panels";
 
 const PAGE = 100;
 
@@ -69,10 +69,9 @@ export function ItemsTab(props: { repo: string; now: number }) {
   createEffect(on(() => search.q, (q) => q !== draft().trim() && setDraft(q ?? ""), { defer: true }));
 
   return (
-    <div class="rb-stack">
-      <div class="rd-toolbar rb-rise rb-stagger-1">
+    <>
+      <Toolbar>
         <SegmentedControl
-          size="sm"
           aria-label="Item state"
           items={[
             { id: "open", label: "Open" },
@@ -82,117 +81,117 @@ export function ItemsTab(props: { repo: string; now: number }) {
           onChange={(state) => setSearch({ state: state === "open" ? undefined : state }, { replace: true })}
         />
         <SegmentedControl
-          size="sm"
           aria-label="Item kind"
           items={[
             { id: "all", label: "Issues + PRs" },
-            { id: "issue", label: "Issues", icon: <Icon name="issue" size={14} /> },
-            { id: "pr", label: "PRs", icon: <Icon name="git-pr" size={14} /> },
+            { id: "issue", label: "Issues" },
+            { id: "pr", label: "PRs" },
           ]}
           value={filters().kind}
           onChange={(kind) => setSearch({ kind: kind === "all" ? undefined : kind }, { replace: true })}
         />
         <Input
-          class="rd-search"
-          size="sm"
+          class="is-wide"
           type="search"
           placeholder="Search title or #number"
           aria-label="Search items"
-          prefix={<Icon name="search" size={14} />}
+          prefix={<Icon name="search" size={14} aria-hidden="true" />}
           value={draft()}
           onInput={(event) => onSearch(event.currentTarget.value)}
+          spellcheck={false}
+          autocomplete="off"
         />
-        <span class="rd-toolbar-meta rb-muted">
-          <Show when={first.data()}>
+        <span class="console-toolbar-gap" />
+        <Show when={first.data()}>
+          <span class="console-toolbar-note" role="status">
             {fmtCount(items().length)} shown{cursor() ? " · more available" : ""}
-          </Show>
-        </span>
-      </div>
+          </span>
+        </Show>
+      </Toolbar>
 
-      <Card flush class="rb-rise rb-stagger-2">
+      <Pane bleed>
         <Show
           when={items().length}
           fallback={
-            first.error() && !first.data() ? (
-              <Unreachable what="Items" onRetry={() => void first.refresh()} />
-            ) : (
-              <EmptyState compact icon="inbox" title={!first.data() ? "Loading…" : filters().q ? "No items match" : filters().state === "open" ? "No open items" : "No items in the index"}>
-                <Show when={first.data() && filters().q}>Nothing matches “{filters().q}”. Search covers titles and exact numbers.</Show>
-                <Show when={first.data() && !filters().q}>The issue index is synced from the forge; check the sync time above.</Show>
+            <Show when={first.data()} fallback={<Show when={first.error()} fallback={<Loading lines={8} />}>{(error) => <Unreachable what="items" detail={error().detail} onRetry={() => void first.refresh()} />}</Show>}>
+              <EmptyState icon="filter" title={filters().q ? "No items match" : filters().state === "open" ? "No open items" : "No items in the index"}>
+                <Show when={filters().q} fallback="The issue index is synced from the forge; check the sync time above.">
+                  Nothing matches “{filters().q}”. Search covers titles and exact numbers.
+                </Show>
               </EmptyState>
-            )
+            </Show>
           }
         >
-          <Table dense class="rd-items">
+          <Table dense class="console-page-table re-items" aria-label="Issues and pull requests">
             <thead>
               <tr>
                 <Th num>#</Th>
-                <Th>
-                  <span class="rb-sr-only">Kind</span>
-                </Th>
+                <Th>Kind</Th>
                 <Th>Title</Th>
-                <Th>Author</Th>
+                <Th class="console-wide">Author</Th>
                 <Th>roboomp</Th>
                 <Th>Latest run</Th>
-                <Th num>Updated</Th>
+                <Th num class="console-wide">
+                  Updated
+                </Th>
               </tr>
             </thead>
             <tbody>
-              <Index each={items()}>
-                {(item, i) => <ItemRow item={item()} now={props.now} index={i} />}
-              </Index>
+              <Index each={items()}>{(item) => <ItemRow item={item()} now={props.now} />}</Index>
             </tbody>
           </Table>
           <Show when={cursor()}>
-            <div class="rb-load-more">
-              <Button size="sm" busy={loadingMore()} icon={<Icon name="chevron-down" size={14} />} onClick={() => void loadMore()}>
+            <div class="re-more">
+              <Button busy={loadingMore()} icon="arrow-down" onClick={() => void loadMore()}>
                 Load {PAGE} more
               </Button>
             </div>
           </Show>
         </Show>
-      </Card>
-    </div>
+      </Pane>
+    </>
   );
 }
 
-function ItemRow(props: { item: RepoItem; now: number; index: number }) {
+function ItemRow(props: { item: RepoItem; now: number }) {
   const labels = () => labelsView(props.item.labels);
   const closed = () => props.item.state !== "open";
   return (
-    <Tr class="rb-rise" style={{ "--i": Math.min(props.index, 14) + 2 }}>
-      <Td num>
-        <a class="rd-num" href={props.item.html_url} target="_blank" rel="noreferrer" title="Open on the forge">
+    <tr>
+      <Td num mono>
+        <a class="console-ref" href={props.item.html_url} target="_blank" rel="noreferrer" title="Open on the forge">
           {props.item.number}
         </a>
       </Td>
-      <Td class="rd-kind">
-        <span classList={{ "rd-kind--pr": props.item.is_pr, "rd-kind--closed": closed() }} title={`${props.item.is_pr ? "Pull request" : "Issue"}${closed() ? ` · ${props.item.state_reason || props.item.state}` : ""}`}>
-          <Icon name={props.item.is_pr ? "git-pr" : "issue"} size={14} label={props.item.is_pr ? "Pull request" : "Issue"} />
-        </span>
+      <Td class={props.item.is_pr ? "re-kind is-pr" : "re-kind"} title={`${props.item.is_pr ? "Pull request" : "Issue"}${closed() ? ` · ${props.item.state_reason || props.item.state}` : ""}`}>
+        {props.item.is_pr ? "PR" : "Issue"}
       </Td>
-      <Td class="rd-title-cell">
-        <div class="rd-title-line">
-          <span class="rd-item-title" classList={{ "rb-muted": closed() }} title={props.item.title}>
+      <Td class="console-cell-title">
+        <span class="re-title-line">
+          <span class="re-item-title" classList={{ "console-quiet": closed() }} title={props.item.title}>
             {props.item.title}
           </span>
           <Show when={closed()}>
             <Badge>{props.item.state_reason === "not_planned" ? "Not planned" : "Closed"}</Badge>
           </Show>
-          <Index each={labels().shown}>{(label) => <Chip class="rd-label">{label()}</Chip>}</Index>
-          <Show when={labels().more}>
-            <Chip class="rd-label" title={props.item.labels.slice(3).join(", ")}>
-              +{labels().more}
-            </Chip>
-          </Show>
-        </div>
+          <span class="re-labels" title={props.item.labels.join(", ")}>
+            <Index each={labels().shown}>{(label) => <Chip>{label()}</Chip>}</Index>
+            <Show when={labels().more}>
+              <Chip>+{labels().more}</Chip>
+            </Show>
+          </span>
+        </span>
       </Td>
-      <Td class="rd-author">{props.item.author ?? "—"}</Td>
+      <Td mono class="console-wide console-clip console-quiet" title={props.item.author ?? undefined}>
+        {props.item.author ?? "—"}
+      </Td>
       <Td>
-        <Show when={props.item.robomp} fallback={<span class="rb-muted">untouched</span>}>
+        <Show when={props.item.robomp} fallback={<span class="console-quiet">untouched</span>}>
           {(robomp) => (
-            <span class="rb-row rd-nowrap">
-              <Badge tone={robompBadge(robomp()).tone}>{robompBadge(robomp()).label}</Badge>
+            <span class="re-inline is-row">
+              <Badge tone={robompBadge(robomp()).tone} dot={robompBadge(robomp()).tone === "purple"}>
+                {robompBadge(robomp()).label}
+              </Badge>
               <Show when={robomp().classification}>
                 <Chip>{robomp().classification}</Chip>
               </Show>
@@ -201,18 +200,17 @@ function ItemRow(props: { item: RepoItem; now: number; index: number }) {
         </Show>
       </Td>
       <Td>
-        <Show when={props.item.latest_run} fallback={<span class="rb-muted">—</span>}>
+        <Show when={props.item.latest_run} fallback={<span class="console-quiet">—</span>}>
           {(run) => (
-            <a class={`rd-run rb-status rb-status--${stateTone(run().state)}`} href={runPath(run().delivery_id)} title={`${run().kind} · ${fmtTimestamp(run().received_at)}`}>
-              <StatusDot tone={stateTone(run().state)} />
-              {stateLabel(run().state)}
+            <a class="re-run" href={runPath(run().delivery_id)} title={`${run().kind} · ${fmtTimestamp(run().received_at)}`}>
+              <StateMark state={run().state} />
             </a>
           )}
         </Show>
       </Td>
-      <Td num title={fmtTimestamp(props.item.updated_at)}>
+      <Td num class="console-wide" title={fmtTimestamp(props.item.updated_at)}>
         {fmtRelative(props.item.updated_at, props.now)}
       </Td>
-    </Tr>
+    </tr>
   );
 }

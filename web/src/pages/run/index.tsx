@@ -1,9 +1,26 @@
-// Run detail: header with state and actions, a metadata grid, and tabs on a
-// sticky bar (`?tab=`): live Trace, host Tool audit, webhook Payload, the
-// Error traceback (only when there is one) and History (other runs of the
-// same issue).
+// Run detail: a masthead with the run's title and keys, a state sign, the
+// run's facts in a side column, and tabs on a docked strip (`?tab=`): live
+// Trace, host Tool audit, webhook Payload, the Error traceback (only when
+// there is one) and History (other runs of the same issue).
 
 import { useParams, useSearchParams } from "@solidjs/router";
+import {
+  Badge,
+  Button,
+  CodeBlock,
+  CopyButton,
+  EmptyState,
+  Facts,
+  Highlight,
+  LinkButton,
+  Masthead,
+  Pane,
+  StatusPage,
+  Table,
+  Td,
+  Th,
+  Wall,
+} from "@stencil-hq/ui";
 import { createMemo, createSignal, Index, type JSX, Match, Show, Switch } from "solid-js";
 import { api, runAction } from "../../api/client";
 import {
@@ -13,24 +30,31 @@ import {
   fmtDuration,
   fmtRelative,
   fmtTimestamp,
+  forgeUrl,
   isActive,
   kindLabel,
   runPath,
   runTarget,
+  runTone,
   shortId,
+  shortModel,
+  stateLabel,
 } from "../../api/format";
 import { createNow, createPoll } from "../../api/poll";
-import type { RunDetailResponse, RunSummary, ToolCall, ToolsResponse } from "../../api/types";
-import { createConfirm } from "../../app/confirm";
-import { PageHeader, RunStateBadge, RunStateLine, useTitle } from "../../app/layout";
+import type { RunDetailResponse, RunSummary, ToolsResponse } from "../../api/types";
+import { cancelRunRequest, createConfirm } from "../../app/confirm";
+import { FoldMark, followRow, Loading, StateMark, TabStrip, Unreachable, useTitle } from "../../app/kit";
 import { useApp } from "../../app/state";
-import { Badge, Button, Callout, Card, CodeBlock, CopyButton, EmptyState, Icon, IconButton, Table, Tabs, Td, Th, Tr } from "../../ui";
 import { TraceTimeline } from "./Timeline";
 import { prettyJson, summarizeArgs } from "./trace";
 import "./run.css";
 
 type TabId = "trace" | "tools" | "payload" | "error" | "history";
 const TAB_IDS: TabId[] = ["trace", "tools", "payload", "error", "history"];
+
+/** Columns of the reading column and of the facts beside it. */
+const MAIN = 11;
+const SIDE = 5;
 
 export default function RunPage() {
   const app = useApp();
@@ -64,13 +88,13 @@ export default function RunPage() {
 
   const tabs = createMemo(() => {
     const d = data();
-    const items: { id: TabId; label: string; count?: number | null }[] = [
+    const items: { id: TabId; label: string; count?: number }[] = [
       { id: "trace", label: "Trace" },
       { id: "tools", label: "Tool audit" },
       { id: "payload", label: "Payload" },
     ];
     if (d?.last_error) items.push({ id: "error", label: "Error" });
-    items.push({ id: "history", label: "History", count: d ? d.related.length : null });
+    items.push(d ? { id: "history", label: "History", count: d.related.length } : { id: "history", label: "History" });
     return items;
   });
   const tab = (): TabId => {
@@ -87,11 +111,9 @@ export default function RunPage() {
     const r = run();
     if (!r) return;
     const ok = await confirm.ask({
-      eyebrow: "Retry",
       title: `Requeue ${runTarget(r)}?`,
-      body: <p class="rd-confirm">A new attempt joins the back of the {r.lane ?? "lane"} queue with the same payload. Attempt {r.attempts + 1}.</p>,
+      body: `A new attempt joins the back of the ${r.lane ?? "lane"} queue with the same payload. Attempt ${r.attempts + 1}.`,
       confirm: "Requeue",
-      tone: "primary",
     });
     if (!ok) return;
     setBusy("retry");
@@ -103,17 +125,7 @@ export default function RunPage() {
     const r = run();
     if (!r) return;
     const running = r.state === "running";
-    const ok = await confirm.ask({
-      eyebrow: running ? "Running" : "Queued",
-      title: running ? `Cancel ${runTarget(r)}?` : `Drop ${runTarget(r)} from the queue?`,
-      body: running ? (
-        <p class="rd-confirm">The worker stops at its next checkpoint and the run ends as failed (cancelled).</p>
-      ) : (
-        <p class="rd-confirm">The run is marked skipped ("cancelled by operator") and never claimed.</p>
-      ),
-      confirm: running ? "Cancel run" : "Drop from queue",
-    });
-    if (!ok) return;
+    if (!(await confirm.ask(cancelRunRequest(r)))) return;
     setBusy("cancel");
     const result = await runAction(() => api.cancel(r.delivery_id), running ? "Cancel requested" : `Dropped ${runTarget(r)}`);
     setBusy(null);
@@ -126,204 +138,123 @@ export default function RunPage() {
     return r.state === "running" ? (elapsedSeconds(r.started_at, now()) ?? r.duration_seconds) : r.duration_seconds;
   };
 
+  // The panes' heads dock under the tab strip.
+  const [dock, setDock] = createSignal(0);
+
   return (
     <Switch>
-      <Match when={!data() && detail.error()}>
-        {(error) => (
-          <div class="rb-page">
-            <PageHeader crumb="runs" title={error().status === 404 ? "Run not found" : "Can't load this run"} />
-            <Card class="rb-rise rb-stagger-1">
-              <EmptyState
-                icon={error().status === 404 ? "ban" : "alert"}
-                title={error().status === 404 ? `No run with delivery ${id()}` : "The roboomp server did not answer"}
-                action={
-                  <Show
-                    when={error().status === 404}
-                    fallback={
-                      <Button size="sm" icon={<Icon name="refresh" size={14} />} onClick={() => void refresh()}>
-                        Retry now
-                      </Button>
-                    }
-                  >
-                    <Button size="sm" href="/runs">
-                      All runs
-                    </Button>
-                  </Show>
-                }
-              >
-                <span class="rb-mono">{error().detail}</span>
-              </EmptyState>
-            </Card>
-          </div>
-        )}
+      <Match when={!data() && detail.error()?.status === 404}>
+        <StatusPage
+          code="404"
+          title="Run not found"
+          actions={
+            <LinkButton href="/runs" icon="activity">
+              All runs
+            </LinkButton>
+          }
+        >
+          No run has the delivery id <span class="mono">{id()}</span>. Old runs are pruned with their workspace.
+        </StatusPage>
       </Match>
       <Match when={!data()}>
-        <div class="rb-page">
-          <PageHeader crumb="runs" title={<span class="rb-mono">{shortId(id())}</span>}>
-            Loading run…
-          </PageHeader>
-        </div>
+        <Wall>
+          <Masthead cols={MAIN} rows={3} eyebrow="Run" title={<span class="console-title mono">{shortId(id())}</span>} />
+          <Pane code="RUN" title="State" cols={SIDE} rows={3}>
+            <Loading lines={3} />
+          </Pane>
+          <Pane code="TRC" title="Trace">
+            <Show when={detail.error()} fallback={<Loading lines={8} />}>
+              {(error) => <Unreachable what="this run" detail={error().detail} onRetry={() => void refresh()} />}
+            </Show>
+          </Pane>
+        </Wall>
       </Match>
       <Match when={data()}>
         {(d) => (
-          <div class="rd">
-            <div class="rb-page-hero rd-head">
-              <PageHeader
-                crumb="runs"
+          <div class="console-page" style={{ "--console-dock": `${dock()}px` }}>
+            <Wall>
+              <Masthead
+                cols={MAIN}
+                rows={3}
+                eyebrow={`Run / ${runTarget(d().run)}`}
                 title={
-                  <>
-                    <span class="rd-title">{d().run.title ?? runTarget(d().run)}</span>
-                    <RunStateBadge state={d().run.state} />
-                  </>
+                  <span class="console-title rd-title" title={d().run.title ?? undefined}>
+                    {d().run.title ?? runTarget(d().run)}
+                  </span>
                 }
                 actions={
                   <>
-                    <Button variant="ghost" size="sm" href={`/logs?delivery=${encodeURIComponent(d().run.delivery_id)}`} icon={<Icon name="terminal" size={14} />}>
-                      Logs
-                    </Button>
-                    <Show when={d().run.html_url}>
-                      <Button variant="ghost" size="sm" href={d().run.html_url!} target="_blank" rel="noreferrer" icon={<Icon name="external" size={14} />}>
-                        Forge
-                      </Button>
-                    </Show>
                     <Show when={app.canMutate()}>
                       <Show when={isActive(d().run.state)}>
-                        <Button variant="danger" busy={busy() === "cancel"} icon={<Icon name="x" size={14} />} onClick={() => void cancel()}>
+                        <Button variant="danger" busy={busy() === "cancel"} icon="x" onClick={() => void cancel()}>
                           {d().run.state === "running" ? "Cancel run" : "Drop from queue"}
                         </Button>
                       </Show>
                       <Show when={!isActive(d().run.state)}>
-                        <Button variant="primary" busy={busy() === "retry"} icon={<Icon name="refresh" size={14} />} onClick={() => void retry()}>
+                        <Button variant="primary" busy={busy() === "retry"} icon="refresh" onClick={() => void retry()}>
                           Retry
                         </Button>
                       </Show>
                     </Show>
+                    <LinkButton href={`/logs?delivery=${encodeURIComponent(d().run.delivery_id)}`} icon="terminal">
+                      Logs
+                    </LinkButton>
+                    <Show when={d().run.html_url}>
+                      <LinkButton variant="ghost" href={d().run.html_url!} target="_blank" rel="noreferrer" trailingIcon="external">
+                        Forge
+                      </LinkButton>
+                    </Show>
                   </>
                 }
-              >
-                <span class="rd-lede">
-                  <Show when={d().run.issue_key} fallback={<span class="rb-mono">{d().run.repo ?? "no repo"}</span>}>
-                    <Show when={d().run.html_url} fallback={<span class="rb-mono">{d().run.issue_key}</span>}>
-                      <a class="rb-mono rb-link" href={d().run.html_url!} target="_blank" rel="noreferrer">
-                        {d().run.issue_key}
-                      </a>
-                    </Show>
-                  </Show>
-                  <span class="rb-sep">·</span>
-                  {kindLabel(d().run.kind)}
-                  <Show when={d().run.author}>
-                    <span class="rb-sep">·</span>
-                    by <span class="rb-mono">{d().run.author}</span>
-                  </Show>
-                </span>
-              </PageHeader>
+              />
+              <StateSign
+                run={d().run}
+                duration={duration()}
+                fault={d().run.state === "failed" ? (d().run.error_summary ?? firstLine(d().last_error)) : undefined}
+                onTraceback={d().last_error && tab() !== "error" ? () => setTab("error") : undefined}
+              />
 
-              <Show when={d().run.state === "failed" && (d().run.error_summary || d().last_error)}>
-                <Callout tone="danger" lead="Failed." class="rd-fail rb-rise rb-stagger-2">
-                  <span class="rb-mono rd-fail-text">{d().run.error_summary ?? firstLine(d().last_error)}</span>{" "}
-                  <Show when={d().last_error}>
-                    <button type="button" class="rb-link rd-fail-link" onClick={() => setTab("error")}>
-                      Full traceback
-                    </button>
-                  </Show>
-                </Callout>
+              <Pane code="RUN" title="Facts" cols={SIDE} col={MAIN + 1} row={5}>
+                <RunFacts detail={d()} now={now()} forge={app.forgeUrl()} />
+              </Pane>
+
+              <TabStrip label="Run sections" items={tabs()} value={tab()} onChange={setTab} onHeight={setDock} />
+
+              {/* The trace stays mounted behind the other tabs, so its stream and its place survive a look elsewhere. */}
+              <Show when={d().run.delivery_id} keyed>
+                <TraceTimeline
+                  delivery={d().run.delivery_id}
+                  state={d().run.state}
+                  available={d().trace_available}
+                  visible={tab() === "trace"}
+                  cols={MAIN}
+                  onStateChange={() => void refresh()}
+                />
               </Show>
-
-              <Card class="rd-meta rb-rise rb-stagger-2">
-                <dl class="rb-kv">
-                  <Meta label="Delivery">
-                    <span class="rd-copyable">
-                      <span class="rb-truncate" title={d().run.delivery_id}>
-                        {d().run.delivery_id}
-                      </span>
-                      <CopyButton text={d().run.delivery_id} label="Copy delivery id" />
-                    </span>
-                  </Meta>
-                  <Meta label="Event">{d().run.action ? `${d().run.event_type}.${d().run.action}` : d().run.event_type}</Meta>
-                  <Meta label="Lane">{d().run.lane ?? "—"}</Meta>
-                  <Meta label="Model" title={d().run.model ?? undefined}>
-                    {d().run.model ?? "—"}
-                  </Meta>
-                  <Meta label="Attempts">{d().run.attempts}</Meta>
-                  <Meta label="Received" title={`${fmtTimestamp(d().run.received_at)} UTC`}>
-                    {fmtRelative(d().run.received_at, now())}
-                  </Meta>
-                  <Meta label="Started" title={d().run.started_at ? `${fmtTimestamp(d().run.started_at)} UTC` : undefined}>
-                    {d().run.started_at ? fmtTimestamp(d().run.started_at) : "—"}
-                  </Meta>
-                  <Meta label="Finished" title={d().run.finished_at ? `${fmtTimestamp(d().run.finished_at)} UTC` : undefined}>
-                    {d().run.finished_at ? fmtTimestamp(d().run.finished_at) : "—"}
-                  </Meta>
-                  <Meta label="Duration" live={d().run.state === "running"}>
-                    {fmtDuration(duration())}
-                  </Meta>
-                  <Meta label="Branch" title={d().issue?.branch ?? undefined}>
-                    {d().issue?.branch ?? "—"}
-                  </Meta>
-                  <Meta label="Pull request">
-                    <Show when={d().run.pr_number ?? d().issue?.pr_number} fallback="—">
-                      {(pr) => (
-                        <Show when={d().run.repo} fallback={`#${pr()}`}>
-                          <a class="rb-link" href={`${app.forgeUrl().replace(/\/+$/, "")}/${d().run.repo}/pull/${pr()}`} target="_blank" rel="noreferrer">
-                            #{pr()}
-                          </a>
-                        </Show>
-                      )}
-                    </Show>
-                  </Meta>
-                  <Meta label="Issue state">
-                    {[d().run.issue_state, d().run.classification].filter(Boolean).join(" · ") || "—"}
-                  </Meta>
-                </dl>
-              </Card>
-            </div>
-
-            <div class="rb-sticky-bar rd-tabbar">
-              <Tabs idPrefix="rd" aria-label="Run sections" items={tabs()} value={tab()} onChange={setTab} />
-            </div>
-
-            <div class="rb-page rd-panel">
-              <div role="tabpanel" id="rd-panel-trace" aria-labelledby="rd-tab-trace" hidden={tab() !== "trace"}>
-                <Show when={d().run.delivery_id} keyed>
-                  <TraceTimeline
-                    delivery={d().run.delivery_id}
-                    state={d().run.state}
-                    available={d().trace_available}
-                    visible={tab() === "trace"}
-                    onStateChange={() => void refresh()}
-                  />
-                </Show>
-              </div>
               <Switch>
                 <Match when={tab() === "tools"}>
-                  <div role="tabpanel" id="rd-panel-tools" aria-labelledby="rd-tab-tools">
-                    <ToolsTab delivery={d().run.delivery_id} active={isActive(d().run.state)} started={d().run.started_at !== null} />
-                  </div>
+                  <ToolsPane delivery={d().run.delivery_id} active={isActive(d().run.state)} started={d().run.started_at !== null} />
                 </Match>
                 <Match when={tab() === "payload"}>
-                  <div role="tabpanel" id="rd-panel-payload" aria-labelledby="rd-tab-payload" class="rb-rise">
-                    <CodeBlock filename={`${d().run.event_type}${d().run.action ? `.${d().run.action}` : ""} payload`} copy>
-                      {prettyJson(d().payload)}
-                    </CodeBlock>
-                  </div>
+                  <Pane code="PLD" title="Webhook payload" cols={MAIN} col={1} tools={<span class="stencil">{d().run.event_type}{d().run.action ? `.${d().run.action}` : ""}</span>}>
+                    <Json value={d().payload} name="payload.json" />
+                  </Pane>
                 </Match>
                 <Match when={tab() === "error" && d().last_error}>
                   {(error) => (
-                    <div role="tabpanel" id="rd-panel-error" aria-labelledby="rd-tab-error" class="rb-rise">
-                      <CodeBlock class="rd-traceback" filename="last_error" copy>
+                    <Pane code="ERR" title="Last error" cols={MAIN} col={1}>
+                      <CodeBlock class="rd-traceback" filename="last_error" copy={error()}>
                         {error()}
                       </CodeBlock>
-                    </div>
+                    </Pane>
                   )}
                 </Match>
                 <Match when={tab() === "history"}>
-                  <div role="tabpanel" id="rd-panel-history" aria-labelledby="rd-tab-history">
-                    <HistoryTab runs={d().related} issueKey={d().run.issue_key} now={now()} />
-                  </div>
+                  <HistoryPane runs={d().related} issueKey={d().run.issue_key} now={now()} />
                 </Match>
               </Switch>
-            </div>
-            {confirm.view()}
+              {confirm.view()}
+            </Wall>
           </div>
         )}
       </Match>
@@ -331,20 +262,130 @@ export default function RunPage() {
   );
 }
 
-function Meta(props: { label: string; title?: string; live?: boolean; children: JSX.Element }) {
+// ─── State sign ───
+
+/** The run's state as one word at signage scale, with how long it has taken and, for a failure, why. */
+function StateSign(props: { run: RunSummary; duration: number | null; fault?: string | undefined; onTraceback?: (() => void) | undefined }) {
+  const note = () => {
+    const r = props.run;
+    if (r.state === "queued") return `waiting in ${r.lane ?? "its lane"}`;
+    if (r.state === "skipped") return "never claimed";
+    return r.state === "running" ? "elapsed" : "taken";
+  };
   return (
-    <div>
-      <dt>{props.label}</dt>
-      <dd title={props.title} classList={{ "rd-live": props.live }}>
-        {props.children}
-      </dd>
-    </div>
+    <Pane
+      code="RUN"
+      title="State"
+      cols={SIDE}
+      rows={3}
+      tools={
+        <>
+          <Show when={props.onTraceback}>
+            {(open) => (
+              <Button size="sm" variant="ghost" trailingIcon="arrow-right" onClick={() => open()()}>
+                Traceback
+              </Button>
+            )}
+          </Show>
+          <Badge mono title="Attempts so far">
+            attempt {Math.max(1, props.run.attempts)}
+          </Badge>
+        </>
+      }
+    >
+      <p class={`rd-sign tone-${runTone(props.run.state)}`} role="status">
+        {stateLabel(props.run.state)}.
+      </p>
+      <p class="rd-sign-note">
+        <Show when={props.run.state === "running" || props.run.state === "done" || props.run.state === "failed"}>
+          <b class="mono">{fmtDuration(props.duration)}</b>
+        </Show>
+        <span>{note()}</span>
+      </p>
+      <Show when={props.fault}>
+        <p class="rd-sign-fault" title={props.fault}>
+          {props.fault}
+        </p>
+      </Show>
+    </Pane>
+  );
+}
+
+// ─── Facts ───
+
+function RunFacts(props: { detail: RunDetailResponse; now: number; forge: string }) {
+  const run = () => props.detail.run;
+  const pr = () => run().pr_number ?? props.detail.issue?.pr_number ?? null;
+  const stamp = (iso: string | null) => (iso ? `${fmtTimestamp(iso)} UTC` : "—");
+  // Built once: every value is its own live expression, so a tick redraws a reading, not the sheet.
+  const items: { label: string; value: JSX.Element; mono?: boolean }[] = [
+    {
+      label: "Delivery",
+      mono: true,
+      value: (
+        <span class="rd-copyable">
+          <span title={run().delivery_id}>{run().delivery_id}</span>
+          <CopyButton text={run().delivery_id} label="Copy delivery id" size="sm" />
+        </span>
+      ),
+    },
+    {
+      label: "Target",
+      mono: true,
+      value: (
+        <Show when={run().issue_key} fallback={run().repo ?? "no repo"}>
+          <Show when={run().html_url} fallback={run().issue_key}>
+            <a class="link" href={run().html_url!} target="_blank" rel="noreferrer">
+              {run().issue_key}
+            </a>
+          </Show>
+        </Show>
+      ),
+    },
+    { label: "Kind", value: <>{kindLabel(run().kind)}</> },
+    { label: "Event", mono: true, value: <>{run().action ? `${run().event_type}.${run().action}` : run().event_type}</> },
+    { label: "Author", mono: true, value: <>{run().author ?? "—"}</> },
+    { label: "Lane", mono: true, value: <>{run().lane ?? "—"}</> },
+    { label: "Model", mono: true, value: <span title={run().model ?? undefined}>{shortModel(run().model)}</span> },
+    { label: "Received", mono: true, value: <span title={stamp(run().received_at)}>{fmtRelative(run().received_at, props.now)}</span> },
+    { label: "Started", mono: true, value: <>{stamp(run().started_at)}</> },
+    { label: "Finished", mono: true, value: <>{stamp(run().finished_at)}</> },
+    { label: "Branch", mono: true, value: <>{props.detail.issue?.branch ?? "—"}</> },
+    {
+      label: "Pull request",
+      mono: true,
+      value: (
+        <Show when={pr()} fallback="—">
+          {(number) => (
+            <Show when={run().repo} fallback={`#${number()}`}>
+              {(repo) => (
+                <a class="link" href={forgeUrl(props.forge, repo(), number(), true)} target="_blank" rel="noreferrer">
+                  #{number()}
+                </a>
+              )}
+            </Show>
+          )}
+        </Show>
+      ),
+    },
+    { label: "Issue state", value: <>{[run().issue_state, run().classification].filter(Boolean).join(" · ") || "—"}</> },
+  ];
+  return <Facts items={items} />;
+}
+
+/** Pretty JSON in a code plate, coloured and copyable. */
+function Json(props: { value: unknown; name: string }) {
+  const text = createMemo(() => prettyJson(props.value));
+  return (
+    <CodeBlock class="console-code-scroll" filename={props.name} copy={text()}>
+      <Highlight code={text()} />
+    </CodeBlock>
   );
 }
 
 // ─── Tool audit ───
 
-function ToolsTab(props: { delivery: string; active: boolean; started: boolean }) {
+function ToolsPane(props: { delivery: string; active: boolean; started: boolean }) {
   let cache: ToolsResponse | undefined;
   const poll = createPoll(
     async (signal) => {
@@ -365,34 +406,34 @@ function ToolsTab(props: { delivery: string; active: boolean; started: boolean }
     });
   const calls = () => poll.data()?.calls ?? [];
   return (
-    <Card flush class="rb-rise">
+    <Pane
+      code="AUD"
+      title="Tool audit"
+      cols={MAIN}
+      col={1}
+      bleed
+      tools={
+        <Show when={calls().length}>
+          <span class="stencil">{calls().length} host calls</span>
+        </Show>
+      }
+      foot="Host tools (forge, gates, labels) the agent called during this run"
+    >
       <Show
         when={calls().length}
         fallback={
-          <Show when={!poll.loading()} fallback={<EmptyState compact icon="wrench" title="Loading tool calls…" />}>
-            <Show
-              when={!poll.error()}
-              fallback={
-                <EmptyState compact icon="alert" title="Can't load the tool audit">
-                  <span class="rb-mono">{poll.error()?.detail}</span>
-                </EmptyState>
-              }
-            >
-              <EmptyState compact icon="wrench" title="No host tool calls">
-                {props.started
-                  ? "Host tools (forge, gates, labels) the agent called during this run are audited here."
-                  : "The run has not started yet."}
+          <Show when={!poll.loading()} fallback={<Loading />}>
+            <Show when={!poll.error()} fallback={<Unreachable what="the tool audit" detail={poll.error()?.detail} onRetry={() => void poll.refresh()} />}>
+              <EmptyState icon="wrench" title="No host tool calls">
+                {props.started ? "The agent has not called a host tool in this run." : "The run has not started yet."}
               </EmptyState>
             </Show>
           </Show>
         }
       >
-        <Table dense class="rd-tools" aria-label="Host tool calls">
+        <Table dense aria-label="Host tool calls">
           <thead>
             <tr>
-              <Th class="rd-tools-toggle">
-                <span class="rb-sr-only">Details</span>
-              </Th>
               <Th>Tool</Th>
               <Th>Time</Th>
               <Th>Arguments</Th>
@@ -403,53 +444,51 @@ function ToolsTab(props: { delivery: string; active: boolean; started: boolean }
             <Index each={calls()}>
               {(call) => (
                 <>
-                  <Tr class="rd-tools-row" onClick={() => toggle(call().id)}>
-                    <Td class="rd-tools-toggle">
-                      <IconButton
-                        size="sm"
-                        label={open().has(call().id) ? "Hide details" : "Show details"}
+                  <tr class="console-row-link" classList={{ "tone-red": Boolean(call().error) }} onClick={() => toggle(call().id)}>
+                    <Td mono primary>
+                      <button
+                        type="button"
+                        class="rd-tools-toggle"
                         aria-expanded={open().has(call().id)}
                         onClick={(event) => {
                           event.stopPropagation();
                           toggle(call().id);
                         }}
                       >
-                        <Icon name={open().has(call().id) ? "chevron-down" : "chevron-right"} size={14} />
-                      </IconButton>
+                        <FoldMark open={open().has(call().id)} />
+                        {call().tool}
+                      </button>
                     </Td>
-                    <Td mono class="rd-tools-name">
-                      {call().tool}
+                    <Td mono title={`${fmtTimestamp(call().ts)} UTC`}>
+                      {fmtClock(call().ts)}
                     </Td>
-                    <Td mono>
-                      <span title={`${fmtTimestamp(call().ts)} UTC`}>{fmtClock(call().ts)}</span>
-                    </Td>
-                    <Td class="rd-tools-args">
-                      <span class="rb-mono" title={summarizeArgs(call().args, 400)}>
+                    <Td mono class="console-cell-title console-quiet">
+                      <span class="rd-tools-args" title={summarizeArgs(call().args, 400)}>
                         {summarizeArgs(call().args) || "—"}
                       </span>
+                      <Show when={call().error}>
+                        {(error) => (
+                          <span class="console-fault" title={error()}>
+                            {firstLine(error(), 200)}
+                          </span>
+                        )}
+                      </Show>
                     </Td>
-                    <Td class="rd-tools-outcome">
-                      <ToolOutcome call={call()} />
+                    <Td>
+                      <Badge tone={call().error ? "red" : "blue"}>{call().error ? "error" : "ok"}</Badge>
                     </Td>
-                  </Tr>
+                  </tr>
                   <Show when={open().has(call().id)}>
                     <tr class="rd-tools-detail">
-                      <td colSpan={5}>
+                      <td colSpan={4}>
                         <div class="rd-tools-blocks">
-                          <CodeBlock filename="arguments" copy scroll>
-                            {prettyJson(call().args)}
-                          </CodeBlock>
-                          <Show
-                            when={call().error}
-                            fallback={
-                              <CodeBlock filename="result" copy scroll>
-                                {call().result == null ? "null" : prettyJson(call().result)}
+                          <Json value={call().args} name="arguments" />
+                          <Show when={call().error} fallback={<Json value={call().result ?? null} name="result" />}>
+                            {(error) => (
+                              <CodeBlock class="console-code-scroll rd-code-fault" filename="error" copy={error()}>
+                                {error()}
                               </CodeBlock>
-                            }
-                          >
-                            <CodeBlock class="rd-code--error" filename="error" copy scroll>
-                              {call().error}
-                            </CodeBlock>
+                            )}
                           </Show>
                         </div>
                       </td>
@@ -461,32 +500,19 @@ function ToolsTab(props: { delivery: string; active: boolean; started: boolean }
           </tbody>
         </Table>
       </Show>
-    </Card>
-  );
-}
-
-function ToolOutcome(props: { call: ToolCall }) {
-  return (
-    <Show when={props.call.error} fallback={<Badge tone="success">ok</Badge>}>
-      <span class="rd-tools-error">
-        <Badge tone="danger">error</Badge>
-        <span class="rb-mono rb-truncate" title={props.call.error ?? undefined}>
-          {firstLine(props.call.error, 120)}
-        </span>
-      </span>
-    </Show>
+    </Pane>
   );
 }
 
 // ─── History ───
 
-function HistoryTab(props: { runs: RunSummary[]; issueKey: string | null; now: number }) {
+function HistoryPane(props: { runs: RunSummary[]; issueKey: string | null; now: number }) {
   return (
-    <Card flush class="rb-rise">
+    <Pane code="HST" title={`Other runs of ${props.issueKey ?? "this issue"}`} cols={MAIN} col={1} bleed>
       <Show
         when={props.runs.length}
         fallback={
-          <EmptyState compact icon="history" title="No other runs">
+          <EmptyState icon="history" title="No other runs">
             {props.issueKey ? `This is the only run for ${props.issueKey}.` : "This run is not tied to an issue."}
           </EmptyState>
         }
@@ -497,43 +523,41 @@ function HistoryTab(props: { runs: RunSummary[]; issueKey: string | null; now: n
               <Th>State</Th>
               <Th>Run</Th>
               <Th>Kind</Th>
-              <Th class="rd-hist-model">Model</Th>
-              <Th num>Attempts</Th>
-              <Th>Received</Th>
+              <Th>Model</Th>
+              <Th num>Tries</Th>
+              <Th num>Received</Th>
               <Th num>Duration</Th>
             </tr>
           </thead>
           <tbody>
             <Index each={props.runs}>
               {(run) => (
-                <Tr linked>
+                <tr class="console-row-link" classList={{ "tone-red": run().state === "failed" }} onClick={followRow}>
                   <Td>
-                    <RunStateLine state={run().state} />
+                    <StateMark state={run().state} />
                   </Td>
                   <Td mono>
-                    <a class="rd-hist-link" href={runPath(run().delivery_id)} title={run().delivery_id}>
+                    <a class="console-ref" href={runPath(run().delivery_id)} title={run().delivery_id}>
                       {shortId(run().delivery_id)}
                     </a>
                   </Td>
                   <Td>{kindLabel(run().kind)}</Td>
-                  <Td mono class="rd-hist-model">
-                    <span class="rd-hist-model-text" title={run().model ?? undefined}>
-                      {run().model ?? "—"}
-                    </span>
+                  <Td mono class="console-clip console-quiet" title={run().model ?? undefined}>
+                    {shortModel(run().model)}
                   </Td>
                   <Td num>{run().attempts}</Td>
-                  <Td mono>
-                    <span title={`${fmtTimestamp(run().received_at)} UTC`}>{fmtRelative(run().received_at, props.now)}</span>
+                  <Td num title={`${fmtTimestamp(run().received_at)} UTC`}>
+                    {fmtRelative(run().received_at, props.now)}
                   </Td>
                   <Td num>
                     {fmtDuration(run().state === "running" ? (elapsedSeconds(run().started_at, props.now) ?? run().duration_seconds) : run().duration_seconds)}
                   </Td>
-                </Tr>
+                </tr>
               )}
             </Index>
           </tbody>
         </Table>
       </Show>
-    </Card>
+    </Pane>
   );
 }

@@ -26,4 +26,7 @@ src/robomp/static/*
 web/node_modules/
 web/dist/
 web/verify-out/
+# The vendored design system is committed whole: its `data/` components are
+# not the `data/` ignored above.
+!web/vendor/stencil-ui/**
 .ruff_cache/

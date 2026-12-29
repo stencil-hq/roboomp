@@ -497,5 +497,6 @@ bun --cwd=web run dev          # Vite on :5173, proxies /api, /healthz, /webhook
 
 - `ROBOMP_DEV_API` (default `http://127.0.0.1:8080`) points Vite at the backend: the mock, or a real `uv run robomp serve`. Vite copies the backend's injected page config, and the proxy keeps everything same-origin, so the `robomp_console` session cookie works as in production.
 - The mock's replay token is `mock-token`. `MOCK_AUTOLOGIN=1 bun --cwd=web run dev:mock` opens the console already unlocked, `MOCK_OPEN=1` needs no token at all.
+- The console's components and styles come from Stencil's design system, `@stencil-hq/ui`. A compiled copy holding only what `web/src` imports lives in `web/vendor/stencil-ui`; it is generated, so never edit it. After importing another name from the package, or to pick up a newer package, run `bun --cwd=web run vendor:ui` next to a checkout of the package (`STENCIL_UI=<path to packages/ui>`, default `../scl.so/packages/ui` beside this repository) and commit the result.
 
 Integration smoke test: `ROBOMP_INTEGRATION=1 uv run pytest tests/test_worker_smoke.py` (needs `omp` on `PATH`).

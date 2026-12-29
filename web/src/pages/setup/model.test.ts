@@ -16,13 +16,13 @@ describe("summarize", () => {
   test("counts passing among non-skipped checks and takes the worst tone", () => {
     const s = summarize([{ status: "ok" }, { status: "ok" }, { status: "ok" }, { status: "warn" }, { status: "skip" }]);
     expect(s.text).toBe("3 of 4 passing · 1 skipped");
-    expect(s.tone).toBe("warning");
-    expect(summarize([{ status: "ok" }, { status: "fail" }, { status: "warn" }]).tone).toBe("danger");
+    expect(s.tone).toBe("purple");
+    expect(summarize([{ status: "ok" }, { status: "fail" }, { status: "warn" }]).tone).toBe("red");
   });
 
   test("all-skipped and empty sections say so instead of 0 of 0", () => {
-    expect(summarize([{ status: "skip" }, { status: "skip" }])).toMatchObject({ text: "2 skipped", tone: "idle" });
-    expect(summarize([])).toMatchObject({ text: "no checks", tone: "idle" });
+    expect(summarize([{ status: "skip" }, { status: "skip" }])).toMatchObject({ text: "2 skipped", tone: "neutral" });
+    expect(summarize([])).toMatchObject({ text: "no checks", tone: "neutral" });
   });
 });
 

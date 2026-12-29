@@ -2,11 +2,12 @@
 // robomp-state badges, page merging, and a typed view of the resolved profile
 // (`RepoProfile.model_dump(mode="json")`, see src/robomp/repo_config.py).
 
-import type { RepoItem, RepoItemRobomp, RepoItemsQuery } from "../../api/types";
+import type { Tone } from "@stencil-hq/ui";
+import type { RepoItem, RepoItemRobomp, RepoItemsQuery, RepoNote } from "../../api/types";
 
 // ─── URL state ───
 
-export const REPO_TABS = ["items", "queue", "backlog", "releases", "config"] as const;
+export const REPO_TABS = ["items", "queue", "backlog", "notes", "releases", "config"] as const;
 export type RepoTab = (typeof REPO_TABS)[number];
 
 export function parseTab(raw: string | undefined): RepoTab {
@@ -59,26 +60,62 @@ export function labelsView(labels: readonly string[], max = 3): { shown: string[
 
 // ─── robomp issue state (db.IssueState) ───
 
-export type RobompTone = "neutral" | "accent" | "success" | "warning";
-
-const ROBOMP_STATES: Record<string, { label: string; tone: RobompTone }> = {
+// Purple is work in flight, blue is work delivered; a state that waits on a person stays neutral.
+const ROBOMP_STATES: Record<string, { label: string; tone: Tone }> = {
   new: { label: "New", tone: "neutral" },
-  reproducing: { label: "Reproducing", tone: "accent" },
-  fixing: { label: "Fixing", tone: "accent" },
-  reviewing: { label: "Reviewing", tone: "accent" },
-  opened: { label: "PR opened", tone: "success" },
-  merged: { label: "Merged", tone: "success" },
+  reproducing: { label: "Reproducing", tone: "purple" },
+  fixing: { label: "Fixing", tone: "purple" },
+  reviewing: { label: "Reviewing", tone: "purple" },
+  opened: { label: "PR opened", tone: "blue" },
+  merged: { label: "Merged", tone: "blue" },
   closed: { label: "Closed", tone: "neutral" },
-  needs_info: { label: "Needs info", tone: "warning" },
+  needs_info: { label: "Needs info", tone: "neutral" },
   abandoned: { label: "Abandoned", tone: "neutral" },
 };
 
 /** Badge for robomp's own issue state; unknown states are humanized, neutral. */
-export function robompBadge(robomp: RepoItemRobomp): { label: string; tone: RobompTone } {
+export function robompBadge(robomp: RepoItemRobomp): { label: string; tone: Tone } {
   const known = ROBOMP_STATES[robomp.state];
   if (known) return known;
   const words = robomp.state.replace(/[_-]+/g, " ").trim();
   return { label: words ? words[0].toUpperCase() + words.slice(1) : "—", tone: "neutral" };
+}
+
+// ─── Notes ───
+
+export interface NoteFilters {
+  /** `retired` is every status but active: stale, superseded, graduated. */
+  state: "active" | "retired" | "all";
+  q: string;
+}
+
+export function parseNoteFilters(search: { state?: string; q?: string }): NoteFilters {
+  return { state: search.state === "retired" || search.state === "all" ? search.state : "active", q: search.q?.trim() ?? "" };
+}
+
+export const NOTE_KIND_LABELS: Record<RepoNote["kind"], string> = {
+  invariant: "Invariant",
+  sibling_checklist: "Checklist",
+  pitfall: "Pitfall",
+  review_lesson: "Review lesson",
+};
+
+export function noteStatusLabel(note: Pick<RepoNote, "status" | "superseded_by">): string {
+  if (note.status === "superseded" && note.superseded_by !== null) return `Superseded by #${note.superseded_by}`;
+  return note.status[0].toUpperCase() + note.status.slice(1);
+}
+
+/** Notes in the filter's state that contain every search word; `#12` matches that id only. */
+export function filterNotes(notes: RepoNote[], filters: NoteFilters): RepoNote[] {
+  const id = /^#(\d+)$/.exec(filters.q)?.[1];
+  const words = filters.q.toLowerCase().split(/\s+/).filter(Boolean);
+  return notes.filter((note) => {
+    if (filters.state !== "all" && (note.status === "active") !== (filters.state === "active")) return false;
+    if (id) return note.id === Number(id);
+    if (!words.length) return true;
+    const text = [note.title, note.body, NOTE_KIND_LABELS[note.kind], ...note.paths, ...note.symbols].join("\n").toLowerCase();
+    return words.every((word) => text.includes(word));
+  });
 }
 
 // ─── Resolved profile ───
@@ -168,6 +205,7 @@ export interface ResolvedProfile {
   pr_template: { required_sections: string[]; feature_sections: string[] | null; require_closing_keyword: boolean; branch_prefix: string };
   release: { enabled: boolean; commit_prefix: string; tag_prefix: string; max_rounds: number; task_timeout_seconds: number; models: string[] };
   media: { max_image_bytes: number };
+  notes: { enabled: boolean; retro_enabled: boolean };
 }
 
 /** The API sends `Record<string, unknown>`; the backend model forbids extra keys, so the shape is fixed. */

@@ -1,14 +1,20 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="light">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="color-scheme" content="dark" />
-    <meta name="theme-color" content="#000000" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#edf0f2" />
     <title>roboomp</title>
+    <script>
+      // The saved polarity, before first paint. The key is the design system's own (`flipTheme`).
+      try {
+        if (localStorage.getItem("stencil-theme") === "dark") document.documentElement.dataset.theme = "dark";
+      } catch {}
+    </script>
     <link
       rel="icon"
-      href="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='%23ffb224'/><stop offset='1' stop-color='%23ff5d3a'/></linearGradient></defs><circle cx='12' cy='12' r='9.25' fill='none' stroke='url(%23g)' stroke-width='2.5'/><circle cx='12' cy='12' r='4' fill='url(%23g)'/><circle cx='19.2' cy='5.2' r='2.2' fill='%23ff5d3a'/></svg>"
+      href="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' shape-rendering='crispEdges'><rect width='16' height='16' fill='%23060607'/><path fill='%23eef1f3' fill-rule='evenodd' d='M7 4h2v1h4v10H3V5h4zM4 7v2h1v2h2V9h2v4h2V9h1V7zM1 8h1v3H1zM14 8h1v3h-1z'/><path fill='%2344cfff' d='M7 2h2v2H7z'/></svg>"
     />
   </head>
   <body>

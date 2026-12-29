@@ -1,290 +1,210 @@
 /* Logs page. Scoped with an `lg-` prefix. */
 
-.lg-head {
-  padding-bottom: 18px;
+/* ─── Tail instrument: four readouts in one row beside the masthead ─── */
+
+.lg-vitals .stat-group {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  height: 100%;
+  border: 0;
 }
 
-.lg-bar {
-  padding: 10px 32px;
+@media (max-width: 639px) {
+  .lg-vitals .stat-group {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
-.lg-filters {
-  align-items: center;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 10px;
-}
-
-.lg-select {
-  max-width: 190px;
-  width: auto;
-}
-
-.lg-input--logger {
-  width: 150px;
-}
-
-.lg-input--delivery {
-  width: 170px;
-}
-
-.lg-input--q {
-  flex: 1 1 200px;
-  max-width: 300px;
-  min-width: 160px;
-}
-
-.lg-bar-spacer {
-  flex: 1;
-}
-
-.lg-body {
-  padding-top: 20px;
-}
-
-/* ─── Card ─── */
-
-.lg-card {
-  overflow: clip;
-}
-
-.lg-card-head {
-  align-items: center;
-  border-bottom: 1px solid var(--rb-border-subtle);
-  display: flex;
-  gap: 12px;
-  justify-content: space-between;
-  min-height: 44px;
-  padding: 8px 16px;
-}
-
-.lg-count {
-  color: var(--rb-text-tertiary);
-  font-size: 12px;
-}
+/* ─── The log plate ─── */
 
 .lg-older {
-  border-bottom: 1px solid var(--rb-border-subtle);
   display: flex;
   justify-content: center;
-  padding: 6px;
+  padding: 0.375rem;
+  border-bottom: 1px solid var(--line);
 }
 
 .lg-lines {
-  font-family: var(--rb-font-mono);
-  font-size: 12.5px;
-  list-style: none;
   margin: 0;
-  padding: 4px 0;
+  padding: 0.25rem 0;
+  list-style: none;
+  font: 400 var(--t-xs) / 1.25rem var(--font-mono);
 }
 
 .lg-line {
-  contain-intrinsic-size: auto 28px;
+  /* Skip layout and paint for lines far outside the viewport. */
   content-visibility: auto;
+  contain-intrinsic-size: auto 1.5rem;
 }
 
-.lg-line--open {
-  background: rgba(255, 255, 255, 0.02);
-  box-shadow:
-    inset 0 1px 0 var(--rb-border-subtle),
-    inset 0 -1px 0 var(--rb-border-subtle);
-}
-
+/* One line: fold mark, clock, level, logger, then the message and its fields. */
 .lg-row {
-  align-items: center;
-  cursor: pointer;
   display: grid;
-  gap: 10px;
-  grid-template-columns: 22px 62px 52px minmax(0, 150px) minmax(0, 1fr);
-  min-height: 28px;
-  padding: 0 16px 0 8px;
+  grid-template-columns: 1rem 4.25rem 2.75rem minmax(0, 12rem) minmax(0, 1fr);
+  gap: 0 0.625rem;
+  align-items: baseline;
+  padding: 0.125rem 0.875rem;
+  border-left: 2px solid transparent;
+  cursor: pointer;
 }
 
-.lg-row:hover {
-  background: rgba(255, 255, 255, 0.025);
+.lg-row:hover,
+.lg-line.is-open > .lg-row {
+  background: var(--raised);
 }
 
 .lg-toggle {
-  color: var(--rb-text-disabled);
-  height: 22px;
-  width: 22px;
-}
-
-.lg-row:hover .lg-toggle,
-.lg-line--open .lg-toggle {
-  color: var(--rb-text-secondary);
+  display: grid;
+  align-self: center;
+  place-items: center;
+  width: 1rem;
+  height: 1rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink-3);
 }
 
 .lg-ts {
-  color: var(--rb-text-tertiary);
+  color: var(--ink-3);
   font-variant-numeric: tabular-nums;
 }
 
-.lg-level-badge {
-  font-family: var(--rb-font-mono);
-  font-size: 11px;
-  height: 18px;
-  padding: 0 7px;
+.lg-level {
+  color: var(--ink-3);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
 }
 
 .lg-logger {
-  color: var(--rb-text-tertiary);
   overflow: hidden;
+  color: var(--ink-3);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+/* Routine lines keep to one row so the log scans; a warning or an error is read whole. */
 .lg-msg {
-  color: var(--rb-text-primary);
   min-width: 0;
   overflow: hidden;
+  color: var(--ink-2);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.lg-msg-text {
+  color: var(--ink);
 }
 
 .lg-line[data-level="debug"] .lg-msg-text {
-  color: var(--rb-text-secondary);
+  color: var(--ink-2);
 }
 
-.lg-line[data-level="warning"] .lg-msg-text {
-  color: var(--rb-warning-800);
+.lg-line[data-level="warning"] .lg-row {
+  border-left-color: var(--purple);
 }
 
+.lg-line[data-level="warning"] .lg-level {
+  color: var(--purple-ink);
+}
+
+.lg-line[data-level="error"] .lg-row,
+.lg-line[data-level="critical"] .lg-row {
+  border-left-color: var(--red);
+  background: var(--red-wash);
+}
+
+.lg-line[data-level="error"] .lg-level,
+.lg-line[data-level="critical"] .lg-level,
 .lg-line[data-level="error"] .lg-msg-text,
 .lg-line[data-level="critical"] .lg-msg-text {
-  color: var(--rb-danger-800);
+  color: var(--red-ink);
+}
+
+.lg-line[data-level="warning"] .lg-msg,
+.lg-line[data-level="error"] .lg-msg,
+.lg-line[data-level="critical"] .lg-msg,
+.lg-line.is-open .lg-msg {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .lg-field {
-  color: var(--rb-text-tertiary);
-  margin-left: 12px;
+  margin-left: 0.75rem;
 }
 
-.lg-field-key {
-  color: var(--rb-text-disabled);
+.lg-field-key,
+.lg-field-more {
+  color: var(--ink-3);
 }
 
-.lg-field-value {
-  color: var(--rb-text-secondary);
+.lg-field-more {
+  margin-left: 0.75rem;
 }
 
-a.lg-field-link {
-  color: var(--rb-text-primary);
+.lg-field-link {
+  color: var(--blue-ink);
+}
+
+.lg-field-link:hover {
   text-decoration: underline;
-  text-decoration-color: var(--rb-border-heavy);
   text-underline-offset: 3px;
 }
 
-a.lg-field-link:hover {
-  text-decoration-color: var(--rb-app-a);
-}
-
-.lg-field-more,
 .lg-exc-flag {
-  color: var(--rb-text-disabled);
-  margin-left: 12px;
+  margin-left: 0.75rem;
+  padding: 0 0.3125rem;
+  border: 1px solid var(--red-edge);
+  color: var(--red-ink);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
 }
 
-.lg-exc-flag {
-  color: var(--rb-danger-800);
-}
-
-/* ─── Expanded line ─── */
+/* ─── An opened line ─── */
 
 .lg-detail {
   display: grid;
-  font-family: var(--rb-font-sans);
-  gap: 10px;
-  padding: 6px 16px 14px 102px;
+  gap: 0.75rem;
+  min-width: 0;
+  padding: 0.625rem 0.875rem 0.875rem 2.5rem;
+  border-bottom: 1px solid var(--line);
+  background: var(--well);
 }
 
 .lg-kv {
   display: grid;
-  gap: 6px 20px;
-  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(18rem, 1fr));
+  gap: 0.125rem 1.5rem;
   margin: 0;
 }
 
 .lg-kv > div {
   display: grid;
+  grid-template-columns: 8rem minmax(0, 1fr);
+  gap: 0.75rem;
   min-width: 0;
 }
 
 .lg-kv dt {
-  color: var(--rb-text-tertiary);
-  font-size: 12px;
+  overflow: hidden;
+  color: var(--ink-3);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .lg-kv dd {
-  font-family: var(--rb-font-mono);
-  font-size: 12.5px;
+  min-width: 0;
   margin: 0;
+  color: var(--ink);
   overflow-wrap: anywhere;
 }
 
-.lg-exc .rb-code-body {
-  color: var(--rb-danger-800);
+.lg-exc .code-block-body {
+  color: var(--red-ink);
 }
 
-/* ─── New-lines pill ─── */
-
-.lg-pill {
-  align-items: center;
-  background: var(--rb-glass-strong);
-  animation: lg-pill-in var(--rb-dur-pop) var(--rb-ease-out) both;
-  border: 0;
-  border-radius: var(--rb-radius-pill);
-  bottom: 24px;
-  box-shadow: var(--rb-shadow-2);
-  color: var(--rb-text-primary);
-  cursor: pointer;
-  display: inline-flex;
-  font: inherit;
-  font-size: 13px;
-  gap: 8px;
-  height: 36px;
-  left: calc(50% + var(--rb-sidebar-w) / 2);
-  padding: 0 6px 0 14px;
-  position: fixed;
-  transform: translateX(-50%);
-  z-index: 40;
-}
-
-.lg-pill .rb-mono {
-  color: var(--rb-signal-900);
-}
-
-.lg-pill-action {
-  background: rgba(255, 255, 255, 0.08);
-  border-radius: var(--rb-radius-pill);
-  font-weight: 500;
-  margin-left: 4px;
-  padding: 4px 10px;
-}
-
-.lg-pill:hover .lg-pill-action {
-  background: rgba(255, 255, 255, 0.14);
-}
-
-.lg-pill:focus-visible {
-  outline: 2px solid var(--rb-app-a);
-  outline-offset: 2px;
-}
-
-@keyframes lg-pill-in {
-  from {
-    opacity: 0;
-    transform: translate(-50%, 8px);
-  }
-  to {
-    opacity: 1;
-    transform: translate(-50%, 0);
-  }
-}
-
-@media (max-width: 1100px) {
+@media (max-width: 899px) {
   .lg-row {
-    grid-template-columns: 22px 62px 52px minmax(0, 1fr);
+    grid-template-columns: 1rem 4.25rem 2.75rem minmax(0, 1fr);
   }
 
   .lg-logger {
@@ -292,26 +212,6 @@ a.lg-field-link:hover {
   }
 
   .lg-detail {
-    padding-left: 40px;
+    padding-left: 0.875rem;
   }
-}
-
-@media (max-width: 900px) {
-  .lg-bar {
-    padding: 10px 16px;
-  }
-
-  .lg-pill {
-    left: 50%;
-  }
-
-  .lg-input--logger,
-  .lg-input--delivery {
-    flex: 1 1 140px;
-    width: auto;
-  }
-}
-
-.lg-line[data-level="debug"] .lg-level-badge {
-  color: var(--rb-text-tertiary);
 }

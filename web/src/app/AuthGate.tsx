@@ -1,14 +1,14 @@
 // Console auth gate. The app (and every poll/stream in it) mounts while the
-// browser holds a session; otherwise
-// a chrome-only frame shows the unlock form. The router stays mounted around
-// the gate, so the current URL survives a lock/unlock round trip.
+// browser holds a session; otherwise the bare chassis shows the unlock plate.
+// The router stays mounted around the gate, so the current URL survives a
+// lock/unlock round trip.
 
-import { createEffect, createSignal, type JSX, onMount, Show } from "solid-js";
+import { Button, Callout, Field, Masthead, Pane, PasswordInput, Shell, Spinner, ThemeSwitch, Wall } from "@stencil-hq/ui";
+import { createEffect, createSignal, type JSX, Match, onMount, Show, Switch } from "solid-js";
 import { admitted, auth, registerSessionCheck, setAuth } from "../api/auth";
 import { ApiError, api } from "../api/client";
 import { INJECTED } from "../api/config";
-import { Button, Callout, Card, Field, Icon, Input, installSpotlight } from "../ui";
-import { RobompMark } from "./layout";
+import { Brand, MAIN_ID } from "./Chrome";
 
 async function checkSession(): Promise<"ok" | "unreachable"> {
   try {
@@ -36,49 +36,67 @@ export function AuthGate(props: { children: JSX.Element }) {
     if (auth() === "locked") document.title = `Unlock · ${INJECTED.brandName}`;
   });
   return (
-    <Show when={admitted()} fallback={<GateFrame state={auth()} unreachable={unreachable()} onRetry={() => void check()} />}>
+    <Show when={admitted()} fallback={<GateFrame locked={auth() === "locked"} unreachable={unreachable()} onRetry={() => void check()} />}>
       {props.children}
     </Show>
   );
 }
 
-function GateFrame(props: { state: string; unreachable: boolean; onRetry: () => void }) {
-  onMount(installSpotlight);
+/** The chassis without its sidebar: the bar carries the brand and the polarity key, the wall carries one plate. */
+function GateFrame(props: { locked: boolean; unreachable: boolean; onRetry: () => void }) {
   return (
-    <div class="rb-gate">
-      <div class="rb-ambient" aria-hidden="true" />
-      <header class="rb-gate-top">
-        <span class="rb-brand">
-          <RobompMark class="rb-brand-mark" />
-          roboomp
-        </span>
-        <span class="rb-topbar-slash" aria-hidden="true">
-          /
-        </span>
-        <span class="rb-crumb">{INJECTED.brandName}</span>
-      </header>
-      <main class="rb-gate-panel" id="rb-main">
-        <Show when={props.state === "locked"}>
-          <UnlockCard />
-        </Show>
-        <Show when={props.state === "checking"}>
-          <Show when={props.unreachable} fallback={<p class="rb-gate-checking rb-muted">Checking session…</p>}>
-            <div class="rb-gate-card rb-rise">
-              <Callout tone="danger" lead="Server unreachable.">
-                The roboomp server did not answer GET /api/session.
-              </Callout>
-              <Button onClick={() => props.onRetry()} icon={<Icon name="refresh" size={14} />}>
-                Try again
-              </Button>
-            </div>
-          </Show>
-        </Show>
-      </main>
-    </div>
+    <Shell
+      topbar={
+        <div class="console-bar">
+          <Brand name={INJECTED.brandName} />
+          <div class="console-bar-end">
+            <ThemeSwitch />
+          </div>
+        </div>
+      }
+    >
+      <div id={MAIN_ID} class="console-gate">
+        <Wall>
+          <Switch
+            fallback={
+              <Pane cols={6} col={6} row={3}>
+                <div class="console-gate-wait">
+                  <Spinner label="Checking session" />
+                  <span aria-hidden="true">Checking session…</span>
+                </div>
+              </Pane>
+            }
+          >
+            <Match when={props.locked}>
+              <Masthead
+                cols={7}
+                rows={4}
+                eyebrow="Operator console"
+                title="Console locked"
+                lede="Runs, queues and traces are behind the replay token. This browser stays unlocked for 30 days, or until the token changes."
+              />
+              <UnlockPlate />
+            </Match>
+            <Match when={props.unreachable}>
+              <Pane code="ERR" title="Server unreachable" cols={6} col={6} row={3}>
+                <div class="console-gate-form">
+                  <Callout tone="red" lead="No answer.">
+                    The roboomp server did not answer <code class="console-code">GET /api/session</code>.
+                  </Callout>
+                  <Button icon="refresh" onClick={() => props.onRetry()}>
+                    Try again
+                  </Button>
+                </div>
+              </Pane>
+            </Match>
+          </Switch>
+        </Wall>
+      </div>
+    </Shell>
   );
 }
 
-function UnlockCard() {
+function UnlockPlate() {
   const [token, setToken] = createSignal("");
   const [error, setError] = createSignal<string>();
   const [busy, setBusy] = createSignal(false);
@@ -104,44 +122,39 @@ function UnlockCard() {
   };
 
   return (
-    <Card class="rb-gate-card rb-rise" spotlight>
-      <form class="rb-gate-form" onSubmit={(event) => void submit(event)}>
-        <div class="rb-empty-icon rb-gate-icon" aria-hidden="true">
-          <Icon name="lock" size={20} />
-        </div>
-        <div class="rb-gate-head">
-          <h1 class="rb-gate-title">Unlock console</h1>
-          <p class="rb-gate-sub">
-            Enter the replay token for <b>{INJECTED.brandName}</b>.
-          </p>
-        </div>
+    <Pane
+      code="KEY"
+      title="Unlock console"
+      cols={5}
+      rows={4}
+      col={10}
+      row={2}
+      foot={
+        <span>
+          <span class="console-gate-env">ROBOMP_REPLAY_TOKEN</span> in the deployment's <span class="console-gate-env">.env</span>
+        </span>
+      }
+    >
+      <form class="console-gate-form" onSubmit={(event) => void submit(event)}>
         {/* Lets password managers file the token under this console. */}
-        <input class="rb-sr-only" type="text" name="username" autocomplete="username" value={`robomp@${location.host}`} readOnly tabIndex={-1} aria-hidden="true" />
-        <Field label="Replay token" for="rb-unlock-token" error={error()}>
-          <Input
+        <input class="sr-only" type="text" name="username" autocomplete="username" value={`robomp@${location.host}`} readOnly tabIndex={-1} aria-hidden="true" />
+        <Field label="Replay token" error={error()}>
+          <PasswordInput
             ref={input}
-            id="rb-unlock-token"
-            type="password"
             name="password"
-            autocomplete="current-password"
             spellcheck={false}
             placeholder="ROBOMP_REPLAY_TOKEN"
             value={token()}
-            error={Boolean(error())}
             onInput={(event) => {
               setToken(event.currentTarget.value);
               setError(undefined);
             }}
           />
         </Field>
-        <Button type="submit" variant="primary" size="lg" class="rb-gate-submit" busy={busy()} disabled={!token()}>
+        <Button type="submit" variant="primary" size="lg" block icon="unlock" busy={busy()} disabled={!token()}>
           Unlock
         </Button>
-        <p class="rb-gate-help">
-          The token is <code class="rb-inline-code">ROBOMP_REPLAY_TOKEN</code> in the deployment's <code class="rb-inline-code">.env</code>.
-          This browser stays unlocked for 30 days, or until the token changes.
-        </p>
       </form>
-    </Card>
+    </Pane>
   );
 }

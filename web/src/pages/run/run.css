@@ -1,640 +1,359 @@
-/* Run detail page and trace timeline. Scoped with an `rd-` prefix. */
+/* Run detail page. `rd-` is the page, `tr-` the trace timeline. */
 
-.rd-head {
-  gap: 18px;
-  padding-bottom: 20px;
-}
-
+/* A run's title is a sentence: two lines of it at most, the whole of it on hover. */
 .rd-title {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.rd-lede {
-  align-items: baseline;
-  display: inline-flex;
-  flex-wrap: wrap;
-  gap: 0 2px;
-}
-
-.rd-lede .rb-mono {
-  color: var(--rb-text-primary);
-  font-size: 13px;
-}
-
-.rd-fail-text {
-  font-size: 12.5px;
-  overflow-wrap: anywhere;
-}
-
-.rd-fail-link {
-  background: none;
-  border: 0;
-  cursor: pointer;
-  font: inherit;
-  padding: 0;
-}
-
-.rd-meta {
-  padding: 16px 18px;
-}
-
-.rd-copyable {
-  align-items: center;
-  display: flex;
-  gap: 4px;
-  min-width: 0;
-}
-
-.rd-copyable .rb-copy {
-  flex: none;
-  margin: -4px 0;
-}
-
-.rd-live {
-  color: var(--rb-signal-900) !important;
-}
-
-.rd-tabbar {
-  padding: 0 32px;
-}
-
-.rd-panel {
-  padding-top: 20px;
-}
-
-.rd-confirm {
-  margin: 0;
-}
-
-.rd-code--error {
-  --rb-code-tone: var(--rb-danger);
-  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--rb-danger) 35%, transparent);
-}
-
-.rd-code--error .rb-code-body {
-  color: var(--rb-danger-800);
-}
-
-.rd-traceback .rb-code-body {
-  color: var(--rb-danger-800);
-}
-
-@media (max-width: 900px) {
-  .rd-tabbar {
-    padding: 0 16px;
-  }
-}
-
-/* ─── Trace ─── */
-
-.rd-trace {
-  display: grid;
-  gap: 12px;
-}
-
-.rd-trace-bar {
-  align-items: center;
-  display: flex;
-  gap: 12px;
-  justify-content: space-between;
-  min-height: 28px;
-}
-
-.rd-trace-counts {
-  color: var(--rb-text-tertiary);
-  font-size: 12px;
-}
-
-.rd-timeline {
-  display: grid;
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-
-.rd-item {
-  contain-intrinsic-size: auto 34px;
-  content-visibility: auto;
-  display: grid;
-  gap: 0 10px;
-  grid-template-columns: 62px 22px minmax(0, 1fr);
-  padding: 3px 0;
-  position: relative;
-}
-
-/* Rail behind the nodes. */
-.rd-item::before {
-  background: var(--rb-border-default);
-  bottom: 0;
-  content: "";
-  left: calc(62px + 10px + 10px);
-  position: absolute;
-  top: 0;
-  width: 1px;
-}
-
-.rd-item:first-child::before {
-  top: 14px;
-}
-
-.rd-item:last-child::before {
-  bottom: calc(100% - 14px);
-}
-
-.rd-time {
-  color: var(--rb-text-disabled);
-  font-size: 11.5px;
-  line-height: 28px;
-  text-align: right;
-}
-
-.rd-item:hover .rd-time {
-  color: var(--rb-text-tertiary);
-}
-
-.rd-node {
-  align-items: center;
-  background: var(--rb-surface-2);
-  border-radius: 50%;
-  box-shadow: inset 0 0 0 1px var(--rb-border-strong);
-  color: var(--rb-text-tertiary);
-  display: inline-flex;
-  height: 22px;
-  justify-content: center;
-  margin-top: 3px;
-  position: relative;
-  width: 22px;
-}
-
-.rd-item[data-kind="assistant"] .rd-node {
-  box-shadow: inset 0 0 0 1px var(--rb-app-a-35);
-  color: var(--rb-app-a);
-}
-
-.rd-item[data-kind="tool_call"] .rd-node {
-  color: var(--rb-text-secondary);
-}
-
-.rd-item--error .rd-node {
-  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--rb-danger) 45%, transparent);
-  color: var(--rb-danger);
-}
-
-.rd-item--sep .rd-node {
-  background: var(--rb-surface-1);
-  box-shadow: none;
-  height: 14px;
-  margin: 7px 4px 0;
-  width: 14px;
-}
-
-.rd-item--sep .rd-node .rb-icon {
-  height: 10px;
-  width: 10px;
-}
-
-.rd-body {
-  min-width: 0;
-  padding: 2px 0;
-}
-
-.rd-sep-text {
-  color: var(--rb-text-tertiary);
-  display: block;
-  font-size: 12px;
-  line-height: 24px;
+  display: -webkit-box;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 
-.rd-sep-text .rb-mono {
-  color: var(--rb-text-secondary);
-}
-
-.rd-text {
-  color: var(--rb-text-primary);
-  font-family: var(--rb-font-sans);
-  font-size: 13.5px;
-  line-height: 1.6;
-  margin: 0;
-  overflow-wrap: anywhere;
-  white-space: pre-wrap;
-}
-
-.rd-text--muted {
-  color: var(--rb-text-secondary);
-}
-
-pre.rd-text {
-  font-family: var(--rb-font-sans);
-}
-
-/* ─── Disclosure rows (thinking, tools, notes) ─── */
-
-.rd-disc-head {
-  align-items: center;
-  background: none;
-  border: 0;
-  border-radius: var(--rb-radius-chip);
-  color: inherit;
-  cursor: pointer;
-  display: flex;
-  font: inherit;
-  gap: 8px;
-  height: 28px;
-  margin-left: -6px;
-  max-width: calc(100% + 6px);
-  padding: 0 6px;
-  text-align: left;
-  transition: background-color var(--rb-dur-hover) var(--rb-ease);
-  width: calc(100% + 6px);
-}
-
-.rd-disc-head:hover {
-  background: rgba(255, 255, 255, 0.035);
-}
-
-.rd-disc-head:focus-visible {
-  outline: 2px solid var(--rb-app-a);
-  outline-offset: -2px;
-}
-
-.rd-disc-chevron {
-  color: var(--rb-text-tertiary);
-  flex: none;
-}
-
-.rd-disc-label {
-  color: var(--rb-text-secondary);
-  flex: none;
-  font-size: 12.5px;
-  font-weight: 500;
-}
-
-.rd-disc-label--danger {
-  color: var(--rb-danger-800);
-}
-
-.rd-tool-name {
-  color: var(--rb-text-primary);
-  font-size: 12.5px;
-}
-
-.rd-disc-summary {
-  color: var(--rb-text-secondary);
-  flex: 1;
-  font-size: 12.5px;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.rd-disc-summary--muted {
-  color: var(--rb-text-tertiary);
-}
-
-.rd-disc-summary .rb-mono {
-  font-size: 12px;
-}
-
-.rd-disc-meta {
-  align-items: center;
-  display: inline-flex;
-  flex: none;
-  gap: 10px;
-}
-
-.rd-disc-body {
-  display: grid;
-  gap: 8px;
-  padding: 6px 0 10px;
-}
-
-.rd-item--error .rd-disc-summary {
-  color: var(--rb-danger-800);
-}
-
-.rd-tool-state {
-  align-items: center;
-  display: inline-flex;
-  font-size: 12px;
-  gap: 5px;
-}
-
-.rd-tool-state--ok {
-  color: var(--rb-success-900);
-}
-
-.rd-tool-state--live {
-  color: var(--rb-signal-900);
-}
-
-.rd-usage {
-  color: var(--rb-text-disabled);
-  display: inline-flex;
-  font-size: 11.5px;
-  gap: 8px;
-}
-
-.rd-item:hover .rd-usage {
-  color: var(--rb-text-tertiary);
-}
-
-.rd-pending {
-  font-size: 12.5px;
-  margin: 0;
-}
-
-/* ─── Prompt / assistant blocks ─── */
-
-.rd-block,
-.rd-assistant {
-  display: grid;
-  gap: 8px;
-  padding: 2px 0 8px;
-}
-
-.rd-block-head {
-  align-items: baseline;
-  display: flex;
-  gap: 8px;
-  line-height: 24px;
-}
-
-.rd-block-label {
-  color: var(--rb-text-secondary);
-  font-size: 12.5px;
-  font-weight: 500;
-}
-
-.rd-block-size {
-  font-size: 11.5px;
-}
-
-.rd-prompt {
-  background: rgba(255, 255, 255, 0.02);
-  border-radius: var(--rb-radius-control);
-  box-shadow: inset 0 0 0 1px var(--rb-border-subtle);
-  color: var(--rb-text-secondary);
-  font-family: var(--rb-font-mono);
-  font-size: 12.5px;
-  padding: 10px 12px;
-}
-
-pre.rd-prompt {
-  font-family: var(--rb-font-mono);
-}
-
-.rd-clamp {
-  -webkit-mask-image: linear-gradient(#000 70%, transparent);
-  mask-image: linear-gradient(#000 70%, transparent);
-  max-height: calc(12 * 1.6em + 20px);
-  overflow: hidden;
-}
-
-.rd-block-actions {
-  align-items: center;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.rd-block-actions:empty {
+/* A pane kept alive behind another tab. */
+.wall > .rd-off {
   display: none;
 }
 
-.rd-assistant .rd-prose {
-  max-width: 92ch;
-}
+/* ─── State sign ─── */
 
-.rd-code {
+/* The word takes the ink of its tone class. */
+.rd-sign {
   margin: 0;
+  color: var(--tone-ink);
+  font-size: 3rem;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: -0.055em;
 }
 
-.rd-full {
-  justify-self: start;
-}
-
-/* ─── End marker + jump pill ─── */
-
-.rd-trace-end {
-  align-items: center;
-  border-top: 1px dashed var(--rb-border-default);
-  color: var(--rb-text-secondary);
+.rd-sign-note {
   display: flex;
-  font-size: 12.5px;
-  gap: 8px;
-  margin-left: 94px;
-  padding-top: 12px;
+  align-items: baseline;
+  gap: 0.5rem;
+  margin: 0.75rem 0 0;
+  color: var(--ink-3);
+  font-size: var(--t-ui);
 }
 
-.rd-trace-end > .rb-icon {
-  color: var(--rb-success);
+/* Why it failed, in the machine's own words: three lines of it, the whole on hover and on the Error tab. */
+.rd-sign-fault {
+  display: -webkit-box;
+  margin: 0.625rem 0 0;
+  overflow: hidden;
+  color: var(--red-ink);
+  font: 400 var(--t-xs) / 1.125rem var(--font-mono);
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
 }
 
-.rd-trace-end--live {
-  color: var(--rb-signal-900);
-}
-
-.rd-jump {
-  align-items: center;
-  background: var(--rb-glass-strong);
-  border: 0;
-  border-radius: var(--rb-radius-pill);
-  bottom: 24px;
-  box-shadow: var(--rb-shadow-2);
-  color: var(--rb-text-primary);
-  cursor: pointer;
-  display: inline-flex;
-  font: inherit;
-  font-size: 13px;
+.rd-sign-note b {
+  color: var(--ink);
+  font-size: var(--t-lg);
   font-weight: 500;
-  gap: 8px;
-  height: 36px;
-  left: calc(50% + var(--rb-sidebar-w) / 2);
-  padding: 0 14px;
-  position: fixed;
-  transform: translateX(-50%);
-  z-index: 40;
-  animation: rd-jump-in var(--rb-dur-pop) var(--rb-ease-out) both;
+  font-variant-numeric: tabular-nums;
 }
 
-.rd-jump:hover {
-  box-shadow:
-    0 0 0 1px color-mix(in oklab, var(--rb-signal) 45%, transparent),
-    0 24px 60px -12px rgba(0, 0, 0, 0.8);
+/* ─── Facts ─── */
+
+.rd-copyable {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  min-width: 0;
+  margin-block: -0.1875rem;
 }
 
-.rd-jump:focus-visible {
-  outline: 2px solid var(--rb-app-a);
-  outline-offset: 2px;
+.rd-copyable > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.rd-jump-count {
-  color: var(--rb-signal-900);
-  font-size: 12px;
+.rd-traceback .code-block-body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
-.rd-jump-icon {
-  transform: rotate(90deg);
-}
-
-@keyframes rd-jump-in {
-  from {
-    opacity: 0;
-    transform: translate(-50%, 8px);
-  }
-  to {
-    opacity: 1;
-    transform: translate(-50%, 0);
-  }
-}
-
-@media (max-width: 900px) {
-  .rd-jump {
-    left: 50%;
-  }
-
-  .rd-item {
-    grid-template-columns: 22px minmax(0, 1fr);
-  }
-
-  .rd-time {
-    display: none;
-  }
-
-  .rd-item::before {
-    left: 11px;
-  }
-
-  .rd-trace-end {
-    margin-left: 32px;
-  }
-
-  .rd-usage {
-    display: none;
-  }
+.rd-code-fault .code-block-body {
+  color: var(--red-ink);
 }
 
 /* ─── Tool audit ─── */
 
-.rd-tools {
-  table-layout: fixed;
-}
-
 .rd-tools-toggle {
-  width: 52px;
-}
-
-th.rd-tools-toggle,
-td.rd-tools-toggle {
-  padding-right: 0;
-}
-
-.rd-tools th:nth-child(2) {
-  width: 200px;
-}
-
-.rd-tools th:nth-child(3) {
-  width: 96px;
-}
-
-.rd-tools th:nth-child(5) {
-  width: 22%;
-}
-
-.rd-tools-row {
-  cursor: pointer;
-}
-
-td.rd-tools-name {
-  color: var(--rb-text-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.rd-tools-args,
-.rd-tools-outcome {
-  overflow: hidden;
-}
-
-.rd-tools-args .rb-mono {
-  color: var(--rb-text-tertiary);
-  display: block;
-  font-size: 12px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.rd-tools-error {
+  display: inline-flex;
   align-items: center;
-  display: flex;
-  gap: 8px;
-  min-width: 0;
+  gap: 0.5rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
 }
 
-.rd-tools-error .rb-mono {
-  color: var(--rb-danger-800);
-  font-size: 12px;
+.rd-tools-args {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.rd-tools-detail td {
-  background: rgba(255, 255, 255, 0.015);
-  height: auto;
-  padding: 12px 16px 16px 52px;
+.table tbody tr.rd-tools-detail:hover td {
+  background: transparent;
+}
+
+.rd-tools-detail > td {
+  padding: 0.75rem 0.875rem 0.875rem;
+  background: var(--well);
+  white-space: normal;
 }
 
 .rd-tools-blocks {
   display: grid;
-  gap: 10px;
-  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
+  gap: 0.75rem;
+  min-width: 0;
 }
 
-@media (max-width: 900px) {
-  .rd-tools th:nth-child(2) {
-    width: 140px;
+/* ─── Trace ─── */
+
+.tr-fault {
+  padding: 0.875rem;
+}
+
+.tr-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* One entry: when, what kind, and the entry itself. Rows are ruled apart like a table's. */
+.tr-item {
+  display: grid;
+  grid-template-columns: 4.25rem 1.25rem minmax(0, 1fr);
+  gap: 0 0.625rem;
+  align-items: start;
+  padding: 0.3125rem 0.875rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.tr-item:last-child {
+  border-bottom: 0;
+}
+
+.tr-time {
+  color: var(--ink-3);
+  font: 400 var(--t-xs) / 1.5rem var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tr-node {
+  display: grid;
+  place-items: center;
+  width: 1.25rem;
+  height: 1.5rem;
+  color: var(--ink-3);
+}
+
+.tr-item[data-kind="assistant"] .tr-node {
+  color: var(--blue-ink);
+}
+
+.tr-item[data-kind="prompt"] .tr-node {
+  color: var(--ink);
+}
+
+.tr-item.is-fault .tr-node {
+  color: var(--red-ink);
+}
+
+.tr-item.is-fault {
+  background: var(--red-wash);
+}
+
+.tr-body {
+  min-width: 0;
+}
+
+/* Prose and prompts are the trace's reading matter and get air; tool rows stay one line. */
+.tr-item[data-kind="assistant"],
+.tr-item[data-kind="prompt"],
+.tr-item[data-kind="error"] {
+  padding-block: 0.625rem;
+}
+
+/* A rule across the trace: a model change, a one-line note. */
+.tr-item.is-rule {
+  background: var(--well);
+}
+
+.tr-rule-text {
+  color: var(--ink-3);
+  font: 500 var(--t-xs) / 1.5rem var(--font-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.tr-rule-text b {
+  color: var(--ink);
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.tr-text {
+  margin: 0;
+  color: var(--ink);
+  font-size: var(--t-ui);
+  line-height: 1.5rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+pre.tr-text {
+  font: 400 var(--t-sm) / 1.25rem var(--font-mono);
+}
+
+.tr-text.is-quiet {
+  color: var(--ink-2);
+}
+
+.tr-text.is-clamped {
+  max-height: 15rem;
+  overflow: hidden;
+  mask-image: linear-gradient(#000 70%, transparent);
+}
+
+.tr-prose {
+  max-width: 76ch;
+}
+
+.tr-assistant,
+.tr-prompt {
+  display: grid;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.tr-prompt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  min-height: 1.5rem;
+}
+
+.tr-keys {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+}
+
+.tr-usage {
+  display: inline-flex;
+  gap: 0.625rem;
+  color: var(--ink-3);
+  font: 400 var(--t-xs) / 1.5rem var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* ─── Fold: a row that opens ─── */
+
+.tr-fold {
+  min-width: 0;
+}
+
+.tr-fold-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  min-height: 1.5rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font-size: var(--t-sm);
+  line-height: 1.5rem;
+  text-align: left;
+}
+
+.tr-fold-head:focus-visible {
+  outline-offset: 2px;
+}
+
+.tr-fold-label {
+  flex: none;
+  font-weight: 500;
+}
+
+.tr-fold-label.is-fault {
+  color: var(--red-ink);
+}
+
+.tr-fold-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-3);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tr-fold-head:hover .tr-fold-summary {
+  color: var(--ink-2);
+}
+
+.tr-fold-meta {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.tr-outcome {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  color: var(--ink-3);
+  font: 400 var(--t-xs) / 1 var(--font-mono);
+}
+
+.tr-outcome.is-live {
+  color: var(--purple-ink);
+}
+
+.tr-fold-body {
+  display: grid;
+  justify-items: start;
+  gap: 0.5rem;
+  min-width: 0;
+  padding: 0.375rem 0 0.5rem;
+}
+
+.tr-fold-body > .code-block,
+.tr-fold-body > pre {
+  justify-self: stretch;
+  min-width: 0;
+}
+
+.tr-pending {
+  margin: 0;
+  color: var(--ink-3);
+  font-size: var(--t-sm);
+}
+
+@media (max-width: 639px) {
+  .tr-item {
+    grid-template-columns: 1.25rem minmax(0, 1fr);
   }
 
-  .rd-tools th:nth-child(5) {
-    width: 96px;
-  }
-
-  .rd-tools-error .rb-mono {
+  .tr-time {
     display: none;
   }
 
-  .rd-tools-detail td {
-    padding-left: 16px;
-  }
-}
-
-/* ─── History ─── */
-
-.rd-hist-link {
-  color: var(--rb-text-primary);
-}
-
-.rd-hist-link:hover {
-  text-decoration: underline;
-  text-decoration-color: var(--rb-border-heavy);
-  text-underline-offset: 3px;
-}
-
-.rd-hist-model-text {
-  color: var(--rb-text-tertiary);
-  display: inline-block;
-  max-width: 24ch;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  vertical-align: bottom;
-}
-
-@media (max-width: 1000px) {
-  .rd-hist-model {
+  .tr-fold-meta .tr-usage {
     display: none;
   }
 }

@@ -14,10 +14,12 @@ Bundled into the console:
 - solid-js 1.9.21 — MIT
 - @solidjs/router 0.15.4 — MIT
 
-Font files shipped with the console (from the npm package geist 1.10.0):
+Font files shipped with the console (from web/vendor/stencil-ui/assets):
 
-- Geist (Geist-Variable.woff2) — SIL Open Font License 1.1
-- Geist Mono (GeistMono-Variable.woff2) — SIL Open Font License 1.1
+- Geist 1.800 (GeistVariable-*.woff2) — SIL Open Font License 1.1
+- Ioskeley Mono Term 2.2.0, a build of Iosevka 34.4.0
+  (IoskeleyMonoTerm-Regular-*.woff2, IoskeleyMonoTerm-Medium-*.woff2) — SIL
+  Open Font License 1.1
 
 LICENSE AND NOTICE TEXTS
 ========================
@@ -76,9 +78,14 @@ SOFTWARE.
 
 -------------------------------------------------------------------------------
 Used by:
-- Geist and Geist Mono fonts, geist 1.10.0 (LICENSE.TXT)
+- Geist 1.800 (copyright notice of the font file)
+- Ioskeley Mono Term 2.2.0 (copyright notice of the font files)
 
-Copyright (c) 2023 Vercel, in collaboration with basement.studio
+Geist: Copyright 2024 The Geist Project Authors
+(https://github.com/vercel/geist-font)
+
+Ioskeley Mono Term: Copyright 2015-2026, Renzhi Li (aka. Belleve Invis,
+belleve@typeof.net).
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:

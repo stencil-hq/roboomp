@@ -1,18 +1,36 @@
 // Promise-based confirm dialog for destructive or queue-changing actions:
 //   const confirm = createConfirm();
-//   if (await confirm.ask({ title: "Cancel run?", body: …, confirm: "Cancel run", tone: "danger" })) …
+//   if (await confirm.ask({ title: "Cancel run?", body: …, confirm: "Cancel run", cancel: "Keep running", tone: "red" })) …
 //   … {confirm.view()} somewhere in the page.
 
+import { ConfirmDialog } from "@stencil-hq/ui";
 import { createSignal, type JSX } from "solid-js";
-import { Button, Modal } from "../ui";
+import { runTarget } from "../api/format";
+import type { RunSummary } from "../api/types";
 
 export interface ConfirmRequest {
   title: string;
   body: JSX.Element;
-  /** Label of the confirming button. */
+  /** Legend of the confirming key: the verb. */
   confirm: string;
-  tone?: "danger" | "primary";
-  eyebrow?: string;
+  /** Legend of the key that backs out; name it when the action is itself a cancellation. */
+  cancel?: string;
+  /** `red` for actions that end or discard work. */
+  tone?: "red";
+}
+
+/** What stopping a run asks first: cancelling one in flight, or dropping one that still waits. */
+export function cancelRunRequest(run: RunSummary): ConfirmRequest {
+  const running = run.state === "running";
+  return {
+    title: running ? `Cancel ${runTarget(run)}?` : `Drop ${runTarget(run)} from the queue?`,
+    body: running
+      ? "The worker stops at its next checkpoint and the run ends as failed (cancelled). Retry requeues it."
+      : 'The run is marked skipped ("cancelled by operator") and never claimed. Retry requeues it later.',
+    confirm: running ? "Cancel run" : "Drop from queue",
+    cancel: running ? "Keep running" : "Keep queued",
+    tone: "red",
+  };
 }
 
 export function createConfirm() {
@@ -36,25 +54,19 @@ export function createConfirm() {
     return pending.promise;
   };
 
+  // The dialog calls `onConfirm`, then `onClose`: by then the promise has settled, so the close is a no-op.
   const view = () => (
-    <Modal
+    <ConfirmDialog
       open={open()}
       onClose={() => settle(false)}
-      eyebrow={request()?.eyebrow}
+      onConfirm={() => settle(true)}
       title={request()?.title ?? ""}
-      actions={
-        <>
-          <Button variant="ghost" onClick={() => settle(false)}>
-            Keep
-          </Button>
-          <Button variant={request()?.tone ?? "danger"} data-autofocus onClick={() => settle(true)}>
-            {request()?.confirm}
-          </Button>
-        </>
-      }
+      confirmLabel={request()?.confirm ?? ""}
+      cancelLabel={request()?.cancel}
+      tone={request()?.tone}
     >
       {request()?.body}
-    </Modal>
+    </ConfirmDialog>
   );
 
   return { ask, view };

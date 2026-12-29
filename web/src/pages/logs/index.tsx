@@ -5,14 +5,14 @@
 // lines stay in memory.
 
 import { useSearchParams } from "@solidjs/router";
+import { Button, CodeBlock, EmptyState, Highlight, Icon, Input, Masthead, Pane, SegmentedControl, Select, Stat, StatGroup, StatusDot, type Tone, Wall } from "@stencil-hq/ui";
 import { createEffect, createMemo, createSignal, For, getOwner, Index, on, onCleanup, onMount, runWithOwner, Show } from "solid-js";
 import { ApiError, api, streams } from "../../api/client";
-import { fmtClock, fmtCount, fmtTimestamp, levelTone } from "../../api/format";
+import { fmtClock, fmtCount, fmtTimestamp } from "../../api/format";
 import { createEventStream, type EventStream } from "../../api/sse";
 import type { LogEntry } from "../../api/types";
-import { PageHeader, useTitle } from "../../app/layout";
+import { FoldMark, Loading, Toolbar, Unreachable, useTitle } from "../../app/kit";
 import { useApp } from "../../app/state";
-import { Badge, Button, Card, CodeBlock, EmptyState, Icon, IconButton, Input, SegmentedControl, Select, StatusDot, StatusLine } from "../../ui";
 import {
   appendLines,
   BUFFER_CAP,
@@ -56,20 +56,12 @@ export default function LogsPage() {
   const draftInput = (key: "logger" | "delivery" | "q") => (event: InputEvent & { currentTarget: HTMLInputElement }) =>
     setDrafts((d) => ({ ...d, [key]: event.currentTarget.value }));
 
-  const repoOptions = () => [{ value: "", label: "All repos" }, ...(app.config()?.repos ?? []).map((r) => ({ value: r, label: r }))];
-
   return (
-    <div class="lg">
-      <div class="rb-page-hero lg-head">
-        <PageHeader crumb="logs" title="Logs">
-          Live tail of <span class="rb-mono">robomp.log.jsonl</span>. The level filter shows that level and above. Click a line for its fields
-          and traceback.
-        </PageHeader>
-      </div>
+    <Wall>
+      <Masthead cols={5} rows={2} eyebrow="robomp.log.jsonl" title="Logs" />
 
-      <div class="rb-sticky-bar lg-bar rb-rise rb-stagger-1">
+      <Toolbar sticky>
         <form
-          class="lg-filters"
           role="search"
           onSubmit={(event) => {
             event.preventDefault();
@@ -78,16 +70,22 @@ export default function LogsPage() {
           }}
         >
           <SegmentedControl
-            size="sm"
-            aria-label="Minimum level"
+            aria-label="Minimum level (shows that level and above)"
             items={LOG_LEVELS.map((id) => ({ id, label: LEVEL_LABELS[id] }))}
             value={filters().level}
             onChange={(level) => update({ level })}
           />
-          <Select size="sm" class="lg-select" aria-label="Repository" options={repoOptions()} value={filters().repo} onChange={(repo) => update({ repo })} />
+          <Select aria-label="Repository" value={filters().repo} onChange={(event) => update({ repo: event.currentTarget.value })}>
+            <option value="">All repos</option>
+            <For each={app.config()?.repos ?? []}>
+              {(repo) => (
+                <option value={repo} selected={filters().repo === repo}>
+                  {repo}
+                </option>
+              )}
+            </For>
+          </Select>
           <Input
-            size="sm"
-            class="lg-input lg-input--logger"
             placeholder="logger prefix"
             aria-label="Logger prefix (Enter applies)"
             value={drafts().logger}
@@ -96,8 +94,6 @@ export default function LogsPage() {
             autocomplete="off"
           />
           <Input
-            size="sm"
-            class="lg-input lg-input--delivery"
             placeholder="delivery id"
             aria-label="Delivery id (Enter applies)"
             value={drafts().delivery}
@@ -106,51 +102,54 @@ export default function LogsPage() {
             autocomplete="off"
           />
           <Input
-            size="sm"
-            class="lg-input lg-input--q"
+            class="is-wide"
             type="search"
             placeholder="Search message and fields"
             aria-label="Search (Enter applies)"
-            prefix={<Icon name="search" size={14} />}
+            prefix={<Icon name="search" size={14} aria-hidden="true" />}
             kbd={dirty() ? "↵" : undefined}
             value={drafts().q}
             onInput={draftInput("q")}
             spellcheck={false}
             autocomplete="off"
           />
-          <button type="submit" class="rb-sr-only">
+          <button type="submit" class="sr-only">
             Apply filters
           </button>
           <Show when={hasLogFilters(filters())}>
-            <Button type="button" variant="ghost" size="sm" onClick={() => setSearch({ level: undefined, logger: undefined, repo: undefined, delivery: undefined, q: undefined })}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              icon="x"
+              onClick={() => setSearch({ level: undefined, logger: undefined, repo: undefined, delivery: undefined, q: undefined })}
+            >
               Clear
             </Button>
           </Show>
-          <span class="lg-bar-spacer" />
+          <span class="console-toolbar-gap" />
           <Button
             type="button"
-            size="sm"
             variant={following() ? "secondary" : "primary"}
             aria-pressed={following()}
-            icon={<Icon name={following() ? "pause" : "play"} size={14} />}
+            icon={following() ? "pause" : "play"}
             onClick={() => setFollowing(!following())}
           >
             {following() ? "Pause" : "Follow"}
           </Button>
         </form>
-      </div>
+      </Toolbar>
 
-      <div class="rb-page lg-body">
-        <Show when={tailKey()} keyed>
-          <LogTail filters={filters()} following={following()} setFollowing={setFollowing} onRetry={() => setAttempt((n) => n + 1)} />
-        </Show>
-      </div>
-    </div>
+      <Show when={tailKey()} keyed>
+        <LogTail filters={filters()} following={following()} setFollowing={setFollowing} onRetry={() => setAttempt((n) => n + 1)} />
+      </Show>
+    </Wall>
   );
 }
 
 type Phase = "loading" | "ready" | "error";
 
+/** The tail's instrument (beside the masthead) and the log plate itself. */
 function LogTail(props: { filters: LogFilters; following: boolean; setFollowing: (on: boolean) => void; onRetry: () => void }) {
   const owner = getOwner();
   const [buffer, setBuffer] = createSignal<LogBuffer>({ lines: [], older: null });
@@ -169,21 +168,35 @@ function LogTail(props: { filters: LogFilters; following: boolean; setFollowing:
     window.scrollTo({ top: document.documentElement.scrollHeight });
     requestAnimationFrame(() => {
       programmatic = false;
+      lastY = window.scrollY;
     });
   };
   let scrollFrame = 0;
+  let lastY = 0;
   const onScroll = () => {
     if (programmatic || scrollFrame || phase() !== "ready") return;
     scrollFrame = requestAnimationFrame(() => {
       scrollFrame = 0;
+      // Only a scroll upwards is the reader leaving the end; the page growing under them is not.
+      const up = window.scrollY < lastY;
+      lastY = window.scrollY;
       const bottom = atBottom();
-      if (props.following && !bottom) props.setFollowing(false);
+      if (props.following && !bottom && up) props.setFollowing(false);
       else if (!props.following && bottom && held().length) props.setFollowing(true);
     });
   };
-  onMount(() => window.addEventListener("scroll", onScroll, { passive: true }));
+  // The wall fits its panes to whole tiles a frame after their content changes, so the end
+  // of the page moves after the scroll that chased it: while following, chase it again.
+  const pin = new ResizeObserver(() => {
+    if (props.following && phase() === "ready" && !atBottom()) scrollToEnd();
+  });
+  onMount(() => {
+    window.addEventListener("scroll", onScroll, { passive: true });
+    pin.observe(document.documentElement);
+  });
   onCleanup(() => {
     window.removeEventListener("scroll", onScroll);
+    pin.disconnect();
     cancelAnimationFrame(scrollFrame);
   });
 
@@ -277,48 +290,76 @@ function LogTail(props: { filters: LogFilters; following: boolean; setFollowing:
       return next;
     });
 
-  const status = (): { tone: "live" | "warning" | "idle"; label: string } => {
+  const status = (): { tone: Tone; word: string; note: string } => {
+    if (phase() === "error") return { tone: "red", word: "Stopped", note: "the log could not be read" };
+    if (phase() === "loading") return { tone: "neutral", word: "Loading", note: "reading the newest lines" };
     const s = stream()?.status();
-    if (s === "retrying") return { tone: "warning", label: "Reconnecting…" };
-    if (s === "connecting") return { tone: "idle", label: "Connecting…" };
-    return props.following ? { tone: "live", label: "Following" } : { tone: "idle", label: "Paused" };
+    if (s === "retrying") return { tone: "red", word: "Reconnecting", note: "the stream dropped; retrying" };
+    if (s === "connecting") return { tone: "neutral", word: "Connecting", note: "opening the stream" };
+    return props.following
+      ? { tone: "purple", word: "Following", note: "new lines land at the end" }
+      : { tone: "neutral", word: "Paused", note: "new lines are held back" };
   };
+  const faults = createMemo(() => {
+    let errors = 0;
+    let warnings = 0;
+    for (const line of buffer().lines) {
+      const level = line.level.toLowerCase();
+      if (level === "error" || level === "critical") errors++;
+      else if (level === "warning") warnings++;
+    }
+    return { errors, warnings };
+  });
 
   return (
     <>
-      <Card flush class="lg-card rb-rise rb-stagger-2">
-        <div class="lg-card-head">
-          <Show when={phase() === "ready"} fallback={<span class="rb-muted">{phase() === "error" ? "Tail stopped" : "Loading…"}</span>}>
-            <StatusLine tone={status().tone} ping={status().tone === "live"}>
-              {status().label}
-            </StatusLine>
-          </Show>
-          <span class="lg-count rb-mono">
-            {fmtCount(buffer().lines.length)} lines
-            <Show when={buffer().lines.length >= BUFFER_CAP}> (cap {fmtCount(BUFFER_CAP)}, oldest dropped)</Show>
-          </span>
-        </div>
-
-        <Show when={phase() === "error"}>
-          <EmptyState
-            icon="alert"
-            title="Can't read the log"
-            action={
-              <Button size="sm" icon={<Icon name="refresh" size={14} />} onClick={props.onRetry}>
-                Retry
-              </Button>
+      <Pane class="lg-vitals" cols={11} col={6} rows={2} bleed>
+        <StatGroup aria-label="Tail">
+          <Stat
+            label="Tail"
+            value={
+              <em class="console-stat-word" role="status">
+                <StatusDot tone={status().tone} ping={status().tone === "purple"} />
+                {status().word}
+              </em>
             }
-          >
-            <span class="rb-mono">{error()}</span>
-          </EmptyState>
+            detail={status().note}
+          />
+          <Stat
+            label="Lines in view"
+            value={fmtCount(buffer().lines.length)}
+            detail={buffer().lines.length >= BUFFER_CAP ? `cap ${fmtCount(BUFFER_CAP)} · oldest dropped` : `of ${fmtCount(BUFFER_CAP)} kept in memory`}
+          />
+          <Stat label="Errors in view" value={fmtCount(faults().errors)} delta={faults().errors ? "error" : undefined} tone="red" detail={`${fmtCount(faults().warnings)} warnings`} />
+          <Stat label="Held back" value={fmtCount(held().length)} detail={props.following ? "nothing is held while following" : "arrived since the pause"} />
+        </StatGroup>
+      </Pane>
+
+      <Pane
+        dark
+        bleed
+        code="LOG"
+        title="robomp.log.jsonl"
+        tools={<span class="stencil">Newest last · times UTC</span>}
+        foot={
+          phase() === "ready" && buffer().lines.length ? (
+            <>
+              <span>{props.following ? "Following the end of the log" : "Paused"}</span>
+              <span>Select a line for its fields and traceback</span>
+            </>
+          ) : undefined
+        }
+      >
+        <Show when={phase() === "error"}>
+          <Unreachable what="the log" detail={error()} onRetry={props.onRetry} />
         </Show>
         <Show when={phase() === "loading"}>
-          <EmptyState compact icon="terminal" title="Loading log lines…" />
+          <Loading lines={10} />
         </Show>
         <Show when={phase() === "ready"}>
           <Show when={buffer().older}>
             <div class="lg-older">
-              <Button size="sm" variant="ghost" busy={loadingOlder()} icon={<Icon name="arrow-up" size={14} />} onClick={() => void loadOlder()}>
+              <Button size="sm" variant="ghost" busy={loadingOlder()} icon="arrow-up" onClick={() => void loadOlder()}>
                 Load older
               </Button>
             </div>
@@ -326,36 +367,37 @@ function LogTail(props: { filters: LogFilters; following: boolean; setFollowing:
           <Show
             when={buffer().lines.length}
             fallback={
-              <EmptyState compact icon="terminal" title={hasLogFilters(props.filters) ? "No lines match these filters" : "The log is empty"}>
+              <EmptyState icon="terminal" title={hasLogFilters(props.filters) ? "No lines match these filters" : "The log is empty"}>
                 New lines appear here as roboomp writes them.
               </EmptyState>
             }
           >
             <ol class="lg-lines" aria-label="Log lines">
-              <For each={buffer().lines}>
-                {(entry) => <LogLine entry={entry} open={expanded().has(entry.id)} onToggle={() => toggle(entry.id)} />}
-              </For>
+              <For each={buffer().lines}>{(entry) => <LogLine entry={entry} open={expanded().has(entry.id)} onToggle={() => toggle(entry.id)} />}</For>
             </ol>
           </Show>
+          <Show when={!props.following && held().length > 0}>
+            <button type="button" class="console-pill" onClick={() => props.setFollowing(true)}>
+              <StatusDot tone="purple" ping />
+              <span class="console-pill-count">{fmtCount(held().length)} new</span>
+              Resume
+              <Icon name="arrow-down" size={14} aria-hidden="true" />
+            </button>
+          </Show>
         </Show>
-      </Card>
-      {/* Outside the card: its arrival transform would trap a fixed child. */}
-      <Show when={!props.following && held().length > 0}>
-        <button type="button" class="lg-pill rb-glass" onClick={() => props.setFollowing(true)}>
-          <StatusDot tone="live" />
-          <span class="rb-mono">{fmtCount(held().length)}</span> new
-          <span class="lg-pill-action">Resume</span>
-        </button>
-      </Show>
+      </Pane>
     </>
   );
 }
 
+const LEVEL_WORD: Record<string, string> = { warning: "warn", critical: "crit" };
+
 function LogLine(props: { entry: LogEntry; open: boolean; onToggle: () => void }) {
   const parts = createMemo(() => fieldPreview(props.entry.fields));
   const level = () => props.entry.level.toLowerCase();
+  const raw = () => JSON.stringify({ ts: props.entry.ts, level: props.entry.level, logger: props.entry.logger, msg: props.entry.msg, ...props.entry.fields }, null, 2);
   return (
-    <li class="lg-line" data-level={level()} classList={{ "lg-line--open": props.open }}>
+    <li class="lg-line" data-level={level()} classList={{ "is-open": props.open }}>
       <div
         class="lg-row"
         onClick={(event) => {
@@ -363,18 +405,13 @@ function LogLine(props: { entry: LogEntry; open: boolean; onToggle: () => void }
           props.onToggle();
         }}
       >
-        <IconButton size="sm" class="lg-toggle" label={props.open ? "Hide details" : "Show details"} aria-expanded={props.open} onClick={props.onToggle}>
-          <Icon name={props.open ? "chevron-down" : "chevron-right"} size={12} />
-        </IconButton>
+        <button type="button" class="lg-toggle" aria-label={props.open ? "Hide details" : "Show details"} aria-expanded={props.open} onClick={props.onToggle}>
+          <FoldMark open={props.open} />
+        </button>
         <time class="lg-ts" datetime={props.entry.ts} title={`${fmtTimestamp(props.entry.ts)} UTC`}>
           {fmtClock(props.entry.ts)}
         </time>
-        <span class="lg-level">
-          {/* Info is the bulk of the log: keep it neutral so warnings and errors stand out. */}
-          <Badge tone={level() === "info" ? "neutral" : levelTone(props.entry.level)} class="lg-level-badge">
-            {level() === "warning" ? "warn" : level()}
-          </Badge>
-        </span>
+        <span class="lg-level">{LEVEL_WORD[level()] ?? level()}</span>
         <span class="lg-logger" title={props.entry.logger}>
           {props.entry.logger}
         </span>
@@ -384,8 +421,8 @@ function LogLine(props: { entry: LogEntry; open: boolean; onToggle: () => void }
             {(part) => (
               <span class="lg-field">
                 <span class="lg-field-key">{part().key}=</span>
-                <Show when={part().href} fallback={<span class="lg-field-value">{part().value}</span>}>
-                  <a class="lg-field-value lg-field-link" href={part().href}>
+                <Show when={part().href} fallback={part().value}>
+                  <a class="lg-field-link" href={part().href}>
                     {part().value}
                   </a>
                 </Show>
@@ -410,7 +447,7 @@ function LogLine(props: { entry: LogEntry; open: boolean; onToggle: () => void }
                     <dt>{part().key}</dt>
                     <dd>
                       <Show when={part().href} fallback={part().value}>
-                        <a class="rb-link" href={part().href}>
+                        <a class="link" href={part().href}>
                           {part().value}
                         </a>
                       </Show>
@@ -420,13 +457,15 @@ function LogLine(props: { entry: LogEntry; open: boolean; onToggle: () => void }
               </Index>
             </dl>
           </Show>
-          <CodeBlock filename="fields" copy scroll>
-            {JSON.stringify({ ts: props.entry.ts, level: props.entry.level, logger: props.entry.logger, msg: props.entry.msg, ...props.entry.fields }, null, 2)}
+          <CodeBlock class="console-code-scroll" filename="line.json" copy={raw()}>
+            <Highlight code={raw()} />
           </CodeBlock>
           <Show when={props.entry.exc}>
-            <CodeBlock class="lg-exc" filename="exc" copy scroll>
-              {props.entry.exc}
-            </CodeBlock>
+            {(exc) => (
+              <CodeBlock class="console-code-scroll lg-exc" filename="exc" copy={exc()}>
+                {exc()}
+              </CodeBlock>
+            )}
           </Show>
         </div>
       </Show>

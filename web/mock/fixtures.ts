@@ -9,6 +9,7 @@ import type {
   LogEntry,
   ReleaseRow,
   RepoItem,
+  RepoNote,
   RunState,
   RunSummary,
   ToolCall,
@@ -38,7 +39,7 @@ export const OMP = "can1357/oh-my-pi";
 export const TERN = "stencil-hq/tern";
 
 export const INSTANCE = {
-  brand_name: "omp-farm",
+  brand_name: "roboomp",
   bot_login: "roboomp",
   version: "0.9.4",
   started_at: iso(BOOT - (3 * 86400 + 4 * 3600 + 17 * 60) * 1000),
@@ -304,6 +305,54 @@ export const RELEASES: Record<string, ReleaseRow[]> = {
     },
   ],
   [TERN]: [],
+};
+
+const note = (over: Pick<RepoNote, "id" | "title" | "body"> & Partial<RepoNote>): RepoNote => ({
+  repo: OMP,
+  kind: "invariant",
+  status: "active",
+  paths: [],
+  symbols: [],
+  origin_kind: "recent_regression",
+  fix_sha: null,
+  culprit_sha: null,
+  related_prs: [],
+  reinforcements: 1,
+  hits: 0,
+  superseded_by: null,
+  created_at: iso(Date.now() - 5 * 86400 * 1000),
+  updated_at: iso(Date.now() - 30 * 3600 * 1000),
+  ...over,
+});
+
+export const NOTES: Record<string, RepoNote[]> = {
+  [OMP]: [
+    note({
+      id: 31,
+      title: "Resolve served effort aliases before selector validation or cap comparison",
+      body: "Rule: Picker, mentions and /effort resolve served tiers and explicit aliases before validation/display; reject unsupported input, never clamp it.\nWhy: Raw membership rejects aliases; raw ordering misapplies caps.\nCheck: Cover alias/rejection across selectors and above-cap revive.",
+      paths: ["packages/coding-agent/src/session/model-controls.ts", "packages/coding-agent/src/task/executor.ts", "packages/coding-agent/src/task/persisted-revive.ts", "packages/catalog/src/model-thinking.ts"],
+      symbols: ["ModelControls.restoreThinkingLevel", "thinkingLevelCeiling", "resolveEffortCeilingForModel", "clampThinkingLevelToCeiling"],
+      origin_kind: "cross_layer_invariant",
+      fix_sha: "575bbe2640f625dcdbb1e5d5b8f5acdcc7f094b9",
+      culprit_sha: "b4245732f107cfab124e540ab7d5ec4a6a426988",
+      reinforcements: 3,
+      hits: 22,
+    }),
+    note({
+      id: 4,
+      kind: "sibling_checklist",
+      title: "Shell read-ahead: builtin reads and seeks must recall unread pipe bytes on every OS",
+      body: "Rule: Recall read-ahead before any builtin reads or seeks stdin.\nCheck: unix and windows pumps, heredocs, `read` in loops.",
+      paths: ["crates/shell/src/sys/pump.rs", "crates/shell/src/"],
+      fix_sha: "85294b26b6c1d5e0f7a89b3c2d4e6f8091a2b3c4",
+      related_prs: [24432, 24054],
+      reinforcements: 2,
+      hits: 32,
+    }),
+    note({ id: 9, kind: "pitfall", status: "superseded", superseded_by: 31, title: "Compare effort caps on the served ladder", body: "Rule: Never compare raw effort names.", paths: ["packages/catalog/src/model-thinking.ts"], hits: 3 }),
+    note({ id: 7, kind: "review_lesson", status: "stale", title: "Keep the legacy session index in sync", body: "Rule: Write both indexes in one transaction.", paths: ["packages/coding-agent/src/session/legacy-index.ts"] }),
+  ],
 };
 
 // ─── Trace script ───

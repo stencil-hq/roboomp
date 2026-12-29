@@ -37,6 +37,7 @@ import {
   makeLog,
   MODELS,
   type MockRun,
+  NOTES,
   OMP,
   offlineChecks,
   onlineChecks,
@@ -241,6 +242,7 @@ function profile(repo: string): Record<string, unknown> {
     },
     release: { enabled: omp, commit_prefix: "chore: bump version to ", tag_prefix: "v", max_rounds: 5, task_timeout_seconds: 3600, models: omp ? [MODELS[1]] : [] },
     media: { max_image_bytes: 8 * 1024 ** 2 },
+    notes: { enabled: true, retro_enabled: omp },
   };
 }
 
@@ -583,6 +585,11 @@ async function handle(request: Request): Promise<Response> {
   }
 
   if (path === "/api/repos") return json({ repos: REPOS.map(repoSummary) });
+
+  if (path === "/api/notes" && method === "GET") {
+    const status = params.get("status") ?? "active";
+    return json({ notes: (NOTES[params.get("repo") ?? ""] ?? []).filter((note) => status === "all" || note.status === status) });
+  }
 
   const repoMatch = /^\/api\/repos\/([\w.-]+\/[\w.-]+)(?:\/(.+))?$/.exec(path);
   if (repoMatch) {

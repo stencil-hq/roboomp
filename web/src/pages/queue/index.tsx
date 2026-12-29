@@ -1,17 +1,17 @@
-// Queue: one card per lane with its capacity meter, the running slots (live
+// Queue: one plate per lane with its capacity meter, the running slots (live
 // elapsed) and the queued runs in claim order, with Promote (to the front) and
-// Cancel. Header actions open the global triage dialog and the backlog sweep.
+// Cancel. The masthead's keys open the global triage dialog and the backlog sweep.
 
+import { Badge, Button, Chip, EmptyState, IconButton, Masthead, Pane, Placard, Progress, Stat, StatGroup, StatusDot, Table, TableGroup, Td, Th, Wall } from "@stencil-hq/ui";
 import { createMemo, createSignal, For, Index, Show } from "solid-js";
 import { api, runAction } from "../../api/client";
-import { elapsedSeconds, fmtCount, fmtDuration, fmtRelative, fmtTimestamp, runTarget } from "../../api/format";
+import { elapsedSeconds, fmtCount, fmtDuration, fmtRelative, fmtTimestamp, runTarget, shortModel } from "../../api/format";
 import { createNow, createPoll } from "../../api/poll";
 import type { QueueLane, RunSummary } from "../../api/types";
-import { BacklogSweep } from "../../app/BacklogSweep";
-import { createConfirm } from "../../app/confirm";
-import { KindBadge, Page, PageHeader, RunTarget, useTitle } from "../../app/layout";
+import { SweepDialog } from "../../app/BacklogSweep";
+import { cancelRunRequest, createConfirm } from "../../app/confirm";
+import { followRow, KindBadge, Loading, RunKey, RunTitleCell, tile, Unreachable, useTitle } from "../../app/kit";
 import { useApp } from "../../app/state";
-import { Badge, Button, Card, CardHeader, EmptyState, Field, Icon, IconButton, Modal, Select, StatusDot } from "../../ui";
 import "./queue.css";
 
 /** Mirrors `QUEUE_LIST_CAP` on the server: queued lists stop at 200 per lane. */
@@ -26,7 +26,7 @@ export default function QueuePage() {
   const [pending, setPending] = createSignal<ReadonlySet<string>>(new Set());
   const [sweepOpen, setSweepOpen] = createSignal(false);
 
-  // Poll results are fresh objects; key lane cards by name so they persist.
+  // Poll results are fresh objects; key lane plates by name so they persist.
   const laneNames = createMemo(() => (queue.data()?.lanes ?? []).map((l) => l.lane.name), undefined, {
     equals: (a, b) => a.length === b.length && a.every((name, i) => name === b[i]),
   });
@@ -54,89 +54,96 @@ export default function QueuePage() {
     promote: (run) => act(run, () => api.promote(run.delivery_id), `Moved ${runTarget(run)} to the front`),
     cancel: async (run) => {
       const running = run.state === "running";
-      const ok = await confirm.ask({
-        eyebrow: running ? "Running" : "Queued",
-        title: running ? `Cancel ${runTarget(run)}?` : `Drop ${runTarget(run)} from the queue?`,
-        body: running ? (
-          <p class="qu-confirm">The worker stops at its next checkpoint and the run ends as failed (cancelled). Retry requeues it.</p>
-        ) : (
-          <p class="qu-confirm">The run is marked skipped ("cancelled by operator") and never claimed. Retry requeues it later.</p>
-        ),
-        confirm: running ? "Cancel run" : "Drop from queue",
-      });
-      if (!ok) return;
+      if (!(await confirm.ask(cancelRunRequest(run)))) return;
       await act(run, () => api.cancel(run.delivery_id), running ? `Cancel requested for ${runTarget(run)}` : `Dropped ${runTarget(run)}`);
     },
   };
 
   return (
-    <Page>
-      <PageHeader
-        crumb="queue"
+    <Wall>
+      <Masthead
+        cols={5}
+        rows={3}
+        eyebrow="Lanes and claim order"
         title="Queue"
         actions={
           <Show when={app.canMutate()}>
-            <Button icon={<Icon name="sparkle" size={14} />} onClick={() => app.openTriage()}>
-              Triage issue…
-            </Button>
-            <Button variant="primary" icon={<Icon name="inbox" size={14} />} onClick={() => setSweepOpen(true)}>
+            <Button variant="primary" icon="layers" onClick={() => setSweepOpen(true)}>
               Sweep backlog…
+            </Button>
+            <Button icon="sparkle" onClick={() => app.openTriage()}>
+              Triage issue…
             </Button>
           </Show>
         }
-      >
-        <Show when={queue.data()} fallback="Per-lane capacity, running slots and the queued runs in claim order.">
-          {(data) => (
-            <>
-              {fmtCount(totals().running)} of {fmtCount(totals().capacity)} slots and {fmtCount(data().light.running)} of{" "}
-              {fmtCount(data().light.capacity)} light slots busy, {fmtCount(totals().queued)} queued across {laneNames().length}{" "}
-              lane{laneNames().length === 1 ? "" : "s"}.
-            </>
-          )}
-        </Show>
-      </PageHeader>
+      />
+      <div style={tile({ cols: 3, rows: 3 })}>
+        <Placard
+          label="Queued"
+          numeral={queue.data() ? String(totals().queued).padStart(2, "0") : "--"}
+          foot={<span class="stencil">{queue.data() ? `across ${laneNames().length} lane${laneNames().length === 1 ? "" : "s"}` : "Reading the queue"}</span>}
+        />
+      </div>
+      <Pane class="qu-vitals" cols={8} rows={3} bleed>
+        <StatGroup aria-label="Capacity">
+          <Stat
+            label="Lane slots busy"
+            value={fmtCount(queue.data() ? totals().running : undefined)}
+            unit={queue.data() ? `/ ${fmtCount(totals().capacity)}` : undefined}
+            detail="Each lane caps its own runs in flight"
+            trend={
+              <Show when={totals().capacity}>
+                <Progress value={totals().running} max={totals().capacity} ticks={totals().capacity} tone="purple" label={`${totals().running} of ${totals().capacity} lane slots busy`} />
+              </Show>
+            }
+          />
+          <Stat
+            label="Light slots busy"
+            value={fmtCount(queue.data()?.light.running)}
+            unit={queue.data() ? `/ ${fmtCount(queue.data()!.light.capacity)}` : undefined}
+            detail="Triage and PR reviews; they take no lane capacity"
+            trend={
+              <Show when={queue.data()?.light.capacity}>
+                {(capacity) => (
+                  <Progress value={queue.data()!.light.running} max={capacity()} ticks={capacity()} tone="purple" label={`${queue.data()!.light.running} of ${capacity()} light slots busy`} />
+                )}
+              </Show>
+            }
+          />
+        </StatGroup>
+      </Pane>
 
       <Show
         when={queue.data()}
         fallback={
-          <Card class="rb-rise rb-stagger-2">
-            <Show
-              when={queue.error()}
-              fallback={<EmptyState compact icon="queue" title="Loading the queue…" />}
-            >
-              {(error) => (
-                <EmptyState
-                  icon="alert"
-                  title="Can't reach roboomp"
-                  action={
-                    <Button size="sm" icon={<Icon name="refresh" size={14} />} onClick={() => void queue.refresh()}>
-                      Retry now
-                    </Button>
-                  }
-                >
-                  <span class="rb-mono">{error().detail}</span>. Retrying every 3s.
-                </EmptyState>
-              )}
+          <Pane code="LNE" title="Lanes">
+            <Show when={queue.error()} fallback={<Loading lines={6} />}>
+              {(error) => <Unreachable what="the queue" detail={error().detail} onRetry={() => void queue.refresh()} />}
             </Show>
-          </Card>
+          </Pane>
         }
       >
-        <Show when={laneNames().length} fallback={<Card class="rb-rise rb-stagger-2"><EmptyState icon="layers" title="No lanes configured" /></Card>}>
-          <div class="qu-lanes">
-            <For each={laneNames()}>
-              {(name, i) => (
-                <Show when={laneByName().get(name)}>
-                  {(lane) => <LaneCard lane={lane()} now={now()} index={i()} actions={actions} canMutate={app.canMutate()} />}
-                </Show>
-              )}
-            </For>
-          </div>
+        <Show
+          when={laneNames().length}
+          fallback={
+            <Pane code="LNE" title="Lanes">
+              <EmptyState icon="layers" title="No lanes configured">
+                A lane is a manifest: add one and restart roboomp.
+              </EmptyState>
+            </Pane>
+          }
+        >
+          <For each={laneNames()}>
+            {(name, i) => (
+              <Show when={laneByName().get(name)}>{(lane) => <LanePlate lane={lane()} now={now()} index={i()} actions={actions} canMutate={app.canMutate()} />}</Show>
+            )}
+          </For>
         </Show>
       </Show>
 
-      <SweepModal open={sweepOpen()} onClose={() => setSweepOpen(false)} onQueued={() => void queue.refresh()} />
+      <SweepDialog open={sweepOpen()} onClose={() => setSweepOpen(false)} onQueued={() => void queue.refresh()} />
       {confirm.view()}
-    </Page>
+    </Wall>
   );
 }
 
@@ -146,192 +153,160 @@ interface LaneActions {
   cancel: (run: RunSummary) => Promise<void>;
 }
 
-function LaneCard(props: { lane: QueueLane; now: number; index: number; actions: LaneActions; canMutate: boolean }) {
+function LanePlate(props: { lane: QueueLane; now: number; index: number; actions: LaneActions; canMutate: boolean }) {
   const info = () => props.lane.lane;
   const hidden = () => Math.max(0, info().queued - props.lane.queued.length);
+  const columns = () => (props.canMutate ? 7 : 6);
   return (
-    <Card flush class="qu-lane rb-rise" style={{ "--i": props.index + 2 }}>
-      <CardHeader
-        title={
-          <>
-            <span class="rb-mono">{info().name}</span>
-            <Show when={info().running > 0}>
-              <Badge tone="live">{info().running} running</Badge>
-            </Show>
-          </>
-        }
-        sub={<span class="qu-repos">{info().repos.length ? info().repos.join(", ") : "no repos"}</span>}
-      />
-      <div class="qu-meter" role="img" aria-label={`${info().running} of ${info().capacity} slots busy, ${info().queued} queued`}>
-        <div class="qu-slots">
-          <Index each={Array.from({ length: Math.max(info().capacity, info().running) })}>
-            {(_, i) => <i class="qu-slot" classList={{ "qu-slot--busy": i < info().running, "qu-slot--over": i >= info().capacity }} />}
-          </Index>
-        </div>
-        <span class="qu-meter-text rb-mono">
-          {info().running}/{info().capacity} busy
-          <span class="rb-sep">·</span>
-          {fmtCount(info().queued)} queued
-        </span>
+    <Pane
+      code={`LNE-${String(props.index + 1).padStart(2, "0")}`}
+      title={info().name}
+      bleed
+      tools={
+        <>
+          <span class="qu-repos" title={info().repos.join(", ")}>
+            {info().repos.length ? info().repos.join(", ") : "no repos"}
+          </span>
+          <Badge tone={info().running ? "purple" : "neutral"} dot={info().running > 0} mono>
+            {info().running}/{info().capacity} busy
+          </Badge>
+          <Badge tone={info().queued ? "blue" : "neutral"} mono>
+            {fmtCount(info().queued)} queued
+          </Badge>
+        </>
+      }
+      foot={hidden() ? `Showing the first ${LIST_CAP} of ${fmtCount(info().queued)} queued` : undefined}
+    >
+      <div class="qu-meter">
+        <Progress
+          value={info().running}
+          max={Math.max(info().capacity, 1)}
+          ticks={Math.max(info().capacity, 1)}
+          tone="purple"
+          label={`${info().running} of ${info().capacity} slots busy, ${info().queued} queued`}
+        />
       </div>
-
-      <section class="qu-section" aria-label={`Running in ${info().name}`}>
-        <h3 class="qu-section-title">Running</h3>
-        <Show when={props.lane.running.length} fallback={<p class="qu-none">No run in progress. Free slots claim the next queued run.</p>}>
-          <ul class="qu-list">
+      <Table dense class="qu-table" aria-label={`Lane ${info().name}`}>
+        <thead>
+          <tr>
+            <Th num>#</Th>
+            <Th class="console-col-key">Target</Th>
+            <Th class="console-cell-title">Title</Th>
+            <Th class="console-narrow">Kind</Th>
+            <Th class="console-wide">Model</Th>
+            <Th num title="How long a running run has taken; when a queued run was received">
+              Time
+            </Th>
+            <Show when={props.canMutate}>
+              <Th>
+                <span class="sr-only">Actions</span>
+              </Th>
+            </Show>
+          </tr>
+        </thead>
+        <tbody>
+          <TableGroup label="Running" count={props.lane.running.length} />
+          <Show
+            when={props.lane.running.length}
+            fallback={
+              <tr>
+                <td class="qu-none" colSpan={columns()}>
+                  No run in progress. Free slots claim the next queued run.
+                </td>
+              </tr>
+            }
+          >
             <Index each={props.lane.running}>
               {(run) => (
-                <li class="qu-row qu-row--running">
-                  <StatusDot tone="live" class="qu-row-lead" label="Running" />
-                  <div class="qu-row-main">
-                    <RunTarget run={run()} />
-                    <div class="qu-row-meta">
-                      <KindBadge kind={run().kind} />
-                      <Show when={run().model}>
-                        <span class="qu-model rb-mono" title={run().model ?? undefined}>
-                          {run().model}
-                        </span>
-                      </Show>
-                    </div>
-                  </div>
-                  <span class="qu-elapsed rb-mono" title={`Started ${fmtTimestamp(run().started_at)} UTC`}>
+                <tr class="console-row-link" onClick={followRow}>
+                  <Td num>
+                    <StatusDot tone="purple" />
+                    <span class="sr-only">Running</span>
+                  </Td>
+                  <Td class="console-col-key">
+                    <RunKey run={run()} />
+                  </Td>
+                  <RunTitleCell run={run()} />
+                  <Td class="console-narrow">
+                    <KindBadge kind={run().kind} />
+                  </Td>
+                  <Td mono class="console-wide console-clip console-quiet" title={run().model ?? undefined}>
+                    {shortModel(run().model)}
+                  </Td>
+                  <Td num class="qu-live" title={`Started ${fmtTimestamp(run().started_at)} UTC`}>
                     {fmtDuration(elapsedSeconds(run().started_at, props.now) ?? run().duration_seconds)}
-                  </span>
+                  </Td>
                   <Show when={props.canMutate}>
-                    <div class="qu-row-actions">
-                      <IconButton
-                        size="sm"
-                        label={`Cancel ${runTarget(run())}`}
-                        disabled={props.actions.pending(run().delivery_id)}
-                        onClick={() => void props.actions.cancel(run())}
-                      >
-                        <Icon name="x" size={14} />
-                      </IconButton>
-                    </div>
+                    <Td class="console-cell-keys">
+                      <IconButton size="sm" icon="x" label={`Cancel ${runTarget(run())}`} disabled={props.actions.pending(run().delivery_id)} onClick={() => void props.actions.cancel(run())} />
+                    </Td>
                   </Show>
-                </li>
+                </tr>
               )}
             </Index>
-          </ul>
-        </Show>
-      </section>
-
-      <section class="qu-section" aria-label={`Queued in ${info().name}`}>
-        <h3 class="qu-section-title">
-          Queued <span class="rb-muted">in claim order</span>
-          <Show when={hidden()}>
-            <span class="qu-cap rb-muted">
-              showing first {LIST_CAP} of {fmtCount(info().queued)}
-            </span>
           </Show>
-        </h3>
-        <Show when={props.lane.queued.length} fallback={<p class="qu-none">Nothing waiting.</p>}>
-          <ol class="qu-list">
+        </tbody>
+        <tbody>
+          <TableGroup label="Queued, in claim order" count={info().queued} />
+          <Show
+            when={props.lane.queued.length}
+            fallback={
+              <tr>
+                <td class="qu-none" colSpan={columns()}>
+                  Nothing waiting.
+                </td>
+              </tr>
+            }
+          >
             <Index each={props.lane.queued}>
               {(run, i) => (
-                <li class="qu-row">
-                  <span class="qu-pos rb-mono" aria-label={`Position ${i + 1}`}>
+                <tr class="console-row-link" onClick={followRow}>
+                  <Td idx aria-label={`Position ${i + 1}`}>
                     {i + 1}
-                  </span>
-                  <div class="qu-row-main">
-                    <RunTarget run={run()} />
-                    <div class="qu-row-meta">
+                  </Td>
+                  <Td class="console-col-key">
+                    <RunKey run={run()} />
+                  </Td>
+                  <RunTitleCell run={run()} />
+                  <Td class="console-narrow">
+                    <span class="qu-kind">
                       <KindBadge kind={run().kind} />
                       <Show when={run().priority > 0}>
-                        <span class="rb-chip" title={`Priority ${run().priority}`}>
-                          promoted
-                        </span>
+                        <Chip title={`Priority ${run().priority}`}>promoted</Chip>
                       </Show>
                       <Show when={run().attempts > 0}>
-                        <span class="rb-chip" title="Previous attempts">
-                          retry {run().attempts}
-                        </span>
+                        <Chip title="Previous attempts">retry {run().attempts}</Chip>
                       </Show>
-                    </div>
-                  </div>
-                  <span class="qu-age rb-mono" title={`Received ${fmtTimestamp(run().received_at)} UTC`}>
+                    </span>
+                  </Td>
+                  <Td class="console-wide console-quiet">—</Td>
+                  <Td num title={`Received ${fmtTimestamp(run().received_at)} UTC`}>
                     {fmtRelative(run().received_at, props.now)}
-                  </span>
+                  </Td>
                   <Show when={props.canMutate}>
-                    <div class="qu-row-actions">
+                    <Td class="console-cell-keys">
                       <IconButton
                         size="sm"
+                        icon="arrow-up"
                         label={i === 0 ? "Already first" : `Promote ${runTarget(run())} to the front`}
                         disabled={i === 0 || props.actions.pending(run().delivery_id)}
                         onClick={() => void props.actions.promote(run())}
-                      >
-                        <Icon name="arrow-up" size={14} />
-                      </IconButton>
+                      />
                       <IconButton
                         size="sm"
+                        icon="x"
                         label={`Drop ${runTarget(run())} from the queue`}
                         disabled={props.actions.pending(run().delivery_id)}
                         onClick={() => void props.actions.cancel(run())}
-                      >
-                        <Icon name="x" size={14} />
-                      </IconButton>
-                    </div>
+                      />
+                    </Td>
                   </Show>
-                </li>
+                </tr>
               )}
             </Index>
-          </ol>
-        </Show>
-      </section>
-    </Card>
-  );
-}
-
-function SweepModal(props: { open: boolean; onClose: () => void; onQueued: () => void }) {
-  const app = useApp();
-  const repos = () => app.config()?.repos ?? [];
-  const [repo, setRepo] = createSignal("");
-  const [started, setStarted] = createSignal("");
-  const options = () => [{ value: "", label: "Choose a repository…" }, ...repos().map((r) => ({ value: r, label: r }))];
-  const close = () => {
-    setRepo("");
-    setStarted("");
-    props.onClose();
-  };
-  return (
-    <Modal
-      open={props.open}
-      onClose={close}
-      eyebrow="Queue"
-      title="Sweep backlog"
-      size="lg"
-      actions={
-        <Button variant="ghost" onClick={close}>
-          Close
-        </Button>
-      }
-    >
-      <div class="qu-sweep">
-        <Field label="Repository" for="qu-sweep-repo" helper="Only repos this instance serves.">
-          <Select
-            id="qu-sweep-repo"
-            data-autofocus
-            options={options()}
-            value={repo()}
-            onChange={(value) => {
-              setRepo(value);
-              setStarted(value);
-            }}
-          />
-        </Field>
-        <Show when={started()} keyed>
-          {(chosen) => (
-            <BacklogSweep
-              repo={chosen}
-              autoPreview
-              onQueued={() => {
-                props.onQueued();
-                close();
-              }}
-            />
-          )}
-        </Show>
-      </div>
-    </Modal>
+          </Show>
+        </tbody>
+      </Table>
+    </Pane>
   );
 }

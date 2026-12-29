@@ -1,9 +1,10 @@
 // Typed fetch layer for /api. Auth is the same-origin HttpOnly session cookie;
 // every non-GET also sends `X-Robomp-Console: 1` (the server's CSRF guard).
 // Every failure becomes an ApiError; unless `silent`, it is also surfaced as a
-// danger toast. 401 sends the app back to the unlock gate (no toast).
+// red toast. 401 sends the app back to the unlock gate (no toast).
 
-import { toast } from "../ui";
+import { toast } from "@stencil-hq/ui";
+import { notify } from "./notify";
 import { reportUnauthenticated } from "./auth";
 import { qs, repoSegment } from "./query";
 import type {
@@ -13,6 +14,7 @@ import type {
   LabelsResponse,
   LogsQuery,
   LogsResponse,
+  NotesResponse,
   OverviewResponse,
   PromoteResponse,
   QueueResponse,
@@ -84,7 +86,7 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
   } catch (cause) {
     if (cause instanceof DOMException && cause.name === "AbortError") throw cause;
     const error = new ApiError(0, "Network error: the roboomp server is unreachable");
-    if (!options.silent) toast("Request failed", { tone: "danger", description: error.detail, id: `err:${path}` });
+    if (!options.silent) notify(`err:${path}`, "Request failed", { tone: "red", description: error.detail });
     throw error;
   }
   if (!response.ok) {
@@ -95,10 +97,9 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
       throw error;
     }
     if (!options.silent) {
-      toast(method === "GET" ? "Could not load data" : "Action failed", {
-        tone: "danger",
+      notify(`err:${method}:${path}`, method === "GET" ? "Could not load data" : "Action failed", {
+        tone: "red",
         description: `${error.status} · ${error.detail}`,
-        id: `err:${method}:${path}`,
       });
     }
     throw error;
@@ -113,7 +114,7 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
 export async function runAction<T>(fn: () => Promise<T>, success?: string | ((result: T) => string)): Promise<T | undefined> {
   try {
     const result = await fn();
-    if (success) toast(typeof success === "string" ? success : success(result), { tone: "success" });
+    if (success) toast(typeof success === "string" ? success : success(result), { tone: "blue" });
     return result;
   } catch (error) {
     if (error instanceof ApiError) return undefined;
@@ -124,6 +125,9 @@ export async function runAction<T>(fn: () => Promise<T>, success?: string | ((re
 type GetOpts = Pick<RequestOptions, "signal" | "silent">;
 
 const post = <T>(path: string, body?: unknown, o?: GetOpts) => request<T>(path, { method: "POST", body: body ?? {}, ...o });
+
+/** Most notes `api.notes` returns (the server's own cap). */
+export const NOTES_LIMIT = 500;
 
 /** One typed function per contract endpoint. */
 export const api = {
@@ -151,6 +155,8 @@ export const api = {
   repo: (repo: string, o?: GetOpts) => request<RepoDetailResponse>(`/api/repos/${repoSegment(repo)}`, o),
   repoItems: (repo: string, q: RepoItemsQuery, o?: GetOpts) => request<RepoItemsResponse>(`/api/repos/${repoSegment(repo)}/items${qs(q)}`, o),
   releases: (repo: string, o?: GetOpts) => request<ReleasesResponse>(`/api/repos/${repoSegment(repo)}/releases`, o),
+  /** Every note of a repo, retired ones included, most reinforced first. */
+  notes: (repo: string, o?: GetOpts) => request<NotesResponse>(`/api/notes${qs({ repo, status: "all", limit: NOTES_LIMIT })}`, o),
   /** Can take tens of seconds on big repos; pass `silent` to render the error inline instead of toasting. */
   backlog: (repo: string, dryRun: boolean, o?: GetOpts) =>
     request<BacklogResponse>(`/api/repos/${repoSegment(repo)}/backlog`, { method: "POST", body: { dry_run: dryRun }, ...o }),

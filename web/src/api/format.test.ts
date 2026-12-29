@@ -10,8 +10,8 @@ import {
   parseIssueRef,
   repoPath,
   runTarget,
-  stateBadgeTone,
-  stateTone,
+  runTone,
+  wholeAxisTop,
 } from "./format";
 
 const NOW = Date.parse("2026-12-20T18:00:00Z");
@@ -62,18 +62,29 @@ describe("run vocabulary", () => {
     expect(kindLabel("future_kind")).toBe("Future kind");
   });
 
-  test("only running is live; skipped is idle", () => {
-    expect(stateTone("running")).toBe("live");
-    expect(stateTone("failed")).toBe("danger");
-    expect(stateTone("skipped")).toBe("idle");
-    expect(stateBadgeTone("skipped")).toBe("neutral");
-    expect(stateBadgeTone("queued")).toBe("accent");
+  test("only running is live; waiting and skipped stay neutral", () => {
+    expect(runTone("running")).toBe("purple");
+    expect(runTone("failed")).toBe("red");
+    expect(runTone("done")).toBe("blue");
+    expect(runTone("skipped")).toBe("neutral");
+    expect(runTone("queued")).toBe("neutral");
   });
 
   test("run target falls back from issue key to repo to short delivery", () => {
     expect(runTarget({ issue_key: "a/b#3", repo: "a/b", delivery_id: "x" })).toBe("a/b#3");
     expect(runTarget({ issue_key: null, repo: "a/b", delivery_id: "x" })).toBe("a/b");
     expect(runTarget({ issue_key: null, repo: null, delivery_id: "0123456789abcdef" })).toBe("01234567");
+  });
+});
+
+describe("wholeAxisTop", () => {
+  test("every one of the four rules is a whole number", () => {
+    expect(wholeAxisTop(5)).toBe(8);
+    expect(wholeAxisTop(0)).toBe(4);
+    expect(wholeAxisTop(4)).toBe(4);
+    expect(wholeAxisTop(50)).toBe(60);
+    expect(wholeAxisTop(130)).toBe(140);
+    expect(wholeAxisTop(1900)).toBe(2000);
   });
 });
 

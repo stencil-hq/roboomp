@@ -1,6 +1,7 @@
 // Pure display helpers shared by every page. All return "—" for missing input
 // so templates stay terse. Times are ISO-8601 UTC strings from the API.
 
+import type { Tone } from "@stencil-hq/ui";
 import type { RunState, RunSummary } from "./types";
 
 export const DASH = "—";
@@ -121,39 +122,36 @@ export function stateLabel(state: RunState | string): string {
   return STATE_LABELS[state as RunState] ?? kindLabel(state);
 }
 
-export type StateDotTone = "live" | "accent" | "success" | "danger" | "idle";
-export type StateBadgeTone = "live" | "accent" | "success" | "danger" | "neutral";
-
-const STATE_DOT: Record<RunState, StateDotTone> = {
-  running: "live",
-  queued: "accent",
-  done: "success",
-  failed: "danger",
-  skipped: "idle",
+const STATE_TONE: Record<RunState, Tone> = {
+  running: "purple",
+  queued: "neutral",
+  done: "blue",
+  failed: "red",
+  skipped: "neutral",
 };
 
-/** StatusDot tone for a run state (purple only while running). */
-export function stateTone(state: RunState | string): StateDotTone {
-  return STATE_DOT[state as RunState] ?? "idle";
-}
-
-/** Badge tone for a run state. */
-export function stateBadgeTone(state: RunState | string): StateBadgeTone {
-  const dot = stateTone(state);
-  return dot === "idle" ? "neutral" : dot;
+/** Tone of a run state: purple while live, blue once done, red on a fault; waiting and skipped stay neutral. */
+export function runTone(state: RunState | string): Tone {
+  return STATE_TONE[state as RunState] ?? "neutral";
 }
 
 export function isActive(state: RunState): boolean {
   return state === "queued" || state === "running";
 }
 
-/** Log level → badge tone. */
-export function levelTone(level: string): "neutral" | "warning" | "danger" | "accent" {
-  const l = level.toUpperCase();
-  if (l === "ERROR" || l === "CRITICAL" || l === "FATAL") return "danger";
-  if (l === "WARNING" || l === "WARN") return "warning";
-  if (l === "DEBUG") return "neutral";
-  return "accent";
+/** A model without its provider prefix (`anthropic/claude-opus-4-5` → `claude-opus-4-5`): the part that tells runs apart. */
+export function shortModel(model: string | null | undefined): string {
+  return model ? model.slice(model.lastIndexOf("/") + 1) : DASH;
+}
+
+/**
+ * Top of a count axis that is ruled in `steps` equal parts: the smallest round
+ * value at or above `peak` whose every rule is a whole number.
+ */
+export function wholeAxisTop(peak: number, steps = 4): number {
+  const step = Math.max(1, Math.ceil(peak / steps));
+  const magnitude = 10 ** Math.floor(Math.log10(step));
+  return Math.ceil((step / magnitude) * 2) / 2 * magnitude * steps;
 }
 
 /** "owner/repo#N", else the repo, else the short delivery id. */
@@ -188,6 +186,11 @@ export function parseIssueRef(input: string): IssueRef | null {
 /** Forge web link for an issue or PR. */
 export function forgeUrl(base: string, repo: string, number: number, isPr = false): string {
   return `${base.replace(/\/+$/, "")}/${repo}/${isPr ? "pull" : "issues"}/${number}`;
+}
+
+/** Forge web link for a commit. */
+export function commitUrl(base: string, repo: string, sha: string): string {
+  return `${base.replace(/\/+$/, "")}/${repo}/commit/${sha}`;
 }
 
 /** In-app route for a repo ("owner/name" → "/repos/owner/name"). */

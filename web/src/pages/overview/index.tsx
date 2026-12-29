@@ -1,7 +1,29 @@
-// Overview: what robomp is doing right now. Stats, running runs with a live
-// one-line trace tail, 24h throughput, lane occupancy, recent failures (with
-// retry) and a per-repo summary. Everything comes from the shared overview poll.
+// Overview: what roboomp is doing right now. A sign with the running count,
+// the day's vitals, the running runs with a live one-line trace tail, recent
+// failures (with retry), lane occupancy, 24h throughput and a per-repo
+// summary. Everything comes from the shared overview poll.
 
+import {
+  Badge,
+  Button,
+  EmptyState,
+  Icon,
+  type IconName,
+  LinkButton,
+  Masthead,
+  Pane,
+  Placard,
+  Progress,
+  Sparkline,
+  StackedAreaChart,
+  Stat,
+  StatGroup,
+  StatusDot,
+  Table,
+  Td,
+  Th,
+  Wall,
+} from "@stencil-hq/ui";
 import { createMemo, createSignal, For, Index, Show } from "solid-js";
 import { api, runAction } from "../../api/client";
 import {
@@ -11,155 +33,138 @@ import {
   fmtHour,
   fmtPercent,
   fmtRelative,
+  fmtTimestamp,
   firstLine,
   repoPath,
   runPath,
+  shortModel,
+  wholeAxisTop,
 } from "../../api/format";
 import { createNow, createPoll } from "../../api/poll";
-import type { LaneInfo, RepoSummary, RunSummary, TraceEntry } from "../../api/types";
-import { KindBadge, PageHeader, RunTarget, useTitle } from "../../app/layout";
+import type { LaneInfo, OverviewResponse, RepoSummary, RunSummary, TraceEntry } from "../../api/types";
+import { followRow, KindBadge, Loading, RunKey, RunTitleCell, tile, Unreachable, useTitle } from "../../app/kit";
 import { useApp } from "../../app/state";
-import {
-  Badge,
-  Button,
-  Card,
-  CardHeader,
-  EmptyState,
-  Hero,
-  Icon,
-  type IconName,
-  Sparkline,
-  StackedBarChart,
-  Stat,
-  StatGroup,
-  StatusDot,
-  Table,
-  Td,
-  Th,
-  Tr,
-} from "../../ui";
 import "./overview.css";
 
 export default function OverviewPage() {
   const app = useApp();
   const now = createNow(1000);
-  const data = () => app.overview.data();
+  const data = app.overview.data;
   useTitle(() => "Overview");
 
-  const capacity = createMemo(() => (data()?.lanes ?? []).reduce((sum, lane) => sum + lane.capacity, 0));
-  const busy = createMemo(() => (data()?.lanes ?? []).reduce((sum, lane) => sum + lane.running, 0));
-  const doneSeries = createMemo(() => (data()?.throughput ?? []).map((b) => b.done));
-  const failedSeries = createMemo(() => (data()?.throughput ?? []).map((b) => b.failed));
-
   return (
-    <>
-      <Hero>
-        <div class="rb-page-hero">
-          <PageHeader
-            crumb="overview"
-            title="Overview"
-            actions={
-              <>
-                <Button href="/queue" icon={<Icon name="queue" size={14} />}>
-                  Open queue
-                </Button>
-                <Show when={app.canMutate()}>
-                  <Button variant="primary" icon={<Icon name="sparkle" size={14} />} onClick={() => app.openTriage()}>
-                    Triage issue
-                  </Button>
-                </Show>
-              </>
-            }
-          >
-            Live view of the dispatcher: what is running, what is waiting and how the last day went.
-          </PageHeader>
-          <StatGroup class="rb-rise rb-stagger-2" aria-label="Dispatcher totals">
-            <Stat
-              label={
-                <>
-                  <StatusDot tone={(data()?.counts.running ?? 0) > 0 ? "live" : "idle"} />
-                  Running
-                </>
-              }
-              value={fmtCount(data()?.counts.running)}
-              unit={capacity() ? `/ ${capacity()}` : undefined}
-              delta={data() ? `${busy()} of ${capacity()} slots busy` : undefined}
-            />
-            <Stat label="Queued" value={fmtCount(data()?.counts.queued)} delta={data() ? queuedDelta(data()!.lanes) : undefined} />
-            <Stat
-              label="Done 24h"
-              value={fmtCount(data()?.counts.done_24h)}
-              delta={data() ? `${fmtCount(data()!.counts.skipped_24h)} skipped` : undefined}
-              trend={
-                <Show when={doneSeries().length}>
-                  <Sparkline data={doneSeries()} label="Done per hour, last 24 hours" />
-                </Show>
-              }
-            />
-            <Stat
-              label="Failed 24h"
-              value={fmtCount(data()?.counts.failed_24h)}
-              delta={data() ? failureRate(data()!.counts.done_24h, data()!.counts.failed_24h) : undefined}
-              trend={
-                <Show when={failedSeries().length}>
-                  <Sparkline data={failedSeries()} tone="danger" label="Failed per hour, last 24 hours" />
-                </Show>
-              }
-            />
-            <Stat
-              label="Lane utilization"
-              value={capacity() ? fmtPercent(busy() / capacity()) : "—"}
-              unit={capacity() ? "%" : undefined}
-              delta={data() ? `${data()!.lanes.length} lane${data()!.lanes.length === 1 ? "" : "s"}` : undefined}
-            />
-          </StatGroup>
-        </div>
-      </Hero>
-
-      <div class="rb-page">
-        <div class="rb-grid-main">
-          <RunningNow runs={data()?.running ?? []} loaded={data() !== undefined} now={now()} />
-          <div class="rb-stack">
-            <Card flush class="rb-rise rb-stagger-4">
-              <CardHeader title="Throughput" sub="Finished runs per hour, last 24h (UTC)" />
-              <div class="ov-chart">
-              <Show when={data()?.throughput.length} fallback={<div class="ov-chart-empty rb-muted">{data() ? "No finished runs in the last 24h" : "Loading…"}</div>}>
-                <StackedBarChart
-                  label="Done and failed runs per hour over the last 24 hours"
-                  legend
-                  height={150}
-                  labelEvery={6}
-                  series={[
-                    { name: "Done", tone: "cyan" },
-                    { name: "Failed", tone: "danger" },
-                  ]}
-                  data={(data()?.throughput ?? []).map((b) => ({ label: fmtHour(b.hour), values: [b.done, b.failed] }))}
-                  tip={(d) => `${d.label} UTC\ndone   ${d.values[0]}\nfailed ${d.values[1]}`}
-                />
-              </Show>
-              </div>
-            </Card>
-            <LanesCard lanes={data()?.lanes ?? []} loaded={data() !== undefined} />
-          </div>
-        </div>
-
+    <Wall>
+      <Masthead
+        cols={5}
+        rows={4}
+        eyebrow="Dispatcher"
+        title="Overview"
+        lede="What the dispatcher is running, what is waiting, and how the last day went."
+        actions={
+          <>
+            <Show when={app.canMutate()}>
+              <Button variant="primary" icon="sparkle" onClick={() => app.openTriage()}>
+                Triage issue
+              </Button>
+            </Show>
+            <LinkButton href="/queue" icon="layers">
+              Open queue
+            </LinkButton>
+          </>
+        }
+      />
+      <RunningSign data={data()} />
+      <Vitals data={data()} />
+      <Show
+        when={data() || !app.overview.error()}
+        fallback={
+          <Pane code="ERR" title="Dispatcher">
+            <Unreachable what="the overview" detail={app.overview.error()?.detail} onRetry={() => void app.overview.refresh()} />
+          </Pane>
+        }
+      >
+        <RunningNow runs={data()?.running ?? []} loaded={data() !== undefined} now={now()} />
         <RecentFailures runs={data()?.recent_failures ?? []} loaded={data() !== undefined} now={now()} />
-
-        <ReposCard repos={data()?.repos ?? []} loaded={data() !== undefined} now={now()} />
-      </div>
-    </>
+        <Lanes lanes={data()?.lanes ?? []} loaded={data() !== undefined} />
+        <Throughput data={data()} />
+        <Repositories repos={data()?.repos ?? []} loaded={data() !== undefined} now={now()} />
+      </Show>
+    </Wall>
   );
 }
 
-function queuedDelta(lanes: LaneInfo[]): string {
-  const busy = lanes.filter((lane) => lane.queued > 0);
-  if (busy.length === 0) return "nothing waiting";
-  return busy.map((lane) => `${lane.name} ${lane.queued}`).join(" · ");
+// ─── The sign: how many runs are live, and how full the lanes are ───
+
+function RunningSign(props: { data: OverviewResponse | undefined }) {
+  const capacity = () => (props.data?.lanes ?? []).reduce((sum, lane) => sum + lane.capacity, 0);
+  const busy = () => (props.data?.lanes ?? []).reduce((sum, lane) => sum + lane.running, 0);
+  const running = () => props.data?.counts.running ?? 0;
+  // Triage and PR reviews run in light slots, which take no lane capacity.
+  const light = () => Math.max(0, running() - busy());
+  return (
+    <div style={tile({ cols: 3, rows: 4 })}>
+      <Placard
+        label="Running"
+        numeral={props.data ? String(running()).padStart(2, "0") : "--"}
+        index={capacity() ? { at: busy(), of: capacity() } : undefined}
+        foot={
+          <span class="stencil">
+            {!props.data
+              ? "Reading the dispatcher"
+              : capacity()
+                ? `Lane slots busy${light() ? ` · ${light()} light` : ""}`
+                : "No lanes configured"}
+          </span>
+        }
+      />
+    </div>
+  );
 }
 
-function failureRate(done: number, failed: number): string {
-  const total = done + failed;
-  return total ? `${fmtPercent(failed / total)}% of finished` : "no finished runs";
+// ─── Vitals: what waits, and how the last 24 hours went ───
+
+function Vitals(props: { data: OverviewResponse | undefined }) {
+  const counts = () => props.data?.counts;
+  const waiting = () => {
+    const lanes = (props.data?.lanes ?? []).filter((lane) => lane.queued > 0);
+    return lanes.length ? lanes.map((lane) => `${lane.name} ${lane.queued}`).join(" · ") : "nothing waiting";
+  };
+  const finished = () => (counts()?.done_24h ?? 0) + (counts()?.failed_24h ?? 0);
+  const deliveries = () => finished() + (counts()?.skipped_24h ?? 0);
+  const done = createMemo(() => (props.data?.throughput ?? []).map((bucket) => bucket.done));
+  const failed = createMemo(() => (props.data?.throughput ?? []).map((bucket) => bucket.failed));
+  return (
+    <Pane class="ov-vitals" cols={8} rows={4} bleed>
+      <StatGroup aria-label="Dispatcher totals">
+        <Stat label="Queued" value={fmtCount(counts()?.queued)} detail={props.data ? waiting() : undefined} />
+        <Stat
+          label="Skipped · 24h"
+          value={fmtCount(counts()?.skipped_24h)}
+          detail={props.data ? (deliveries() ? `${fmtPercent((counts()?.skipped_24h ?? 0) / deliveries())}% of ${fmtCount(deliveries())} deliveries` : "no deliveries") : undefined}
+        />
+        <Stat
+          label="Done · 24h"
+          value={fmtCount(counts()?.done_24h)}
+          trend={
+            <Show when={done().length}>
+              <Sparkline data={done()} label="Done per hour, last 24 hours" />
+            </Show>
+          }
+        />
+        <Stat
+          label="Failed · 24h"
+          value={fmtCount(counts()?.failed_24h)}
+          delta={finished() ? `${fmtPercent((counts()?.failed_24h ?? 0) / finished())}% of finished` : undefined}
+          tone={counts()?.failed_24h ? "red" : "neutral"}
+          trend={
+            <Show when={failed().length}>
+              <Sparkline data={failed()} tone="red" label="Failed per hour, last 24 hours" />
+            </Show>
+          }
+        />
+      </StatGroup>
+    </Pane>
+  );
 }
 
 // ─── Running now ───
@@ -170,42 +175,56 @@ function RunningNow(props: { runs: RunSummary[]; loaded: boolean; now: number })
   const ids = () => props.runs.map((run) => run.delivery_id);
   const byId = createMemo(() => new Map(props.runs.map((run) => [run.delivery_id, run])));
   return (
-    <Card flush class="rb-rise rb-stagger-3">
-      <CardHeader
-        title={
-          <>
-            Running now
-            <Show when={props.runs.length}>
-              <Badge tone="live">{props.runs.length} live</Badge>
-            </Show>
-          </>
-        }
-        actions={
-          <Button href="/runs?state=running" variant="ghost" size="sm">
+    <Pane
+      code="RUN-01"
+      title="Running now"
+      bleed
+      tools={
+        <>
+          <Show when={props.runs.length}>
+            <Badge tone="purple" dot>
+              {props.runs.length} live
+            </Badge>
+          </Show>
+          <LinkButton href="/runs?state=running" variant="ghost" size="sm" trailingIcon="arrow-right">
             All runs
-          </Button>
-        }
-      />
+          </LinkButton>
+        </>
+      }
+    >
       <Show
         when={props.runs.length}
         fallback={
-          <EmptyState compact icon="cpu" title={props.loaded ? "All lanes idle" : "Loading…"}>
-            <Show when={props.loaded}>New webhooks are claimed within a second of arriving.</Show>
-          </EmptyState>
+          <Show when={props.loaded} fallback={<Loading />}>
+            <EmptyState icon="cpu" title="All lanes idle">
+              New webhooks are claimed within a second of arriving.
+            </EmptyState>
+          </Show>
         }
       >
-        <ul class="ov-running" aria-label="Running runs">
-          <For each={ids()}>{(id, i) => <RunningItem run={byId().get(id)!} now={props.now} index={i()} />}</For>
-        </ul>
+        <Table class="ov-runs" aria-label="Running runs">
+          <thead>
+            <tr>
+              <Th class="console-col-key">Target</Th>
+              <Th>Title · last trace entry</Th>
+              <Th class="console-narrow">Kind</Th>
+              <Th class="console-wide">Model</Th>
+              <Th num>Elapsed</Th>
+            </tr>
+          </thead>
+          <tbody>
+            <For each={ids()}>{(id) => <RunningRow run={byId().get(id)!} now={props.now} />}</For>
+          </tbody>
+        </Table>
       </Show>
-    </Card>
+    </Pane>
   );
 }
 
 const TAIL_ICON: Record<TraceEntry["kind"], IconName> = {
   prompt: "message",
   assistant: "sparkle",
-  thinking: "brain",
+  thinking: "more",
   tool_call: "wrench",
   tool_result: "check",
   model_change: "cpu",
@@ -216,7 +235,7 @@ const TAIL_ICON: Record<TraceEntry["kind"], IconName> = {
 function tailText(entry: TraceEntry): string {
   if (entry.kind === "tool_call" && entry.tool) {
     const args = typeof entry.tool.args === "object" && entry.tool.args !== null ? JSON.stringify(entry.tool.args) : String(entry.tool.args ?? "");
-    return `${entry.tool.name} ${firstLine(args, 120)}`;
+    return `${entry.tool.name} ${firstLine(args, 160)}`;
   }
   if (entry.kind === "model_change") return `model → ${entry.model ?? "?"}`;
   const text = firstLine(entry.text, 200);
@@ -225,7 +244,7 @@ function tailText(entry: TraceEntry): string {
   return text || entry.kind;
 }
 
-function RunningItem(props: { run: RunSummary; now: number; index: number }) {
+function RunningRow(props: { run: RunSummary; now: number }) {
   // One-line live tail: last entry first (tail=1), then only newer entries.
   let cursor: string | null = null;
   const [last, setLast] = createSignal<TraceEntry | null>(null);
@@ -240,74 +259,40 @@ function RunningItem(props: { run: RunSummary; now: number; index: number }) {
     3000,
     { background: true, name: "Trace tail" },
   );
-  const elapsed = () => elapsedSeconds(props.run.started_at, props.now) ?? props.run.duration_seconds;
+  const faulted = () => last()?.kind === "error" || last()?.result?.is_error === true;
   return (
-    <li class="ov-run rb-rise" style={{ "--i": props.index + 4 }}>
-      <StatusDot tone="live" class="ov-run-dot" />
-      <div class="ov-run-main">
-        <div class="ov-run-head">
-          <RunTarget run={props.run} />
-        </div>
-        <a class="ov-run-tail" href={runPath(props.run.delivery_id)} aria-label={`Open live trace of ${props.run.issue_key ?? props.run.delivery_id}`}>
-          <Show when={last()} fallback={<span class="rb-muted">waiting for the first trace entry…</span>}>
+    <tr class="console-row-link" onClick={followRow}>
+      <Td class="ov-key console-col-key">
+        <StatusDot tone="purple" />
+        <RunKey run={props.run} />
+      </Td>
+      <RunTitleCell run={props.run}>
+        <a
+          class="ov-tail mono"
+          classList={{ "is-fault": faulted() }}
+          href={runPath(props.run.delivery_id)}
+          aria-label={`Open live trace of ${props.run.issue_key ?? props.run.delivery_id}`}
+        >
+          <Show when={last()} fallback="waiting for the first trace entry…">
             {(entry) => (
               <>
-                <Icon name={entry().result?.is_error ? "alert" : TAIL_ICON[entry().kind]} size={12} />
-                <span class="rb-truncate" classList={{ "ov-run-tail--error": entry().kind === "error" || entry().result?.is_error === true }}>
-                  {tailText(entry())}
-                </span>
+                <Icon name={entry().result?.is_error ? "alert" : TAIL_ICON[entry().kind]} size={12} aria-hidden="true" />
+                <span>{tailText(entry())}</span>
               </>
             )}
           </Show>
         </a>
-      </div>
-      <div class="ov-run-meta">
+      </RunTitleCell>
+      <Td class="console-narrow">
         <KindBadge kind={props.run.kind} />
-        <Show when={props.run.model}>
-          <span class="ov-run-model rb-mono" title={props.run.model ?? undefined}>
-            {props.run.model}
-          </span>
-        </Show>
-        <span class="ov-run-elapsed rb-mono" title="Elapsed">
-          {fmtDuration(elapsed())}
-        </span>
-      </div>
-    </li>
-  );
-}
-
-// ─── Lanes ───
-
-function LanesCard(props: { lanes: LaneInfo[]; loaded: boolean }) {
-  return (
-    <Card flush class="rb-rise rb-stagger-5">
-      <CardHeader title="Lanes" sub="One lane per manifest; capacity = max concurrency" />
-      <Show when={props.lanes.length} fallback={<EmptyState compact title={props.loaded ? "No lanes configured" : "Loading…"} />}>
-        <ul class="ov-lanes">
-          <For each={props.lanes}>
-            {(lane) => (
-              <li class="ov-lane">
-                <div class="ov-lane-head">
-                  <span class="rb-mono ov-lane-name">{lane.name}</span>
-                  <span class="rb-muted rb-mono">
-                    {lane.running}/{lane.capacity} running · {lane.queued} queued
-                  </span>
-                </div>
-                <div class="ov-slots" role="img" aria-label={`${lane.running} of ${lane.capacity} slots busy`}>
-                  <Index each={Array.from({ length: lane.capacity })}>
-                    {(_, i) => <i class="ov-slot" classList={{ "ov-slot--busy": i < lane.running }} />}
-                  </Index>
-                  <Show when={lane.running > lane.capacity}>
-                    <span class="rb-muted rb-mono">+{lane.running - lane.capacity}</span>
-                  </Show>
-                </div>
-                <div class="ov-lane-repos rb-muted">{lane.repos.join(", ") || "no repos"}</div>
-              </li>
-            )}
-          </For>
-        </ul>
-      </Show>
-    </Card>
+      </Td>
+      <Td mono class="console-wide console-clip console-quiet" title={props.run.model ?? undefined}>
+        {shortModel(props.run.model)}
+      </Td>
+      <Td num title={`Started ${fmtTimestamp(props.run.started_at)} UTC`}>
+        {fmtDuration(elapsedSeconds(props.run.started_at, props.now) ?? props.run.duration_seconds)}
+      </Td>
+    </tr>
   );
 }
 
@@ -323,93 +308,213 @@ function RecentFailures(props: { runs: RunSummary[]; loaded: boolean; now: numbe
     if (result) void app.overview.refresh();
   };
   return (
-    <Card flush class="rb-rise rb-stagger-6">
-      <CardHeader
-        title="Recent failures"
-        sub="Failed in the last 24h on issues that are still open"
-        actions={
-          <Button href="/runs?state=failed" variant="ghost" size="sm">
+    <Pane
+      code="ERR-01"
+      title="Recent failures"
+      bleed
+      tools={
+        <>
+          <Show when={props.runs.length}>
+            <Badge tone="red" dot>
+              {props.runs.length} open
+            </Badge>
+          </Show>
+          <LinkButton href="/runs?state=failed" variant="ghost" size="sm" trailingIcon="arrow-right">
             All failures
-          </Button>
-        }
-      />
+          </LinkButton>
+        </>
+      }
+      foot="Failed in the last 24h on issues that are still open"
+    >
       <Show
         when={props.runs.length}
         fallback={
-          <EmptyState compact icon="check-circle" title={props.loaded ? "No recent failures" : "Loading…"}>
-            <Show when={props.loaded}>Nothing failed in the last 24 hours.</Show>
-          </EmptyState>
+          <Show when={props.loaded} fallback={<Loading />}>
+            <EmptyState icon="check-circle" title="No recent failures">
+              Nothing failed in the last 24 hours.
+            </EmptyState>
+          </Show>
         }
       >
-        <Table>
+        <Table class="ov-runs" aria-label="Recent failures">
           <thead>
             <tr>
-              <Th>Target</Th>
-              <Th>Kind</Th>
-              <Th>Error</Th>
-              <Th num>Attempts</Th>
-              <Th num>Failed</Th>
-              <Th>
-                <span class="rb-sr-only">Actions</span>
+              <Th class="console-col-key">Target</Th>
+              <Th>Title · error</Th>
+              <Th class="console-narrow">Kind</Th>
+              <Th num class="console-narrow">
+                Tries
               </Th>
+              <Th num>Failed</Th>
+              <Show when={app.canMutate()}>
+                <Th>
+                  <span class="sr-only">Actions</span>
+                </Th>
+              </Show>
             </tr>
           </thead>
           <tbody>
             <Index each={props.runs}>
               {(run) => (
-                <Tr linked>
-                  <Td class="ov-cell-target">
-                    <RunTarget run={run()} />
+                <tr class="console-row-link" onClick={followRow}>
+                  <Td class="ov-key console-col-key">
+                    <StatusDot tone="red" />
+                    <RunKey run={run()} />
                   </Td>
-                  <Td>
+                  <RunTitleCell run={run()}>
+                    <span class="console-fault" title={run().error_summary ?? undefined}>
+                      {run().error_summary ?? "no error recorded"}
+                    </span>
+                  </RunTitleCell>
+                  <Td class="console-narrow">
                     <KindBadge kind={run().kind} />
                   </Td>
-                  <Td class="ov-cell-error">
-                    <span class="ov-error rb-mono" title={run().error_summary ?? undefined}>
-                      {run().error_summary ?? "—"}
-                    </span>
+                  <Td num class="console-narrow">
+                    {run().attempts}
                   </Td>
-                  <Td num>{run().attempts}</Td>
-                  <Td num>{fmtRelative(run().finished_at ?? run().received_at, props.now)}</Td>
-                  <Td class="rb-num">
-                    <Show when={app.canMutate()}>
-                      <Button size="sm" busy={retrying() === run().delivery_id} icon={<Icon name="refresh" size={14} />} onClick={() => void retry(run())}>
+                  <Td num title={`${fmtTimestamp(run().finished_at ?? run().received_at)} UTC`}>
+                    {fmtRelative(run().finished_at ?? run().received_at, props.now)}
+                  </Td>
+                  <Show when={app.canMutate()}>
+                    <Td class="console-cell-keys">
+                      <Button size="sm" icon="refresh" busy={retrying() === run().delivery_id} onClick={() => void retry(run())}>
                         Retry
                       </Button>
-                    </Show>
-                  </Td>
-                </Tr>
+                    </Td>
+                  </Show>
+                </tr>
               )}
             </Index>
           </tbody>
         </Table>
       </Show>
-    </Card>
+    </Pane>
+  );
+}
+
+// ─── Lanes ───
+
+function Lanes(props: { lanes: LaneInfo[]; loaded: boolean }) {
+  return (
+    <Pane
+      code="LNE-01"
+      title="Lanes"
+      cols={6}
+      bleed
+      tools={
+        <LinkButton href="/queue" variant="ghost" size="sm" trailingIcon="arrow-right">
+          Queue
+        </LinkButton>
+      }
+      foot="One lane per manifest · capacity = max concurrency"
+    >
+      <Show
+        when={props.lanes.length}
+        fallback={
+          <Show when={props.loaded} fallback={<Loading lines={3} />}>
+            <EmptyState title="No lanes configured" />
+          </Show>
+        }
+      >
+        <ul class="ov-lanes">
+          <For each={props.lanes}>
+            {(lane) => (
+              <li class="ov-lane">
+                <div class="ov-lane-head">
+                  <span class="ov-lane-name mono">{lane.name}</span>
+                  <span class="ov-lane-count mono">
+                    <b>{lane.running}</b>/{lane.capacity} running
+                  </span>
+                  <Badge tone={lane.queued ? "blue" : "neutral"} mono>
+                    {lane.queued} queued
+                  </Badge>
+                </div>
+                <Progress
+                  value={lane.running}
+                  max={lane.capacity}
+                  ticks={lane.capacity}
+                  tone="purple"
+                  label={`Lane ${lane.name}: ${lane.running} of ${lane.capacity} slots busy`}
+                />
+                <div class="ov-lane-repos">{lane.repos.join(", ") || "no repos"}</div>
+              </li>
+            )}
+          </For>
+        </ul>
+      </Show>
+    </Pane>
+  );
+}
+
+// ─── Throughput ───
+
+function Throughput(props: { data: OverviewResponse | undefined }) {
+  const buckets = () => props.data?.throughput ?? [];
+  const total = (key: "done" | "failed") => buckets().reduce((sum, bucket) => sum + bucket[key], 0);
+  // Runs come whole: the axis top is chosen so that every rule is a whole count.
+  const top = () => wholeAxisTop(Math.max(0, ...buckets().map((bucket) => bucket.done + bucket.failed)));
+  return (
+    <Pane
+      code="THR-01"
+      title="Throughput"
+      cols={10}
+      tools={<span class="stencil">Finished per hour · 24h · UTC</span>}
+      foot={props.data ? `${fmtCount(total("done"))} done · ${fmtCount(total("failed"))} failed` : undefined}
+    >
+      <Show
+        when={buckets().length}
+        fallback={
+          <Show when={props.data} fallback={<Loading lines={5} />}>
+            <EmptyState icon="chart" title="No finished runs in the last 24h" />
+          </Show>
+        }
+      >
+        <StackedAreaChart
+          label="Done and failed runs per hour over the last 24 hours"
+          height={200}
+          legend
+          yMax={top()}
+          series={[
+            { name: "Done", tone: "blue", data: buckets().map((bucket) => bucket.done) },
+            { name: "Failed", tone: "red", data: buckets().map((bucket) => bucket.failed) },
+          ]}
+          xLabels={buckets().map((bucket) => fmtHour(bucket.hour))}
+        />
+      </Show>
+    </Pane>
   );
 }
 
 // ─── Repositories ───
 
-function ReposCard(props: { repos: RepoSummary[]; loaded: boolean; now: number }) {
+function Repositories(props: { repos: RepoSummary[]; loaded: boolean; now: number }) {
   return (
-    <Card flush class="rb-rise rb-stagger-7">
-      <CardHeader
-        title="Repositories"
-        actions={
-          <Button href="/repos" variant="ghost" size="sm">
-            Details
-          </Button>
+    <Pane
+      code="REP-01"
+      title="Repositories"
+      bleed
+      tools={
+        <LinkButton href="/repos" variant="ghost" size="sm" trailingIcon="arrow-right">
+          Details
+        </LinkButton>
+      }
+    >
+      <Show
+        when={props.repos.length}
+        fallback={
+          <Show when={props.loaded} fallback={<Loading lines={3} />}>
+            <EmptyState icon="branch" title="No repositories served" />
+          </Show>
         }
-      />
-      <Show when={props.repos.length} fallback={<EmptyState compact icon="repo" title={props.loaded ? "No repositories served" : "Loading…"} />}>
-        <Table>
+      >
+        <Table aria-label="Repositories">
           <thead>
             <tr>
               <Th>Repository</Th>
               <Th>Lane</Th>
               <Th num>Open issues</Th>
               <Th num>Open PRs</Th>
-              <Th num>Handled</Th>
+              <Th>Handled</Th>
               <Th num>Running</Th>
               <Th num>Queued</Th>
               <Th num>Done 24h</Th>
@@ -421,53 +526,49 @@ function ReposCard(props: { repos: RepoSummary[]; loaded: boolean; now: number }
           <tbody>
             <Index each={props.repos}>
               {(repo) => (
-                <Tr linked>
-                  <Td primary>
-                    <a class="rb-mono" href={repoPath(repo().repo)}>
+                <tr class="console-row-link" onClick={followRow}>
+                  <Td primary mono>
+                    <a class="console-ref" href={repoPath(repo().repo)}>
                       {repo().repo}
                     </a>
                   </Td>
                   <Td mono>{repo().lane ?? "—"}</Td>
                   <Td num>{fmtCount(repo().open_issues)}</Td>
                   <Td num>{fmtCount(repo().open_prs)}</Td>
-                  <Td num>
-                    <span class="ov-handled">
-                      {fmtCount(repo().handled)}
-                      <i class="rb-bar-cell" style={{ "--rb-bar": share(repo().handled, repo().open_issues + repo().open_prs) }} />
-                    </span>
+                  <Td class="ov-handled">
+                    <Progress
+                      value={repo().handled}
+                      max={Math.max(1, repo().open_issues + repo().open_prs)}
+                      label={`${repo().handled} of ${repo().open_issues + repo().open_prs} open items handled`}
+                    />
+                    <span class="mono">{fmtCount(repo().handled)}</span>
                   </Td>
-                  <Td num>
-                    <span classList={{ "ov-live-num": repo().running > 0 }}>{repo().running}</span>
+                  <Td num class={repo().running > 0 ? "ov-num-live" : undefined}>
+                    {repo().running}
                   </Td>
                   <Td num>{repo().queued}</Td>
                   <Td num>{fmtCount(repo().done_24h)}</Td>
-                  <Td num>
-                    <span classList={{ "ov-fail-num": repo().failed_24h > 0 }}>{fmtCount(repo().failed_24h)}</span>
+                  <Td num class={repo().failed_24h > 0 ? "ov-num-fault" : undefined}>
+                    {fmtCount(repo().failed_24h)}
                   </Td>
                   <Td num>{fmtRelative(repo().last_activity_at, props.now)}</Td>
                   <Td>
-                    <span class="rb-row">
+                    <span class="ov-features">
                       <Show when={repo().pr_review_enabled}>
                         <Badge>PR review</Badge>
                       </Show>
                       <Show when={repo().release_enabled}>
                         <Badge>Releases</Badge>
                       </Show>
-                      <Show when={!repo().pr_review_enabled && !repo().release_enabled}>
-                        <span class="rb-muted">—</span>
-                      </Show>
+                      <Show when={!repo().pr_review_enabled && !repo().release_enabled}>—</Show>
                     </span>
                   </Td>
-                </Tr>
+                </tr>
               )}
             </Index>
           </tbody>
         </Table>
       </Show>
-    </Card>
+    </Pane>
   );
-}
-
-function share(part: number, total: number): number {
-  return total > 0 ? Math.min(1, part / total) : 0;
 }
