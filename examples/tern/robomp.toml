@@ -246,6 +246,12 @@ auto_pr_types = ["bug", "documentation", "enhancement", "proposal"]
 [repos."stencil-hq/tern".prompts]
 from_default_branch = true
 
+# Learns from regressions: every merged fix is blamed back to the change that
+# broke it, and lessons worth keeping become notes later runs see.
+[repos."stencil-hq/tern".notes]
+enabled = true
+retro_enabled = true
+
 # Release notes are cut as `docs(tern): cut the <version> release notes` and
 # tagged `v<version>`. Off by default: enable once the bot may push to `main`
 # and create tags. The sentinel can only fix what reproduces in this Linux
