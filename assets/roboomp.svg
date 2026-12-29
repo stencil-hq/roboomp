@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<title>roboomp</title>
+<rect width="64" height="64" rx="5" fill="#060607"/>
+<g transform="translate(10 9) scale(.6875)" fill="#eef1f3"><path fill-rule="evenodd" d="M30 12h4v8h22v40H8V20h22zM16 28v8h4v12h8V36h8v18h8V36h4v-8z"/><path d="M0 32h4v14H0zM60 32h4v14h-4z"/><g fill="#44cfff"><circle cx="32" cy="8" r="6"/></g></g>
+</svg>

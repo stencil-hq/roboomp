@@ -1,4 +1,8 @@
-# roboomp
+<p align="center">
+  <img src="assets/roboomp.svg" width="120" alt="roboomp logo: a robot head with omp's π for a mouth">
+</p>
+
+<h1 align="center">roboomp</h1>
 
 Self-hosted GitHub / Forgejo bot that triages issues, fixes bugs, reviews pull requests and babysits releases by driving [`omp --mode rpc`](https://github.com/can1357/oh-my-pi) as a subprocess.
 
