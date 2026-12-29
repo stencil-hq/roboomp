@@ -15,6 +15,7 @@ const QueuePage = lazy(() => import("../pages/queue"));
 const RunsPage = lazy(() => import("../pages/runs"));
 const RunPage = lazy(() => import("../pages/run"));
 const LogsPage = lazy(() => import("../pages/logs"));
+const NotesPage = lazy(() => import("../pages/notes"));
 const ReposPage = lazy(() => import("../pages/repos"));
 const RepoPage = lazy(() => import("../pages/repo"));
 const SetupPage = lazy(() => import("../pages/setup"));
@@ -69,6 +70,7 @@ export function App() {
       <Route path="/queue" component={QueuePage} />
       <Route path="/runs" component={RunsPage} />
       <Route path="/runs/:delivery" component={RunPage} />
+      <Route path="/notes" component={NotesPage} />
       <Route path="/logs" component={LogsPage} />
       <Route path="/repos" component={ReposPage} />
       <Route path="/repos/:owner/:name" component={RepoPage} />

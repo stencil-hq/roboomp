@@ -1,0 +1,135 @@
+/* Notes list (shared by the Notes page and the repo Notes tab). */
+
+.nt-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.nt-note {
+  border-bottom: 1px solid var(--line);
+}
+
+.nt-note:last-child {
+  border-bottom: 0;
+}
+
+.nt-head {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  width: 100%;
+  min-height: 2.5rem;
+  padding: 0.375rem 0.875rem;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font-size: var(--t-ui);
+  text-align: left;
+}
+
+.nt-head:hover,
+.nt-note.is-open > .nt-head {
+  background: var(--raised);
+}
+
+.nt-head:focus-visible {
+  outline-offset: -2px;
+}
+
+.nt-id {
+  flex: none;
+  min-width: 2.25rem;
+  color: var(--ink-3);
+  font: 400 var(--t-sm) / 1 var(--font-mono);
+}
+
+.nt-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nt-note.is-open .nt-title {
+  white-space: normal;
+}
+
+.nt-meta {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 0.75rem;
+  color: var(--ink-3);
+  font: 400 var(--t-xs) / 1 var(--font-mono);
+  white-space: nowrap;
+}
+
+.nt-body {
+  display: grid;
+  gap: 0.75rem;
+  padding: 0.5rem 0.875rem 1rem 2.375rem;
+  background: var(--well);
+}
+
+.nt-text {
+  max-width: 80ch;
+  margin: 0;
+  color: var(--ink);
+  font-size: var(--t-ui);
+  line-height: 1.5rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.nt-links {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.375rem 0.5rem;
+}
+
+.nt-tokens {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.375rem;
+  min-width: 0;
+  margin-block: -0.125rem;
+}
+
+.nt-tokens .chip {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 899px) {
+  .nt-meta > span:not(.badge) {
+    display: none;
+  }
+
+  .nt-body {
+    padding-left: 0.875rem;
+  }
+}
+
+/* On a phone the title takes two lines, and the plates go under it. */
+@media (max-width: 639px) {
+  .nt-head {
+    flex-wrap: wrap;
+  }
+
+  .nt-title {
+    flex-basis: 60%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .nt-meta {
+    flex-basis: 100%;
+    padding-left: 1.5rem;
+  }
+}

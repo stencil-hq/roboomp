@@ -95,6 +95,8 @@ export interface OverviewCounts {
   done_24h: number;
   failed_24h: number;
   skipped_24h: number;
+  /** Active institutional-memory notes. */
+  notes: number;
 }
 
 export interface ThroughputBucket {

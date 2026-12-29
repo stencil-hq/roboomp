@@ -155,8 +155,8 @@ export const api = {
   repo: (repo: string, o?: GetOpts) => request<RepoDetailResponse>(`/api/repos/${repoSegment(repo)}`, o),
   repoItems: (repo: string, q: RepoItemsQuery, o?: GetOpts) => request<RepoItemsResponse>(`/api/repos/${repoSegment(repo)}/items${qs(q)}`, o),
   releases: (repo: string, o?: GetOpts) => request<ReleasesResponse>(`/api/repos/${repoSegment(repo)}/releases`, o),
-  /** Every note of a repo, retired ones included, most reinforced first. */
-  notes: (repo: string, o?: GetOpts) => request<NotesResponse>(`/api/notes${qs({ repo, status: "all", limit: NOTES_LIMIT })}`, o),
+  /** Every note of a repo (or of all repos), retired ones included, most reinforced first. */
+  notes: (repo: string | undefined, o?: GetOpts) => request<NotesResponse>(`/api/notes${qs({ repo, status: "all", limit: NOTES_LIMIT })}`, o),
   /** Can take tens of seconds on big repos; pass `silent` to render the error inline instead of toasting. */
   backlog: (repo: string, dryRun: boolean, o?: GetOpts) =>
     request<BacklogResponse>(`/api/repos/${repoSegment(repo)}/backlog`, { method: "POST", body: { dry_run: dryRun }, ...o }),

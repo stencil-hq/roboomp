@@ -87,10 +87,19 @@ def test_overview_counts_runs_failures_and_throughput(settings: Settings) -> Non
         db.upsert_issue_index(index_entry(1))
         db.upsert_issue_index(index_entry(7, is_pr=True))
         db.upsert_issue_index(index_entry(8, state="closed"))
+        db.create_repo_note(repo=REPO, kind="pitfall", title="kept", body="b")
+        db.create_repo_note(repo=REPO, kind="pitfall", title="retired", body="b", status="stale")
         body = client.get("/api/overview").json()
     close_database()
 
-    assert body["counts"] == {"queued": 1, "running": 1, "done_24h": 1, "failed_24h": 2, "skipped_24h": 1}
+    assert body["counts"] == {
+        "queued": 1,
+        "running": 1,
+        "done_24h": 1,
+        "failed_24h": 2,
+        "skipped_24h": 1,
+        "notes": 1,
+    }
     (running,) = body["running"]
     assert running["delivery_id"] == "d-running"
     assert running["title"] == "in flight"
@@ -251,7 +260,7 @@ def test_repo_endpoints_summarize_and_list_items(settings: Settings) -> None:
 
 
 @pytest.mark.parametrize(
-    "path", ["/", "/queue", "/runs", "/runs/abc-123", "/logs", "/repos", f"/repos/{REPO}", "/setup"]
+    "path", ["/", "/queue", "/runs", "/runs/abc-123", "/notes", "/logs", "/repos", f"/repos/{REPO}", "/setup"]
 )
 def test_spa_fallback_serves_the_console_for_client_routes(settings: Settings, path: str) -> None:
     app = make_app(settings)

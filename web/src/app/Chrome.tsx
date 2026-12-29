@@ -124,7 +124,11 @@ export function Sidebar() {
   const repos = () => app.config()?.repos ?? app.overview.data()?.repos.map((r) => r.repo) ?? [];
   const lanes = () => app.overview.data()?.lanes ?? app.config()?.lanes ?? [];
   // A count is shown only when there is something to count: an idle sidebar stays quiet.
-  const pageCount = (pagePath: string) => (pagePath === "/queue" ? counts()?.queued : pagePath === "/runs" ? counts()?.running : 0) || undefined;
+  const pageCount = (pagePath: string) => {
+    const now = counts();
+    const byPage: Record<string, number | undefined> = { "/queue": now?.queued, "/runs": now?.running, "/notes": now?.notes };
+    return byPage[pagePath] || undefined;
+  };
   const facts = () => {
     const instance = app.config()?.instance;
     const items: { label: string; value: string; mono: boolean }[] = [];

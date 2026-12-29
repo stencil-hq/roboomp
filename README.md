@@ -435,7 +435,7 @@ Global option: `--config PATH`.
 
 ### Operator console
 
-The console (built from `web/`) is served at `/` and at its client routes (`/queue`, `/runs`, `/runs/<delivery>`, `/logs`, `/repos`, `/repos/<owner>/<name>`, `/setup`), so links deep-link.
+The console (built from `web/`) is served at `/` and at its client routes (`/queue`, `/runs`, `/runs/<delivery>`, `/notes`, `/logs`, `/repos`, `/repos/<owner>/<name>`, `/setup`), so links deep-link.
 
 The console and its API are open to anyone who can connect to roboomp, so publish the port only where you trust everyone, such as a tailnet or loopback. Agents and pull request code cannot connect, thanks to the entrypoint's firewall; where that is missing (no `cap_add: [NET_ADMIN]`, no slot isolation, or no Docker), the console admits nobody until `ROBOMP_REPLAY_TOKEN` is set (`openssl rand -hex 32`). You can also set the token to lock an open console. Then unlock it once per browser by entering the token, which roboomp exchanges for an HttpOnly, SameSite=Strict session cookie (30 days; rotating the token signs every browser out) and never puts in the page. Scripts send the token as `X-Robomp-Replay-Token` instead (`curl -H "X-Robomp-Replay-Token: $ROBOMP_REPLAY_TOKEN" http://localhost:8080/api/overview`).
 

@@ -155,6 +155,7 @@ function overview(): OverviewResponse {
       done_24h: recent("done").length,
       failed_24h: recent("failed").length,
       skipped_24h: runs.filter((run) => run.state === "skipped" && Date.parse(run.received_at) > day).length,
+      notes: ALL_NOTES.filter((note) => note.status === "active").length,
     },
     lanes: lanes(),
     running: runs.filter((run) => run.state === "running").map(summary),
@@ -245,6 +246,8 @@ function profile(repo: string): Record<string, unknown> {
     notes: { enabled: true, retro_enabled: omp },
   };
 }
+
+const ALL_NOTES = Object.values(NOTES).flat();
 
 /** Repos whose label taxonomy the mock has "synced" (dry runs report no changes afterwards). */
 const labelsSynced = new Set<string>();
@@ -588,7 +591,9 @@ async function handle(request: Request): Promise<Response> {
 
   if (path === "/api/notes" && method === "GET") {
     const status = params.get("status") ?? "active";
-    return json({ notes: (NOTES[params.get("repo") ?? ""] ?? []).filter((note) => status === "all" || note.status === status) });
+    const repo = params.get("repo");
+    const notes = repo ? (NOTES[repo] ?? []) : ALL_NOTES;
+    return json({ notes: notes.filter((note) => status === "all" || note.status === status) });
   }
 
   const repoMatch = /^\/api\/repos\/([\w.-]+\/[\w.-]+)(?:\/(.+))?$/.exec(path);

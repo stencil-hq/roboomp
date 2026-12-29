@@ -1258,7 +1258,11 @@ class Database:
         return [(int(row[0]), row[1]) for row in rows]
 
     def console_counts(self, since: str) -> dict[str, int]:
-        """Queued / running now, plus done / failed (by `finished_at`) and skipped (by `received_at`) since `since`."""
+        """Counts for the console's overview and sidebar.
+
+        Queued and running events now; done / failed (by `finished_at`) and
+        skipped (by `received_at`) since `since`; active repo notes.
+        """
         with self._lock:
             active = dict(
                 self._conn.execute(
@@ -1275,12 +1279,14 @@ class Database:
             skipped = self._conn.execute(
                 "SELECT COUNT(*) FROM events WHERE state = 'skipped' AND received_at >= ?", (since,)
             ).fetchone()[0]
+            notes = self._conn.execute("SELECT COUNT(*) FROM repo_notes WHERE status = 'active'").fetchone()[0]
         return {
             "queued": int(active.get("queued", 0)),
             "running": int(active.get("running", 0)),
             "done_24h": int(finished.get("done", 0)),
             "failed_24h": int(finished.get("failed", 0)),
             "skipped_24h": int(skipped),
+            "notes": int(notes),
         }
 
     def finished_by_hour(self, since: str) -> list[tuple[str, str, int]]:

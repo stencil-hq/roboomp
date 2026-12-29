@@ -434,7 +434,7 @@ def test_notes_http_api_and_cli(tmp_path: Path, settings: Settings) -> None:
         assert created.status_code == 201
         note_id = created.json()["note"]["id"]
 
-        listed = client.get("/notes?repo=octo/widget")
+        listed = client.get("/api/notes?repo=octo/widget")
         assert listed.status_code == 200
         assert len(listed.json()["notes"]) == 1
 
