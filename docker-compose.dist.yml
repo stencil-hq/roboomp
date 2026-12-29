@@ -46,6 +46,7 @@ services:
       # Optional pull-based intake (orchestrator only; stripped after load).
       ROBOMP_INTAKE_URL: ${ROBOMP_INTAKE_URL:-}
       ROBOMP_INTAKE_TOKEN: ${ROBOMP_INTAKE_TOKEN:-}
+      ROBOMP_INTAKE_PUSH_TOKEN: ${ROBOMP_INTAKE_PUSH_TOKEN:-}
       # One unix user per slot; overrides `runtime.max_concurrency`.
       ROBOMP_MAX_CONCURRENCY: ${ROBOMP_MAX_CONCURRENCY:-8}
       ROBOMP_LIGHT_CONCURRENCY: ${ROBOMP_LIGHT_CONCURRENCY:-2}

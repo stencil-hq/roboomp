@@ -103,6 +103,8 @@ const intakeConfigs = new Map<string, IntakeRepoConfig>(
       max_inflight: 1,
       draft_pr: false,
       updated_at: idx === 0 ? iso(Date.now() - 15 * 60_000) : null,
+      push_enabled: idx === 0,
+      push_token_env: "ROBOMP_INTAKE_PUSH_TOKEN",
     },
   ]),
 );

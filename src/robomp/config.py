@@ -403,13 +403,14 @@ class Settings(BaseSettings):
         return self
 
     def _capture_intake_env(self) -> None:
-        """Capture intake base URLs and tokens from process env into private SecretStr maps.
+        """Capture intake base URLs, pull tokens and push tokens from process env into private SecretStr maps.
 
         Registers every referenced env var with `git_ops` so `drop_secret_env()` and child
         subprocess overlays strip both the intake base URL and token before agents run.
         """
         url_vars: set[str] = {"ROBOMP_INTAKE_URL"}
         token_vars: set[str] = {"ROBOMP_INTAKE_TOKEN"}
+        push_token_vars: set[str] = {"ROBOMP_INTAKE_PUSH_TOKEN"}
         if self._manifests is not None:
             for manifest in self._manifests.manifests:
                 for layers in manifest._policy_stacks(include_profiles=True):
@@ -419,24 +420,29 @@ class Settings(BaseSettings):
                         if part is not None:
                             url_vars.add(part.url_env)
                             token_vars.add(part.token_env)
+                            push_token_vars.add(part.push_token_env)
         for key in os.environ:
             if key.startswith("ROBOMP_INTAKE_URL"):
                 url_vars.add(key)
             elif key.startswith("ROBOMP_INTAKE_TOKEN"):
                 token_vars.add(key)
+            elif key.startswith("ROBOMP_INTAKE_PUSH_TOKEN"):
+                push_token_vars.add(key)
         urls: dict[str, SecretStr] = {}
         for var in url_vars:
             raw = (os.environ.get(var) or "").strip()
             if raw:
                 urls[var] = SecretStr(_normalize_forge_url(raw))
         tokens: dict[str, SecretStr] = {}
-        for var in token_vars:
+        for var in token_vars | push_token_vars:
             raw = (os.environ.get(var) or "").strip()
+            if raw and var in push_token_vars and len(raw) < 32:
+                raise ValueError(f"{var} must have at least 32 characters")
             if raw:
                 tokens[var] = SecretStr(raw)
         self._intake_urls = urls
         self._intake_tokens = tokens
-        register_secret_env_keys(url_vars | token_vars)
+        register_secret_env_keys(url_vars | token_vars | push_token_vars)
 
     def intake_base_url_for_repo(self, repo: str) -> str | None:
         """Opaque intake base URL for `repo` (read from its configured `intake.url_env`)."""
@@ -450,10 +456,15 @@ class Settings(BaseSettings):
         secret = self._intake_tokens.get(cfg.token_env)
         return secret.get_secret_value() if secret is not None else None
 
+    def intake_push_token_for_repo(self, repo: str) -> str | None:
+        """Bearer token applications push `repo`'s profile digests with (`intake.push_token_env`); None when off."""
+        secret = self._intake_tokens.get(self.for_repo(repo).intake.push_token_env)
+        return secret.get_secret_value() if secret is not None else None
+
     def intake_env_names(self) -> frozenset[str]:
         """All env var names holding intake base URLs or bearer tokens."""
         names = set(self._intake_urls) | set(self._intake_tokens)
-        names.update({"ROBOMP_INTAKE_URL", "ROBOMP_INTAKE_TOKEN"})
+        names.update({"ROBOMP_INTAKE_URL", "ROBOMP_INTAKE_TOKEN", "ROBOMP_INTAKE_PUSH_TOKEN"})
         if self._manifests is not None:
             for manifest in self._manifests.manifests:
                 names.update(manifest.all_intake_env_vars())

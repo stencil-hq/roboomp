@@ -2998,6 +2998,34 @@ class Database:
             row = self._conn.execute("SELECT * FROM intake_items WHERE delivery_id = ?", (delivery_id,)).fetchone()
         return _intake_item_from_row(row) if row is not None else None
 
+    def has_intake_item(self, repo: str, kind: str, item_key: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM intake_items WHERE repo=? AND kind=? AND item_key=?", (repo, kind, item_key)
+            ).fetchone()
+        return row is not None
+
+    def replace_queued_digest(self, repo: str, *, item_key: str, payload: Mapping[str, Any]) -> bool:
+        """Put a newer profile digest into the one of `repo` that no run has started on; False when none waits."""
+        with self._txn() as conn:
+            row = conn.execute(
+                """
+                SELECT i.key, i.delivery_id FROM intake_items i JOIN events e ON e.delivery_id = i.delivery_id
+                WHERE i.repo = ? AND i.kind = 'digest' AND i.state = 'queued' AND e.state = 'queued'
+                """,
+                (repo,),
+            ).fetchone()
+            if row is None:
+                return False
+            conn.execute(
+                "UPDATE intake_items SET item_key=?, updated_at=? WHERE key=?", (item_key, _utcnow(), row["key"])
+            )
+            conn.execute(
+                "UPDATE events SET payload_json=? WHERE delivery_id=?",
+                (json.dumps({**payload, "intake_key": row["key"]}, separators=(",", ":")), row["delivery_id"]),
+            )
+        return True
+
     def get_intake_item_by_pr(self, repo: str, pr_number: int) -> IntakeItemRow | None:
         """The intake item whose run opened `pr_number`, for follow-ups on that pull request."""
         with self._lock:
@@ -3095,11 +3123,12 @@ class Database:
         return [_intake_item_from_row(r) for r in rows]
 
     def count_active_intake_items(self, repo: str) -> int:
+        """Items of `repo` claimed from a backend and not finished; pushed digests hold no claim."""
         with self._lock:
             row = self._conn.execute(
                 """
                 SELECT COUNT(*) AS cnt FROM intake_items
-                WHERE repo = ? COLLATE NOCASE AND state IN ('queued','running')
+                WHERE repo = ? COLLATE NOCASE AND state IN ('queued','running') AND claim_id != ''
                 """,
                 (repo,),
             ).fetchone()

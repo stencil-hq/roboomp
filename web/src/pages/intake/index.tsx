@@ -1,5 +1,5 @@
-// Intake: live progress view for pull-based crash diagnostics and performance
-// profiles (RFC 001). Shows per-repo poller status, active leases, linked
+// Intake: live progress view for pulled crash diagnostics and performance
+// profiles (RFC 001) and pushed profile digests (RFC 002). Shows per-repo poller status, active leases, linked
 // agent runs, opened PRs, and dismissal reasons — without exposing PII or
 // internal backend keys.
 
@@ -28,13 +28,13 @@ import { createMemo, createSignal, For, Show } from "solid-js";
 import { ApiError, api } from "../../api/client";
 import { fmtCount, fmtDuration, fmtRelative, repoPath, runPath } from "../../api/format";
 import { createNow, createPoll } from "../../api/poll";
-import type { IntakeItem, IntakeState, IntakeKind } from "../../api/types";
+import type { IntakeItem, IntakeItemKind, IntakeState } from "../../api/types";
 import { Loading, Unreachable, useTitle } from "../../app/kit";
 import { useApp } from "../../app/state";
 import "./intake.css";
 
 type StateFilter = "all" | "active" | "done" | "dismissed" | "pending_ack" | "released";
-type KindFilter = "all" | IntakeKind;
+type KindFilter = "all" | IntakeItemKind;
 
 const STATE_TONE: Record<IntakeState, Tone> = {
   queued: "neutral",
@@ -308,6 +308,7 @@ export default function IntakePage() {
                   { id: "all", label: "All" },
                   { id: "crash", label: "Crashes" },
                   { id: "performance", label: "Profiles" },
+                  { id: "digest", label: "Digests" },
                 ]}
               />
               <Select
@@ -378,7 +379,7 @@ function IntakeRow(props: { item: IntakeItem; now: number }) {
     <tr>
       <Td>
         <Badge tone={item().kind === "crash" ? "purple" : "blue"} mono>
-          {item().kind === "crash" ? "crash" : "profile"}
+          {item().kind === "performance" ? "profile" : item().kind}
         </Badge>
       </Td>
       <Td mono>

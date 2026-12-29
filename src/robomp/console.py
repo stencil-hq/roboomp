@@ -157,6 +157,9 @@ KINDS = (
     "review_followup",
     "refusal",
     "release_ci",
+    "crash",
+    "performance",
+    "digest",
     "cleanup",
     "other",
 )
@@ -171,6 +174,7 @@ _KIND_EVENT_TYPES: dict[str, frozenset[str]] = {
     "release_ci": frozenset({"workflow_run"}),
     "crash": frozenset({"intake"}),
     "performance": frozenset({"intake"}),
+    "digest": frozenset({"intake"}),
     "cleanup": frozenset({"issues", "pull_request"}),
 }
 
@@ -194,7 +198,7 @@ def run_kind(event_type: str, action: str | None, *, on_pull_request: bool, prot
     if event_type == "workflow_run":
         return "release_ci"
     if event_type == "intake":
-        return action if action in ("crash", "performance") else "other"
+        return action if action in ("crash", "performance", "digest") else "other"
     return "other"
 
 
@@ -1992,7 +1996,7 @@ async def api_notes_archive(request: Request, note_id: int) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _serialize_intake_config(runtime: ResolvedIntakeRuntime) -> dict[str, Any]:
+def _serialize_intake_config(cfg: Settings, runtime: ResolvedIntakeRuntime) -> dict[str, Any]:
     """Public console shape for a repo's intake config.
 
     Never echoes bearer tokens, and only echoes `base_url` when it was entered in
@@ -2016,6 +2020,8 @@ def _serialize_intake_config(runtime: ResolvedIntakeRuntime) -> dict[str, Any]:
         "max_inflight": runtime.max_inflight,
         "draft_pr": runtime.draft_pr,
         "updated_at": runtime.updated_at,
+        "push_enabled": cfg.intake_push_token_for_repo(runtime.repo) is not None,
+        "push_token_env": cfg.for_repo(runtime.repo).intake.push_token_env,
     }
 
 
@@ -2043,6 +2049,8 @@ def _diagnostic_display_summary(kind: str, payload: Mapping[str, Any]) -> dict[s
             summary = loc
         elif msg:
             summary = msg.splitlines()[0]
+    elif kind == "digest":
+        summary = f"{str(diag.get('app') or 'app')} profile digest"
     else:
         perf = diag.get("performance") if isinstance(diag.get("performance"), Mapping) else {}
         trace_ms = int(perf.get("trace_ms") or 0)
@@ -2096,7 +2104,7 @@ async def api_setup_intake_list(request: Request) -> dict[str, Any]:
     console: Console = bag["console"]
 
     def collect() -> list[dict[str, Any]]:
-        return [_serialize_intake_config(resolve_intake_runtime(cfg, db, repo)) for repo in console.repos]
+        return [_serialize_intake_config(cfg, resolve_intake_runtime(cfg, db, repo)) for repo in console.repos]
 
     return {"repos": await asyncio.to_thread(collect)}
 
@@ -2171,7 +2179,7 @@ async def api_setup_intake_save(
         poller.wake(repo)
     runtime = await asyncio.to_thread(resolve_intake_runtime, cfg, db, repo)
     log.info("console updated intake config", extra={"repo": repo, "enabled": runtime.enabled})
-    return {"repo": _serialize_intake_config(runtime)}
+    return {"repo": _serialize_intake_config(cfg, runtime)}
 
 
 @router.delete("/setup/intake/{owner}/{name}")
@@ -2189,7 +2197,7 @@ async def api_setup_intake_reset(request: Request, owner: str, name: str) -> dic
         poller.wake(repo)
     runtime = await asyncio.to_thread(resolve_intake_runtime, cfg, db, repo)
     log.info("console reset intake config", extra={"repo": repo})
-    return {"repo": _serialize_intake_config(runtime)}
+    return {"repo": _serialize_intake_config(cfg, runtime)}
 
 
 @router.post("/setup/intake/{owner}/{name}/test")
@@ -2248,7 +2256,7 @@ async def api_intake_list(
     repo_filter = console.served(repo) if repo else None
     if repo and repo_filter is None:
         raise HTTPException(404, f"{repo} is not served by this instance")
-    if kind and kind not in ("crash", "performance"):
+    if kind and kind not in ("crash", "performance", "digest"):
         raise HTTPException(400, f"invalid kind {kind!r}")
     if state and state not in ("active", "queued", "running", "pending_ack", "done", "dismissed", "released"):
         raise HTTPException(400, f"invalid state {state!r}")

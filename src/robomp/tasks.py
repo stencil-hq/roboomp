@@ -32,6 +32,7 @@ from robomp.intake import (
     resolve_intake_runtime,
     try_ack_intake_item,
 )
+from robomp.push_intake import DIGEST_KIND, digest_prompt_fields
 from robomp.repo_build import resolve_repo_build
 from robomp.sandbox import GitTransport, SandboxManager, Workspace, _slot_subprocess_kwargs, write_as_slot
 from robomp.steering import Speaker
@@ -1297,7 +1298,7 @@ async def handle_intake(
     attempts: int = 0,
     slot_uid: int | None = None,
 ) -> None:
-    """Investigate a pulled crash or performance diagnostic and open a PR or dismiss it."""
+    """Investigate a crash, performance profile or profile digest and open a PR or dismiss it."""
     intake_key = str(payload.get("intake_key") or "")
     item_row = db.get_intake_item(intake_key) or db.get_intake_item_by_delivery(delivery_id)
     if item_row is None:
@@ -1357,6 +1358,11 @@ async def handle_intake(
                 "backtrace": format_crash_backtrace(crash_obj),
             }
         )
+    elif item_row.kind == DIGEST_KIND:
+        report_path = workspace.context_dir / "profile_digest.md"
+        report = str(diagnostic_raw.get("report") or "")
+        await asyncio.to_thread(write_as_slot, report_path, report, slot_uid, slot_group=settings.slot_group)
+        prompt_diagnostic = digest_prompt_fields(db, repo_full, diagnostic_raw, report_path=str(report_path))
     else:
         prompt_diagnostic.update(
             {
@@ -1431,6 +1437,7 @@ async def handle_intake(
             ack_resolution="pr_opened",
             pr_number=intake_ctx.pr_number,
             pr_url=intake_ctx.pr_url,
+            ack_note=intake_ctx.pr_title,
         )
     elif intake_ctx.dismissed_resolution is not None:
         await _run_workspace_op(sandbox.remove_workspace, repo=repo.full_name, number=item_row.workspace_id)

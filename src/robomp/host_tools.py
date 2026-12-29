@@ -116,6 +116,7 @@ class IntakeToolContext:
     forbidden_tokens: tuple[str, ...] = ()
     pr_number: int | None = None
     pr_url: str | None = None
+    pr_title: str | None = None
     dismissed_resolution: str | None = None
     dismissed_reason: str | None = None
 
@@ -1632,6 +1633,7 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
         if bindings.intake is not None:
             bindings.intake.pr_number = pr.number
             bindings.intake.pr_url = pr.html_url
+            bindings.intake.pr_title = title
             bindings.db.upsert_issue(
                 key=issue_key(bindings.repo.full_name, pr.number),
                 repo=bindings.repo.full_name,

@@ -516,10 +516,17 @@ async def try_ack_intake_item(
     Returns True when the item reached a terminal local state (`done`, `dismissed`,
     or `released`); False when it remains `pending_ack` for later retry.
     """
+    ack_status = item.ack_status or "dismissed"
+    if not item.claim_id:
+        # Pushed to robomp (RFC 002): no backend waits for the outcome.
+        db.mark_intake_acked(
+            item.key,
+            final_state="done" if ack_status == "done" else ("released" if ack_status == "release" else "dismissed"),
+        )
+        return True
     client = _client_for_repo(settings, db, item.repo, transport=transport)
     if client is None:
         return False
-    ack_status = item.ack_status or "dismissed"
     try:
         if ack_status == "release":
             await client.release(
@@ -706,6 +713,8 @@ class IntakePoller:
         now = time.monotonic()
         now_unix = int(time.time())
         for item in self._db.list_active_intake_items():
+            if not item.claim_id:
+                continue
             cfg = resolve_intake_runtime(self._settings, self._db, item.repo)
             last = self._last_heartbeat.get(item.key, 0.0)
             remaining = item.lease_until - now_unix

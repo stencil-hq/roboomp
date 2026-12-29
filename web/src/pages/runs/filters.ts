@@ -6,7 +6,7 @@ import { RUN_STATES } from "../../api/format";
 import type { RunState, RunSummary, RunsQuery, RunsResponse } from "../../api/types";
 
 /** Backend run kinds (contract §3), in display order. */
-export const RUN_KINDS = ["triage", "comment", "pr_comment", "review", "review_followup", "refusal", "release_ci", "crash", "performance", "cleanup", "other"];
+export const RUN_KINDS = ["triage", "comment", "pr_comment", "review", "review_followup", "refusal", "release_ci", "crash", "performance", "digest", "cleanup", "other"];
 
 /** States offered as chips; "skipped" is the separate include-skipped switch. */
 export const CHIP_STATES: RunState[] = ["queued", "running", "done", "failed"];

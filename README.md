@@ -10,7 +10,7 @@ Self-hosted GitHub / Forgejo bot that triages issues, fixes bugs, reviews pull r
 - **Follow-ups** — comments and PR review comments resume the same omp session, so the agent keeps its prior reasoning; a restart resumes via `omp --continue`.
 - **PR review** — ranks and labels incoming PRs (`[pr_review]`).
 - **Release sentinel** (opt-in, `[release] enabled = true`) — watches CI for release commits/tags, repairs failures and retags.
-- **Intake** (opt-in, `[intake] enabled = true`) — pulls crash backtraces and Chrome performance profiles from an operator-configured intake base URL (`ROBOMP_INTAKE_URL` + `ROBOMP_INTAKE_TOKEN`) and opens fix/optimization PRs (see [`docs/rfcs/001-intake-protocol.md`](docs/rfcs/001-intake-protocol.md)).
+- **Intake** (opt-in, `[intake] enabled = true`) — pulls crash backtraces and Chrome performance profiles from an operator-configured intake base URL (`ROBOMP_INTAKE_URL` + `ROBOMP_INTAKE_TOKEN`) and opens fix/optimization PRs (see [`docs/rfcs/001-intake-protocol.md`](docs/rfcs/001-intake-protocol.md)). Applications that profile themselves can also push a digest to `POST /intake/<owner>/<repo>` once `ROBOMP_INTAKE_PUSH_TOKEN` is set (see [`docs/rfcs/002-push-intake.md`](docs/rfcs/002-push-intake.md)).
 
 Flow: webhook (HMAC-verified) → durable SQLite queue → async dispatcher → per-issue git checkout → `omp` RPC subprocess + audited host tools (the only surface allowed to mutate the forge).
 ## Guided install (no manifest yet)

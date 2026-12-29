@@ -632,6 +632,8 @@ class IntakeConfig(_Frozen):
     enabled: bool = False
     url_env: str = Field("ROBOMP_INTAKE_URL", pattern=_ENV_VAR_PATTERN)
     token_env: str = Field("ROBOMP_INTAKE_TOKEN", pattern=_ENV_VAR_PATTERN)
+    # RFC 002: while this variable is set, applications may push profile digests with that token.
+    push_token_env: str = Field("ROBOMP_INTAKE_PUSH_TOKEN", pattern=_ENV_VAR_PATTERN)
     kinds: tuple[IntakeKind, ...] = ("crash", "performance")
     poll_interval_seconds: float = Field(300.0, ge=5.0, le=86400.0)
     heartbeat_interval_seconds: float = Field(300.0, ge=10.0, le=3600.0)
@@ -1133,6 +1135,7 @@ class FileConfig(PolicyOverrides):
             cfg = _merge_section(layers, "intake", IntakeConfig)
             names.add(cfg.url_env)
             names.add(cfg.token_env)
+            names.add(cfg.push_token_env)
         return frozenset(names)
 
     def resolve_repo(

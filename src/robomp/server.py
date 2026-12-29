@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import logging
 import re
 import time
@@ -13,6 +14,7 @@ from typing import Any, Protocol
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import ValidationError
 
 from robomp import __version__, console, github_events, issue_index, steering
 from robomp.artifact_cache import ArtifactCache
@@ -32,6 +34,7 @@ from robomp.github_client import GitHubClient, ReactionSubject
 from robomp.intake import IntakePoller
 from robomp.issue_index import IssueIndexSync
 from robomp.proxy_client import GitHubProxyClient, ProxyGitTransport
+from robomp.push_intake import MAX_BODY_BYTES, ProfileDigest, queue_digest
 from robomp.queue import WorkerPool
 from robomp.retro import RetroScheduler, RetroService
 from robomp.sandbox import GitTransport, LocalGitTransport, SandboxManager
@@ -257,6 +260,32 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
         if pool is None:
             raise HTTPException(503, "not initialized")
         return {"status": "ready"}
+
+    @app.post("/intake/{owner}/{name}", status_code=status.HTTP_202_ACCEPTED)
+    async def push_digest(
+        request: Request, owner: str, name: str, authorization: str | None = Header(None)
+    ) -> dict[str, str]:
+        """Take a profile digest from an application (RFC 002)."""
+        bag = request.app.state.bag
+        cfg: Settings = bag["settings"]
+        repo = bag["console"].served(f"{owner}/{name}")
+        token = cfg.intake_push_token_for_repo(repo) if repo is not None else None
+        if repo is None or token is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "no digests are accepted here")
+        scheme, _, given = (authorization or "").partition(" ")
+        if scheme.lower() != "bearer" or not hmac.compare_digest(given.strip().encode(), token.encode()):
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid token", {"WWW-Authenticate": "Bearer"})
+        body = bytearray()
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > MAX_BODY_BYTES:
+                raise HTTPException(413, "digest is too large")
+        try:
+            digest = ProfileDigest.model_validate_json(bytes(body))
+        except ValidationError as exc:
+            errors = exc.errors(include_url=False, include_context=False, include_input=False)
+            raise HTTPException(422, errors) from exc
+        return {"status": queue_digest(bag["db"], repo, digest)}
 
     @app.post("/webhook/github")
     async def webhook(

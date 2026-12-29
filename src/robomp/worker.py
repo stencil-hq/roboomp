@@ -54,6 +54,7 @@ from robomp.host_tools import (
 )
 from robomp.issue_index import duplicate_candidates
 from robomp.provision import gateway_env
+from robomp.push_intake import DIGEST_KIND
 from robomp.repo_config import RepoProfile
 from robomp.sandbox import (
     GitTransport,
@@ -95,6 +96,7 @@ class IntakeTaskContext:
     forbidden_tokens: tuple[str, ...] = ()
     pr_number: int | None = None
     pr_url: str | None = None
+    pr_title: str | None = None
     dismissed_resolution: str | None = None
     dismissed_reason: str | None = None
 
@@ -562,15 +564,8 @@ def _build_prompt(
         return renderer(repo=inputs.repo, release=inputs.release, workspace=inputs.workspace, profile=profile)
     if task_kind == "handle_intake":
         assert inputs.intake is not None
-        if inputs.intake.kind == "performance":
-            return persona.kickoff_performance(
-                repo=inputs.repo,
-                workspace=inputs.workspace,
-                diagnostic=inputs.intake.diagnostic,
-                repo_notes=repo_notes,
-                profile=profile,
-            )
-        return persona.kickoff_crash(
+        kickoffs = {"performance": persona.kickoff_performance, DIGEST_KIND: persona.kickoff_digest}
+        return kickoffs.get(inputs.intake.kind, persona.kickoff_crash)(
             repo=inputs.repo,
             workspace=inputs.workspace,
             diagnostic=inputs.intake.diagnostic,
@@ -1165,6 +1160,7 @@ async def run_task(
         if inputs.intake is not None and intake_binding is not None:
             inputs.intake.pr_number = intake_binding.pr_number
             inputs.intake.pr_url = intake_binding.pr_url
+            inputs.intake.pr_title = intake_binding.pr_title
             inputs.intake.dismissed_resolution = intake_binding.dismissed_resolution
             inputs.intake.dismissed_reason = intake_binding.dismissed_reason
         # Outputs built from a contributor's PR head never enter the shared cache.

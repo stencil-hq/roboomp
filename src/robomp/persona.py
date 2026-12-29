@@ -1236,6 +1236,28 @@ def kickoff_performance(
     )
 
 
+def kickoff_digest(
+    *,
+    repo: RepoInfo,
+    workspace: Workspace,
+    diagnostic: Mapping[str, Any],
+    repo_notes: str = "",
+    profile: RepoProfile | None = None,
+) -> str:
+    """Initial prompt for a pushed profile digest (`push_intake.digest_prompt_fields`)."""
+    return _prompt(
+        "kickoff_digest.md",
+        {
+            "repo": repo,
+            "workspace": workspace,
+            "diagnostic": diagnostic,
+            "repo_notes": repo_notes,
+        },
+        profile=profile,
+        default_branch=_repo_default_branch(repo),
+    )
+
+
 def unable_to_reproduce_comment(*, diagnosis: str, info_needed: str, profile: RepoProfile | None = None) -> str:
     return _prompt(
         "unable_to_reproduce_comment.md",
@@ -1385,6 +1407,11 @@ def _sample_scope(default_branch: str) -> dict[str, Any]:
             "profile_summary": "- Events: 10",
             "trace_path": str(root / "context" / "profile_trace.json"),
             "summary_path": str(root / "context" / "profile_summary.md"),
+            "app": "app",
+            "period": "2026-01-01 00:00 to 2026-01-02 00:00 UTC",
+            "report": "| Function | Self |",
+            "report_path": str(root / "context" / "profile_digest.md"),
+            "earlier": "- Not changed (not_actionable): app::idle only waits",
         },
     }
 
@@ -1519,6 +1546,7 @@ __all__ = [
     "host_tool_parameter_description",
     "kickoff",
     "kickoff_crash",
+    "kickoff_digest",
     "kickoff_directive",
     "kickoff_performance",
     "kickoff_pr_review",

@@ -242,6 +242,9 @@ export function IntakeSetupSection(props: { number: number; cols: number; now: n
                       <Badge tone={tokenBadge().tone} dot mono>
                         {tokenBadge().label}
                       </Badge>
+                      <Badge tone={cfg.push_enabled ? "blue" : "neutral"} dot mono>
+                        {cfg.push_enabled ? `Push · /intake/${cfg.repo}` : `Push · ${cfg.push_token_env} unset`}
+                      </Badge>
                     </div>
                   </header>
 

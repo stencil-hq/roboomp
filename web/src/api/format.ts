@@ -98,6 +98,7 @@ const KIND_LABELS: Record<string, string> = {
   release_ci: "Release CI",
   crash: "Crash",
   performance: "Performance",
+  digest: "Profile digest",
   cleanup: "Cleanup",
   other: "Other",
 };

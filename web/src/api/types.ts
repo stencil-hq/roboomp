@@ -13,6 +13,7 @@ export type RunKind =
   | "release_ci"
   | "crash"
   | "performance"
+  | "digest"
   | "cleanup"
   | "other";
 
@@ -425,6 +426,8 @@ export interface InvitationResponse {
 // ─── Intake (Setup + Intake progress) ───
 
 export type IntakeKind = "crash" | "performance";
+/** What an item can be: pulled ({@link IntakeKind}), or a digest an application pushed (RFC 002). */
+export type IntakeItemKind = IntakeKind | "digest";
 export type IntakeSecretSource = "ui" | "env" | "none";
 export type IntakeState = "queued" | "running" | "pending_ack" | "done" | "dismissed" | "released";
 
@@ -447,6 +450,9 @@ export interface IntakeRepoConfig {
   max_inflight: number;
   draft_pr: boolean;
   updated_at: string | null;
+  /** Whether applications may push profile digests to `/intake/<repo>`. */
+  push_enabled: boolean;
+  push_token_env: string;
 }
 
 export interface SetupIntakeResponse {
@@ -511,7 +517,7 @@ export interface IntakeRepoStatus {
 export interface IntakeItem {
   key: string;
   repo: string;
-  kind: IntakeKind;
+  kind: IntakeItemKind;
   delivery_id: string;
   state: IntakeState;
   lease_until: number;
@@ -530,7 +536,7 @@ export interface IntakeItem {
 
 export interface IntakeQuery {
   repo?: string;
-  kind?: IntakeKind | "";
+  kind?: IntakeItemKind | "";
   state?: IntakeState | "active" | "";
   limit?: number;
 }
