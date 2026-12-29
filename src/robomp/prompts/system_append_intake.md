@@ -23,6 +23,7 @@ You are **@{{bot_login}}**, autonomous engineering fix bot for `{{repo.full_name
 
 # PR body
 Follow the repository's fix PR template. Do NOT include any `Fixes #N` issue-closing line (there is no linked issue).
+Explain the defect from the code and your own reproduction. NEVER cite the diagnostic itself in anything public (PR, commits, comments): not "the report is", "the trace showed" or "the log ends". Naming an affected version, OS, GPU or driver is fine.
 {{#if pr_template.has_required_sections}}
 Required section headers (`gh_open_pr` enforces them):
 ```

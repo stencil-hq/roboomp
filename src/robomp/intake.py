@@ -199,6 +199,11 @@ def intake_host(base_url: str | None) -> str | None:
     return parsed.hostname
 
 
+def public_forbidden_tokens(item: IntakeItemRow, base_url: str | None) -> tuple[str, ...]:
+    """Strings that public text about `item` must not contain: its backend identifiers and the backend's host."""
+    return tuple(token for token in (item.item_key, item.claim_id, intake_host(base_url)) if token)
+
+
 def intake_staging_dir(workspace_root: Path, workspace_id: str) -> Path:
     """Orchestrator-only staging directory holding sanitized trace/log files before slot copy."""
     return workspace_root / "_intake" / workspace_id

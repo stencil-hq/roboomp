@@ -142,6 +142,17 @@ _FORBIDDEN_SUBMISSION_PHRASES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)\b(?:report_id|user_id|submission_id|claim_id)\b"), "internal intake field name"),
     (re.compile(r"(?i)\bfrom\s+(?:our\s+|the\s+)?telemetry\b"), "telemetry source reference"),
     (re.compile(r"(?i)\btelemetry\s+(?:intake|submission|report|backend|feed)\b"), "telemetry source reference"),
+    (
+        re.compile(
+            r"(?i)\bthe\s+(?:\w+\s+){0,2}(?:report|log|trace|profile|capture|backtrace)\s+"
+            r"(?:is|was|has|had|ends?|ended|shows?|showed|says|came|comes|contains|describes|captured|recorded)\b"
+        ),
+        "a reference to the diagnostic ('the report is', 'the trace showed')",
+    ),
+    (
+        re.compile(r"(?i)\breported\s+(?:version|machine|system|environment|crash|freeze|stack)\b"),
+        "a reference to the diagnostic ('reported version')",
+    ),
 )
 
 

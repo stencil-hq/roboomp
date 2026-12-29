@@ -33,6 +33,7 @@ from robomp.db import Database, IssueState, issue_key
 from robomp.git_ops import GitCommandError, HeadDriftError, secret_env_keys
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import IMAGE_EXTENSIONS, GitHubError, IssueInfo, PullRequestFileInfo, RepoInfo
+from robomp.intake import public_forbidden_tokens, resolve_intake_runtime
 from robomp.issue_index import entry_state, parse_search_query
 from robomp.repo_config import ArtifactCacheSpec, CustomLabelDimension, GateSpec, GateStage, RepoProfile
 from robomp.sandbox import (
@@ -950,6 +951,7 @@ def _build_post_comment(bindings: ToolBindings) -> HostTool[Any, Any]:
         body = args.get("body")
         if not isinstance(body, str) or not body.strip():
             _raise_command("gh_post_comment requires a non-empty 'body'.")
+        _enforce_public_text(bindings, "gh_post_comment", args, body)
         body = _publish_body_images(bindings, "gh_post_comment", args, body)
         target_number = bindings.default_comment_number
         if isinstance(args.get("number"), int):
@@ -1540,6 +1542,7 @@ def _build_push_branch(bindings: ToolBindings) -> HostTool[Any, Any]:
         # amended into HEAD so the push includes it. `skip_gates` bypasses
         # the named gates (e.g. one `main` itself fails); the rest still run,
         # and so does the dirty-tree check in front of a mutating gate.
+        _enforce_public_text(bindings, "gh_push_branch", args, commits=True)
         skipped = _run_pre_publish_gates(bindings, args, tool_name="gh_push_branch", stage="push", stage_label="push")
         head = _guarded_push_branch(bindings, args, "gh_push_branch", branch)
         suffix = f" (skipped gates: {', '.join(skipped)})" if skipped else ""
@@ -1590,7 +1593,7 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
                     "Follow the template in the system prompt verbatim."
                 )
         if bindings.intake is not None:
-            _enforce_intake_pr_hygiene(bindings, args, title=title, body=body)
+            _enforce_public_text(bindings, "gh_open_pr", args, title, body, commits=True)
         elif template.require_closing_keyword:
             # GitHub closes the linked issue on merge only when one of
             # `Fixes / Closes / Resolves #<n>` is present in the PR body.
@@ -2515,39 +2518,54 @@ _CLOSING_ISSUE_RE = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#
 _DISMISS_RESOLUTIONS = ("already_fixed", "duplicate", "unreproducible", "not_actionable")
 
 
-def _enforce_intake_pr_hygiene(
-    bindings: ToolBindings,
-    args: Mapping[str, Any],
-    *,
-    title: str,
-    body: str,
+def _diagnostic_tokens(bindings: ToolBindings) -> tuple[str, ...] | None:
+    """What public text of this run must not contain, or None when no diagnostic is involved.
+
+    A follow-up on a pull request that an intake run opened resumes that run's
+    session, so it still knows the diagnostic.
+    """
+    if bindings.intake is not None:
+        return bindings.intake.forbidden_tokens
+    number = bindings.workspace.issue_number
+    item = bindings.db.get_intake_item_by_pr(bindings.repo.full_name, number) if isinstance(number, int) else None
+    if item is None:
+        return None
+    base_url = (
+        resolve_intake_runtime(bindings.settings, bindings.db, item.repo).base_url
+        if bindings.settings is not None
+        else None
+    )
+    return public_forbidden_tokens(item, base_url)
+
+
+def _enforce_public_text(
+    bindings: ToolBindings, tool_name: str, args: Mapping[str, Any], *texts: str, commits: bool = False
 ) -> None:
-    """Reject intake PR titles, bodies, or branch commits that contain disallowed tokens or phrases."""
-    assert bindings.intake is not None
-    forbidden = bindings.intake.forbidden_tokens
-    findings = check_public_text_for_leaks(f"{title}\n{body}", forbidden_tokens=forbidden)
-    base_ref = f"origin/{bindings.repo.default_branch}"
-    try:
-        proc = _run_repo_command(
-            bindings,
-            ["git", "log", f"{base_ref}..HEAD", "--format=%B"],
-            timeout=15.0,
-        )
-        if proc.returncode == 0 and proc.stdout:
-            commit_findings = check_public_text_for_leaks(proc.stdout, forbidden_tokens=forbidden)
-            for item in commit_findings:
-                findings.append(f"commit message {item}")
-    except Exception:
-        pass
+    """Refuse to publish `texts`, and with `commits` the bot's commit messages, that give a diagnostic away."""
+    forbidden = _diagnostic_tokens(bindings)
+    if forbidden is None:
+        return
+    findings = check_public_text_for_leaks("\n".join(texts), forbidden_tokens=forbidden)
+    if commits:
+        log_cmd = ["git", "log", f"origin/{bindings.repo.default_branch}..HEAD", "--format=%B"]
+        # A maintainer's commits on the branch are not the bot's to reword.
+        log_cmd += ["--fixed-strings", f"--author=<{bindings.author_email}>"]
+        proc = _run_repo_command(bindings, log_cmd, timeout=15.0)
+        if proc.returncode != 0:
+            msg = f"refusing to publish: cannot read the branch's commit messages: {proc.stderr.strip()}"
+            _audit(bindings, tool_name, args, error=msg)
+            _raise_command(msg)
+        findings += [
+            f"commit message {f}" for f in check_public_text_for_leaks(proc.stdout, forbidden_tokens=forbidden)
+        ]
     if findings:
-        unique = list(dict.fromkeys(findings))
         msg = (
-            "refusing to open PR: privacy/hygiene check failed ("
-            + "; ".join(unique)
-            + "). Remove any PII, personal paths, emails, IPs, internal identifiers, or references to "
-            "external source references from the PR title, body, and commit messages, then retry."
+            "refusing to publish: privacy/hygiene check failed ("
+            + "; ".join(dict.fromkeys(findings))
+            + "). Explain the defect from the code and your own reproduction, without personal data, internal "
+            "identifiers, or mention of the diagnostic itself, then retry."
         )
-        _audit(bindings, "gh_open_pr", args, error=msg)
+        _audit(bindings, tool_name, args, error=msg)
         _raise_command(msg)
 
 

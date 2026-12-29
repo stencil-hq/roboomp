@@ -2998,6 +2998,14 @@ class Database:
             row = self._conn.execute("SELECT * FROM intake_items WHERE delivery_id = ?", (delivery_id,)).fetchone()
         return _intake_item_from_row(row) if row is not None else None
 
+    def get_intake_item_by_pr(self, repo: str, pr_number: int) -> IntakeItemRow | None:
+        """The intake item whose run opened `pr_number`, for follow-ups on that pull request."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM intake_items WHERE repo=? AND pr_number=?", (repo, pr_number)
+            ).fetchone()
+        return _intake_item_from_row(row) if row is not None else None
+
     def set_intake_running(self, key: str) -> None:
         now = _utcnow()
         with self._txn() as conn:

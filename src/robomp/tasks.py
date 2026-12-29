@@ -27,8 +27,8 @@ from robomp.github_client import (
 from robomp.github_events import RouteDecision
 from robomp.intake import (
     cleanup_intake_staging,
-    intake_host,
     intake_staging_dir,
+    public_forbidden_tokens,
     resolve_intake_runtime,
     try_ack_intake_item,
 )
@@ -1368,18 +1368,13 @@ async def handle_intake(
         )
 
     runtime_cfg = resolve_intake_runtime(settings, db, repo_full)
-    forbidden: list[str] = [item_row.item_key, item_row.claim_id]
-    host = intake_host(runtime_cfg.base_url)
-    if host:
-        forbidden.append(host)
-
     intake_ctx = IntakeTaskContext(
         key=item_row.key,
         kind=item_row.kind,
         workspace_id=item_row.workspace_id,
         diagnostic=prompt_diagnostic,
         draft_pr=runtime_cfg.draft_pr,
-        forbidden_tokens=tuple(tok for tok in forbidden if tok),
+        forbidden_tokens=public_forbidden_tokens(item_row, runtime_cfg.base_url),
     )
     inputs = TaskInputs(
         settings=settings,

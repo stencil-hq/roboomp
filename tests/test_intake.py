@@ -10,6 +10,7 @@ import re
 import subprocess
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,7 @@ from robomp import console, host_tools, persona
 from robomp.config import load_settings, reset_settings_cache
 from robomp.db import Database
 from robomp.git_ops import drop_secret_env, is_secret_env_key
-from robomp.github_client import PullRequestInfo, RepoInfo
+from robomp.github_client import IssueInfo, PullRequestInfo, RepoInfo
 from robomp.host_tools import IntakeToolContext, ToolBindings
 from robomp.intake import (
     IntakeClient,
@@ -336,10 +337,60 @@ def test_intake_host_tools_pr_guard_and_dismiss(env: None, db: Database, tmp_pat
         with pytest.raises(Exception, match="commit message"):
             open_pr.execute({"title": "fix: clean title", "body": clean_body}, _Ctx())  # type: ignore[arg-type]
 
+        # The agent may push before it opens the PR: its commits are checked there too.
+        with pytest.raises(Exception, match="commit message"):
+            tools["gh_push_branch"].execute({}, _Ctx())  # type: ignore[arg-type]
+
         promoted = sandbox.promote_workspace(repo="octo/widget", from_id="diag-a1b2c3d4", to_number=77)
         assert promoted is not None
         assert promoted == sandbox.workspace_root("octo/widget", 77)
         assert not sandbox.workspace_root("octo/widget", "diag-a1b2c3d4").exists()
+
+        # A follow-up run on that PR has no intake context but resumes the same session.
+        db.upsert_intake_item(
+            key=ictx.key,
+            repo="octo/widget",
+            kind="crash",
+            item_key=secret_key,
+            claim_id="8b" * 16,
+            lease_until=0,
+            delivery_id="intake:crash:followup",
+            workspace_id="diag-a1b2c3d4",
+            state="running",
+        )
+        db.mark_intake_pending_ack(ictx.key, ack_status="done", ack_resolution="pr_opened", pr_number=77)
+        repo_dir = promoted / "repo"
+        pr = IssueInfo(
+            repo="octo/widget",
+            number=77,
+            title="fix: guard zero width",
+            body=clean_body,
+            state="open",
+            author="robomp-bot",
+            labels=(),
+            is_pull_request=True,
+        )
+        workspace = replace(ws, root=promoted, repo_dir=repo_dir, issue_number=77)
+        followup = replace(bindings, intake=None, issue=pr, workspace=workspace)
+        followup_tools = {tool.name: tool for tool in host_tools.build(followup)}
+        for leak in ("The log ends after the window opens.", f"See {secret_key}."):
+            with pytest.raises(Exception, match="privacy/hygiene"):
+                followup_tools["gh_post_comment"].execute({"body": leak, "number": 77}, _Ctx())  # type: ignore[arg-type]
+        with pytest.raises(Exception, match="commit message"):
+            followup_tools["gh_push_branch"].execute({}, _Ctx())  # type: ignore[arg-type]
+        # The same words from a maintainer are not the bot's to reword.
+        author = ["--author", "Alice <alice@example.com>"]
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "commit", "--amend", "--no-edit", *author], check=True, capture_output=True
+        )
+        host_tools._enforce_public_text(followup, "gh_push_branch", {}, commits=True)
+        # Not being able to check is not a pass.
+        broken = replace(followup, repo=replace(followup.repo, default_branch="no-such-branch"))
+        with pytest.raises(Exception, match="cannot read"):
+            host_tools._enforce_public_text(broken, "gh_push_branch", {}, commits=True)
+        # Ordinary pull requests are none of this check's business.
+        other = replace(followup, workspace=replace(followup.workspace, issue_number=78))
+        host_tools._enforce_public_text(other, "gh_post_comment", {}, "The log ends after the user report.")
 
         dismiss_res = dismiss.execute(
             {"resolution": "already_fixed", "reason": "Fixed in commit abc1234 on main."},

@@ -63,6 +63,25 @@ def test_scrub_text_redacts_pii_while_preserving_code_and_versions() -> None:
         assert preserved in out
 
 
+def test_public_text_must_not_cite_the_diagnostic() -> None:
+    for text in (
+        "The report is a UI freeze (one callback running for 5 s or more) from 0.9.57 on Windows 10.",
+        "The log ends about a second after the window opened.",
+        "The macOS trace showed two input stalls.",
+        "Fails with the reported version.",
+    ):
+        assert check_public_text_for_leaks(text), text
+
+    for text in (
+        "On Direct3D 11 a window's first frame compiles every MSAA shader on the UI thread.",
+        "Seen on 0.9.57 with an RTX 5080 (driver 32.0.16) on Windows 10 with a cold shader cache.",
+        "Noted the window focus and performance report stutter in the changelog.",
+        "The failure is reported from the worker. A trace of the benchmark is not needed.",
+        "`cargo nextest run -p stencil-gfx`: 567 passed on Linux. Not run on Windows.",
+    ):
+        assert check_public_text_for_leaks(text) == [], text
+
+
 def test_scrub_text_leaves_already_scrubbed_paths_alone() -> None:
     once = scrub_text("/home/alice/actions-runner/src/a.rs and C:\\Users\\carol\\b.rs")
     assert once == "/home/<redacted>/actions-runner/src/a.rs and C:\\Users\\<redacted>\\b.rs"
