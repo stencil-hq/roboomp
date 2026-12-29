@@ -587,6 +587,25 @@ def test_pre_publish_gates_run_configured_non_js_toolchain_for_stage(
     assert captured == expected
 
 
+def test_gates_run_without_the_bots_git_identity(db: Database, tmp_path: Path) -> None:
+    """Set in the environment it would override the identity a repo's tests give their own commits."""
+    printenv = ("sh", "-c", "env | grep -E '^GIT_(AUTHOR|COMMITTER)_' && exit 1 || exit 0")
+    bindings, loop, thread = _bindings(
+        db,
+        tmp_path,
+        httpx.MockTransport(lambda _r: httpx.Response(500)),
+        repo_profile=RepoProfile(gates=(GateSpec(name="env", command=printenv, on=("open_pr",)),)),
+    )
+    bindings.workspace.repo_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        host_tools._run_pre_publish_gates(bindings, {}, tool_name="gh_open_pr", stage="open_pr", stage_label="open PR")
+        commit_env = host_tools._run_repo_command(bindings, printenv)
+    finally:
+        _stop_loop(loop, thread)
+
+    assert bindings.author_name in commit_env.stdout
+
+
 def test_pre_publish_gates_skip_package_json_gate_without_script(
     db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

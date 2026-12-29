@@ -53,6 +53,7 @@ fi
 /usr/sbin/groupadd -f -g "$((SLOT_UID_BASE - 1))" "$SLOT_GROUP"
 # No slot user is a member: the orchestrator adds this group to trusted runs only.
 /usr/sbin/groupadd -f -g "$((SLOT_UID_BASE - 2))" "${SLOT_GROUP}-cache"
+install -d -m 0755 /run/user
 for i in $(seq 1 "$MAX_SLOTS"); do
     slot_user="${SLOT_GROUP}-$i"
     slot_id=$((SLOT_UID_BASE + i - 1))
@@ -67,6 +68,9 @@ for i in $(seq 1 "$MAX_SLOTS"); do
     /usr/sbin/groupadd -f -g "$code_id" "$code_user"
     id -u "$code_user" >/dev/null 2>&1 \
         || /usr/sbin/useradd -u "$code_id" -g "$code_user" -M -N -s /usr/sbin/nologin "$code_user"
+    # XDG_RUNTIME_DIR, which no login makes for them.
+    install -d -m 0700 -o "$slot_user" -g "$slot_user" "/run/user/$slot_id"
+    install -d -m 0700 -o "$code_user" -g "$code_user" "/run/user/$code_id"
 done
 
 # Git in the clone pools runs as this user, never as root. Its uid is the
@@ -79,6 +83,8 @@ if [ "$is_proxy_role" -eq 1 ]; then
 fi
 
 mkdir -p "$WORKSPACE_ROOT/_pool" "$LOG_DIR"
+# Programs that keep secrets below TMPDIR refuse a parent others can write.
+chmod 0755 "$WORKSPACE_ROOT"
 # Slots only read the clone pools; every checkout is a repository of its own.
 chown -R "${SLOT_GROUP}-pool:$SLOT_GROUP" "$WORKSPACE_ROOT/_pool"
 chmod -R u+rwX,g+rX,g-w,o-rwx "$WORKSPACE_ROOT/_pool"

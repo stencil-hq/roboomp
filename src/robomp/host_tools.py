@@ -46,6 +46,7 @@ from robomp.sandbox import (
     is_pr_head_branch,
     populate_artifact_caches,
     rename_workspace_branch,
+    slot_session_env,
     validate_branch_slug,
     write_as_slot,
 )
@@ -296,16 +297,16 @@ def _repo_command_env(bindings: ToolBindings) -> dict[str, str]:
     host-side pre-publish gates validate a different machine than the agent saw.
     """
     if bindings.code_lease is not None:
-        return code_user.command_env(
+        overlay = _prepare_slot_runtime_env(
             bindings.workspace,
-            _prepare_slot_runtime_env(
-                bindings.workspace,
-                bindings.slot_uid,
-                workspace_config=bindings.repo_profile.workspace,
-                toolchains=bindings.repo_profile.toolchains,
-                toolchains_root=bindings.settings.toolchains_root if bindings.settings is not None else None,
-            ),
+            bindings.slot_uid,
+            workspace_config=bindings.repo_profile.workspace,
+            toolchains=bindings.repo_profile.toolchains,
+            toolchains_root=bindings.settings.toolchains_root if bindings.settings is not None else None,
         )
+        # The code user is another account: the slot's runtime directory is closed to it.
+        session = slot_session_env(code_user.code_uid(bindings.code_lease.slot_uid))
+        return code_user.command_env(bindings.workspace, overlay | session)
     env = os.environ.copy()
     for key in secret_env_keys():
         env[key] = ""
@@ -334,8 +335,13 @@ def _run_repo_command(
     *,
     timeout: float | None = None,
     extra_env: Mapping[str, str] | None = None,
+    git_identity: bool = True,
 ) -> subprocess.CompletedProcess[str]:
-    """Run a repo-local command with agent-equivalent permissions and env."""
+    """Run a repo-local command with agent-equivalent permissions and env.
+
+    `git_identity=False` leaves the bot's `GIT_AUTHOR_*` and `GIT_COMMITTER_*`
+    out: they override the identities a test suite gives its own repositories.
+    """
     if bindings.code_lease is not None:
         return code_user.run(
             bindings.code_lease,
@@ -345,6 +351,9 @@ def _run_repo_command(
             timeout=timeout,
         )
     env = _repo_command_env(bindings)
+    if not git_identity:
+        for key in _git_identity_env(bindings.author_name, bindings.author_email):
+            del env[key]
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
@@ -661,7 +670,7 @@ def _run_pre_publish_gates(
             skipped.append(gate.name)
             continue
         try:
-            proc = _run_repo_command(bindings, gate.command, timeout=gate.timeout)
+            proc = _run_repo_command(bindings, gate.command, timeout=gate.timeout, git_identity=False)
         except FileNotFoundError:
             msg = (
                 f"refusing to {stage_label}: the `{gate.name}` gate (`{cmd_str}`) is required before "

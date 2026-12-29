@@ -127,6 +127,13 @@ name = "bun"
 relpath = "bun-install"
 env = "BUN_INSTALL_CACHE_DIR"
 
+# Tern's tests create its configuration directory; the shared HOME is read-only.
+[[profiles.tern.workspace.private_caches]]
+name = "config"
+relpath = "config"
+env = "XDG_CONFIG_HOME"
+
+
 # Hardlinks/clonefile across slot users break; copy packages instead.
 [profiles.tern.workspace.home_files]
 ".bunfig.toml" = "[install]\nbackend = \"copyfile\"\n"

@@ -42,6 +42,7 @@ from robomp.sandbox import (
     _sweep_slot_tmp,
     make_branch,
     rename_workspace_branch,
+    slot_session_env,
     workspace_key,
 )
 
@@ -781,12 +782,16 @@ def test_prepare_slot_runtime_env_has_the_slot_create_missing_directories(
     monkeypatch.setattr("robomp.sandbox.platform.system", lambda: "Linux")
     monkeypatch.setattr("robomp.sandbox.os.geteuid", lambda: 0)
     monkeypatch.setattr("robomp.sandbox.subprocess.run", lambda cmd, **kwargs: calls.append((cmd, kwargs["user"])))
+    monkeypatch.setattr("robomp.sandbox._RUNTIME_ROOT", tmp_path / "run")
+    (tmp_path / "run" / "2001").mkdir(parents=True)
 
     ws = _workspace(tmp_path)
 
     env = _prepare_slot_runtime_env(ws, 2001)
 
     assert env == {
+        "SHELL": "/bin/bash",
+        "XDG_RUNTIME_DIR": str(tmp_path / "run" / "2001"),
         "TMPDIR": str(ws.root / ".omp-tmp"),
         "TMP": str(ws.root / ".omp-tmp"),
         "TEMP": str(ws.root / ".omp-tmp"),
@@ -874,6 +879,21 @@ def test_prepare_slot_runtime_env_wraps_path_with_toolchain_dirs(
         toolchains_root=root,
     )
     assert env["PATH"] == os.pathsep.join([str(node_bin), str(prepend), "/opt/repo/bin", str(append)])
+
+
+def test_slot_session_env_gives_only_real_slots_a_shell_and_their_runtime_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("robomp.sandbox._RUNTIME_ROOT", tmp_path)
+    (tmp_path / "2001").mkdir()
+
+    monkeypatch.setattr("robomp.sandbox._slot_permissions_active", lambda _uid: False)
+    assert slot_session_env(2001) == {}
+
+    monkeypatch.setattr("robomp.sandbox._slot_permissions_active", lambda _uid: True)
+    assert slot_session_env(2001) == {"SHELL": "/bin/bash", "XDG_RUNTIME_DIR": str(tmp_path / "2001")}
+    # An image whose entrypoint made none: programs then use their own fallback.
+    assert slot_session_env(2002) == {"SHELL": "/bin/bash"}
 
 
 def test_prepare_slot_runtime_env_leaves_path_alone_without_toolchain_dirs(

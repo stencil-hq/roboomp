@@ -503,6 +503,26 @@ os.kill(-1, 9)
 # Directories any slot can leave files in: world-writable, shared by the container.
 _SHARED_TMP_ROOTS = tuple(map(Path, ("/tmp", "/var/tmp", "/dev/shm", "/run/lock", "/dev/mqueue")))
 
+# Each slot's private runtime directory, made by entrypoint.sh as a login would.
+# It is not in the workspace because programs put Unix sockets there, whose
+# paths hold at most 108 bytes.
+_RUNTIME_ROOT = Path("/run/user")
+
+
+def slot_session_env(uid: int | None) -> dict[str, str]:
+    """What a login gives a user's programs and slot users never get: a shell and a runtime directory.
+
+    Slot accounts are `nologin`, so a program that starts "the user's shell"
+    without `SHELL` would start `/usr/sbin/nologin`.
+    """
+    if not _slot_permissions_active(uid):
+        return {}
+    env = {"SHELL": "/bin/bash"}
+    runtime_dir = _RUNTIME_ROOT / str(uid)
+    if runtime_dir.is_dir():
+        env["XDG_RUNTIME_DIR"] = str(runtime_dir)
+    return env
+
 
 def _reap_slot(slot_uid: int | None) -> None:
     """Kill a slot UID's leftover processes, then delete its files in `/tmp` and the like.
@@ -532,7 +552,7 @@ def _reap_slot(slot_uid: int | None) -> None:
             timeout=_REAP_TIMEOUT,
         )
         time.sleep(0.02)
-    for tmp_root in _SHARED_TMP_ROOTS:
+    for tmp_root in (*_SHARED_TMP_ROOTS, _RUNTIME_ROOT / str(slot_uid)):
         if tmp_root.is_dir():
             _sweep_slot_tmp(slot_uid, tmp_root)
 
@@ -687,6 +707,7 @@ def _prepare_slot_runtime_env(
         "XDG_DATA_HOME": str(xdg_data),
         "XDG_STATE_HOME": str(xdg_state),
         "XDG_CACHE_HOME": str(xdg_cache),
+        **slot_session_env(slot_uid),
     }
     if workspace_config is not None:
         for pc in workspace_config.private_caches:
