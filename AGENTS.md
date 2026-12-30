@@ -14,7 +14,7 @@ Webhook → durable queue → async dispatcher → per-issue git checkout → om
 4. `queue.WorkerPool._dispatch_loop` atomically claims `state='queued'` rows under `BEGIN IMMEDIATE`, guarded by an in-process `_inflight` set keyed by `issue_key`. Issue work serializes per issue; release work serializes per repo under `<repo>#release`. Cap: `ROBOMP_MAX_CONCURRENCY` (default 8).
 5. `sandbox.SandboxManager.ensure_workspace()` produces issue checkouts at `/data/workspaces/<owner>__<repo>__<n>/repo` on deterministic `farm/<8hex>/<slug>` branches. `ensure_release_workspace()` reuses `<owner>__<repo>__release/repo` on the default branch with a per-tag session.
 6. `tasks.*` dispatchers build `TaskInputs` and call `worker.run_task()` which spawns `omp --mode rpc` with `cwd=worktree` (a contributor's PR head: from an empty root-owned directory with `--cwd=worktree --untrusted-project`, see `agent_launch.py`), persistent `session_dir`, and a randomly-picked task-appropriate model pool. Existing `<session_dir>/*.jsonl` resumes with `--continue`.
-7. Inside the subprocess the agent uses **built-in omp tools** (read/edit/write/bash/lsp, scoped to the worktree) and **host tools** from `host_tools.py` (the only surface allowed to mutate GitHub or write audit rows).
+7. Inside the subprocess the agent uses **built-in omp tools** (read/edit/write/bash/lsp; on a contributor's PR head only `todo`, with `read_file`/`search_files`/`list_files`/`run_code` as host tools instead) and **host tools** from `host_tools.py` (the only surface allowed to mutate GitHub or write audit rows).
 8. Success → event `state='done'`. Exception → `state='failed'` with a credential-redacted traceback in `events.last_error`. The `_inflight` slot is released either way.
 
 ## Caching

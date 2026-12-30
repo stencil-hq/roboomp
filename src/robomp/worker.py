@@ -332,9 +332,10 @@ def _task_timeout(settings: Settings, repo_profile: RepoProfile, task_kind: str)
     return settings.task_timeout_seconds
 
 
-# All a run on a contributor's checkout gets of omp's own tools. None of them
-# starts a process there; commands go through the `run_code` host tool.
-_UNTRUSTED_TOOLS = ("read", "grep", "glob", "todo")
+# All a run on a contributor's checkout gets of omp's own tools. omp's file
+# tools open any path or URL, so host tools read the pull request instead, and
+# commands go through `run_code`.
+_UNTRUSTED_TOOLS = ("todo",)
 
 
 def _verdict_opens_pr(inputs: TaskInputs, bindings: ToolBindings) -> bool:

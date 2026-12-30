@@ -230,6 +230,13 @@ def test_system_append_routes_push_refusal_to_maintainer_comment_only() -> None:
     assert "or use `mark_unable_to_reproduce`" not in out
 
 
+@pytest.mark.parametrize(("branch", "contributor"), [("review/pr-7", True), ("farm/abc/test", False)])
+def test_system_append_names_the_file_tools_the_run_has(branch: str, contributor: bool) -> None:
+    out = persona.system_append(repo=_Repo(), issue=_Issue(), workspace=_Workspace(branch=branch), bot_login="Svitter")
+    assert ("`read_file`/`search_files`/`list_files`" in out) is contributor
+    assert ("`read`/`search`/`lsp`" in out) is not contributor
+
+
 def test_system_append_pr_review_renders_configured_bot_login() -> None:
     out = persona.system_append_pr_review(
         repo=_Repo(),

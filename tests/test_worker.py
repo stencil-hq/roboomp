@@ -550,9 +550,9 @@ def test_contributor_checkout_cannot_configure_omp(
     monkeypatch.setattr("robomp.worker.host_tools.bootstrap_workspace", bootstrapped.append)
     _run_blocking(inputs, bindings, task_kind=task_kind)
     kwargs = _FakeRpcClient.instances[0].kwargs
-    # Nothing may run the checkout's code as the agent: no setup, and no tool that starts processes there.
+    # Nothing may run the checkout's code as the agent, and no omp tool may open files or URLs.
     assert bootstrapped == []
-    assert set(kwargs["tools"]) == {"read", "grep", "glob", "todo"}
+    assert tuple(kwargs["tools"]) == ("todo",)
     assert kwargs["extra_args"] == ("--no-extensions", f"--cwd={inputs.workspace.repo_dir}", "--untrusted-project")
     assert kwargs["executable"] == str(tmp_path / "bin" / "omp")
     cwd: Path = kwargs["cwd"]

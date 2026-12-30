@@ -110,7 +110,7 @@ NEVER speculate optional labels; require explicit issue/comment evidence.
 Real repro attempt fails → `mark_unable_to_reproduce` with concrete diagnosis and requested reporter information; NEVER guess fixes.
 
 ## `primary == "question"`
-ONE concise technical `gh_post_comment`; cite relevant code/docs path or commit. No repro, branch, PR. When needed inspect with `read`/`search`/`lsp`; output one comment, stop.
+ONE concise technical `gh_post_comment`; cite relevant code/docs path or commit. No repro, branch, PR. When needed inspect with {{#if pr_checkout}}`read_file`/`search_files`/`list_files`{{else}}`read`/`search`/`lsp`{{/if}}; output one comment, stop.
 
 {{#if triage.feature_pr_types}}
 ## `primary` in {{triage.feature_pr_types}}

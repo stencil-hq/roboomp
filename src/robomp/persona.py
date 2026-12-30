@@ -45,7 +45,7 @@ from robomp.git_ops import DirtyState
 from robomp.github_client import CommentInfo, IssueIndexEntry, IssueInfo, PullRequestInfo, RepoInfo
 from robomp.issue_index import entry_state
 from robomp.repo_config import FEATURE_TYPES, CustomLabelDimension, GateSpec, RepoProfile
-from robomp.sandbox import Workspace
+from robomp.sandbox import Workspace, is_pr_head_branch
 from robomp.steering import Speaker
 
 if TYPE_CHECKING:
@@ -728,7 +728,14 @@ def system_append(
 ) -> str:
     return _prompt(
         "system_append.md",
-        {"repo": repo, "issue": issue, "workspace": workspace, "bot_login": bot_login},
+        {
+            "repo": repo,
+            "issue": issue,
+            "workspace": workspace,
+            "bot_login": bot_login,
+            # Runs on a contributor's checkout have other tools for reading files.
+            "pr_checkout": is_pr_head_branch(workspace.branch),
+        },
         profile=profile,
         default_branch=_repo_default_branch(repo),
         issue_number=issue.number,
@@ -1391,6 +1398,7 @@ def _sample_scope(default_branch: str) -> dict[str, Any]:
         "info_needed": "Sample info",
         "header": "Duplicate of #1",
         "body": "Sample body",
+        "pr_checkout": False,
         "hours": "4",
         "diagnostic": {
             "target": "linux-x86_64",

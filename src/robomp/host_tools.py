@@ -13,12 +13,14 @@ import os
 import re
 import stat
 import subprocess
+import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
-from contextlib import suppress
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import closing, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from itertools import chain
 from pathlib import Path
 from typing import Any, NoReturn
 from urllib.parse import unquote
@@ -30,7 +32,7 @@ from robomp.artifact_cache import ArtifactCache, _match_required_files
 from robomp.artifact_cache import compute_key as artifact_compute_key
 from robomp.config import Settings
 from robomp.db import Database, IssueState, issue_key
-from robomp.git_ops import GitCommandError, HeadDriftError, secret_env_keys
+from robomp.git_ops import GitCommandError, HeadDriftError, git_env, secret_env_keys
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import IMAGE_EXTENSIONS, GitHubError, IssueInfo, PullRequestFileInfo, RepoInfo
 from robomp.intake import public_forbidden_tokens, resolve_intake_runtime
@@ -2045,6 +2047,317 @@ def _build_run_code(bindings: ToolBindings) -> HostTool[Any, Any]:
     )
 
 
+# ---------- read_file, search_files, list_files ----------
+# How the agent reads a contributor's checkout. omp's own file tools open any
+# path the slot user can, including omp's own environment and session. These
+# read only the objects of the head commit, so there is no path to leave by.
+_HEAD_GIT_TIMEOUT = 60.0
+_HEAD_CHUNK = 64 * 1024
+_HEAD_OUTPUT_LIMIT = 30_000
+_HEAD_LINE_LIMIT = 2_000
+_HEAD_NAME_LIMIT = 4_096
+_SEARCH_LINE_LIMIT = 500
+_SEARCH_MAX_MATCHES = 200
+_LIST_MAX_NAMES = 1_000
+# git calls a file binary when its first 8000 bytes hold a NUL.
+_BINARY_PROBE = 8_000
+_EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+_NAME_SUFFIXES = {"040000": "/", "120000": " (symlink)", "160000": " (submodule)"}
+
+
+def _head_git(bindings: ToolBindings, args: list[str], *, ok: tuple[int, ...] = (0,)) -> Iterator[bytes]:
+    """Stream the output of a git command as the slot; closing the generator kills git.
+
+    git runs inside `.git` and without an index, away from the pull request's
+    `.gitattributes`: those could declare source files binary and so hide them
+    from a search.
+    """
+    cmd = ["git", "--git-dir=.", "--bare", *args]
+    repo_dir = bindings.workspace.repo_dir
+    expired = threading.Event()
+    with tempfile.TemporaryFile() as errors:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=repo_dir / ".git",
+            # No such index exists, which git takes for an empty one. Some newer gits
+            # read attributes from HEAD in a bare repository.
+            env=git_env(repo_dir) | {"GIT_INDEX_FILE": "no-index", "GIT_ATTR_SOURCE": _EMPTY_TREE},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=errors,
+            **_slot_subprocess_kwargs(bindings.slot_uid, slot_group=_slot_group(bindings)),
+        )
+        assert proc.stdout is not None
+
+        def expire() -> None:
+            expired.set()
+            proc.kill()
+
+        timer = threading.Timer(_HEAD_GIT_TIMEOUT, expire)
+        timer.daemon = True
+        timer.start()
+        try:
+            while chunk := proc.stdout.read(_HEAD_CHUNK):
+                yield chunk
+            code = proc.wait()
+        finally:
+            timer.cancel()
+            proc.kill()
+            proc.stdout.close()
+            proc.wait()
+        if expired.is_set():
+            raise subprocess.TimeoutExpired(cmd, _HEAD_GIT_TIMEOUT)
+        if code not in ok:
+            errors.seek(0)
+            raise GitCommandError(cmd, code, "", errors.read(2_000).decode("utf-8", "replace"))
+
+
+def _head_fields(chunks: Iterable[bytes], delimiters: tuple[bytes, ...], limit: int) -> Iterator[tuple[bytes, bool]]:
+    """Split a stream into fields ended by each delimiter in turn.
+
+    Yields at most `limit` bytes of each field and whether more was dropped, so
+    one endless line cannot fill the memory.
+    """
+    kept = bytearray()
+    size = 0
+    turn = 0
+    for chunk in chunks:
+        at = 0
+        while True:
+            end = chunk.find(delimiters[turn], at)
+            stop = len(chunk) if end < 0 else end
+            kept += chunk[at : min(stop, at + limit - len(kept))]
+            size += stop - at
+            if end < 0:
+                break
+            yield bytes(kept), size > limit
+            kept.clear()
+            size = 0
+            turn = (turn + 1) % len(delimiters)
+            at = end + 1
+    if size:
+        yield bytes(kept), size > limit
+
+
+def _head_path(value: Any) -> str:
+    """Normalize a repository-relative path or glob; the repository root is ''."""
+    if not isinstance(value, str):
+        raise ValueError("the path must be a string.")
+    _require_argv_text(value)
+    if value.startswith("/"):
+        raise ValueError("give a path relative to the repository root; only files of the pull request can be read.")
+    parts = [part for part in value.split("/") if part not in ("", ".")]
+    if ".." in parts:
+        raise ValueError("'..' is not allowed; give a path relative to the repository root.")
+    return "/".join(parts)
+
+
+def _require_argv_text(value: str) -> None:
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("the argument is not valid Unicode text.") from None
+    if b"\0" in encoded:
+        raise ValueError("the argument contains a NUL character.")
+
+
+def _head_pathspec(value: Any) -> list[str]:
+    """Arguments limiting git to a path or glob. git reads no magic after the prefix given here."""
+    path = _head_path(value) if value is not None else ""
+    return ["--", f":(glob){path}"] if path else ["--"]
+
+
+def _shown_name(name: bytes) -> str:
+    """A file name on one line; quoted when it holds a newline or other invisible characters."""
+    text = name.decode("utf-8", "replace")
+    return text if text.isprintable() else json.dumps(text)
+
+
+def _shown_line(line: bytes, cut: bool) -> str:
+    return line.decode("utf-8", "replace") + (" … [line cut]" if cut else "")
+
+
+def _render_names(entries: Iterable[tuple[str, bytes]]) -> tuple[list[str], int]:
+    """Lines for the (mode, name) pairs that fit in one answer, and how many there are in all."""
+    lines: list[str] = []
+    used = total = 0
+    for mode, name in entries:
+        total += 1
+        if len(lines) < _LIST_MAX_NAMES and used < _HEAD_OUTPUT_LIMIT:
+            line = _shown_name(name) + _NAME_SUFFIXES.get(mode, "")
+            lines.append(line)
+            used += len(line) + 1
+    return lines, total
+
+
+def _line_number(args: Mapping[str, Any], name: str) -> int | None:
+    value = args.get(name)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"'{name}' must be a line number, starting at 1.")
+    return value
+
+
+def _read_head_file(bindings: ToolBindings, args: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+    path = _head_path(args.get("path"))
+    start = _line_number(args, "start_line") or 1
+    end = _line_number(args, "end_line")
+    if end is not None and end < start:
+        raise ValueError("'end_line' is before 'start_line'.")
+
+    mode, kind, oid, size = "040000", "tree", "HEAD", "-"
+    if path:
+        lookup = ["--literal-pathspecs", "ls-tree", "-z", "-l", "HEAD", "--", path]
+        with closing(_head_git(bindings, lookup)) as chunks:
+            entry = next(_head_fields(chunks, (b"\0",), _HEAD_NAME_LIMIT), None)
+        if entry is None:
+            raise ValueError(f"the pull request's head commit has no {path!r}.")
+        mode, kind, oid, size = entry[0].partition(b"\t")[0].decode("ascii").split()
+    name = _shown_name(path.encode("utf-8")) or "."
+
+    if kind == "commit":
+        return f"{name} is a submodule at commit {oid}; its files are not in this repository.", {"kind": "submodule"}
+    if kind == "tree":
+        with closing(_head_git(bindings, ["ls-tree", "-z", oid])) as chunks:
+            entries = (field.partition(b"\t") for field, _ in _head_fields(chunks, (b"\0",), _HEAD_NAME_LIMIT))
+            names, total = _render_names((meta[:6].decode("ascii"), entry_name) for meta, _, entry_name in entries)
+        note = [] if len(names) == total else [f"[{total - len(names)} more; use list_files with a glob]"]
+        return "\n".join([f"{name} is a directory with {total} entries:", *names, *note]), {"kind": "directory"}
+
+    with closing(_head_git(bindings, ["cat-file", "blob", oid])) as chunks:
+        first = next(chunks, b"")
+        if mode == "120000":
+            target = _shown_name(first[:_HEAD_NAME_LIMIT])
+            return f"{name} is a symlink to {target} (not followed).", {"kind": "symlink"}
+        if not first:
+            return f"{name} is empty.", {"kind": "file", "lines": 0}
+        if b"\0" in first[:_BINARY_PROBE]:
+            return f"{name} is a binary file of {size} bytes.", {"kind": "binary"}
+        lines: list[str] = []
+        used = number = 0
+        note = ""
+        for number, (line, cut) in enumerate(_head_fields(chain((first,), chunks), (b"\n",), _HEAD_LINE_LIMIT), 1):
+            if number < start:
+                continue
+            if end is not None and number > end:
+                break
+            if used >= _HEAD_OUTPUT_LIMIT:
+                note = f"\n[output limit reached; read on with start_line={number}]"
+                break
+            lines.append(f"{number}:{_shown_line(line, cut)}")
+            used += len(lines[-1]) + 1
+    if not lines:
+        raise ValueError(f"{name} has only {number} lines.")
+    return f"{name} ({size} bytes)\n" + "\n".join(lines) + note, {"kind": "file", "lines": len(lines)}
+
+
+def _search_head_files(bindings: ToolBindings, args: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+    pattern = args.get("pattern")
+    if not isinstance(pattern, str) or not pattern:
+        raise ValueError("search_files requires a non-empty 'pattern'.")
+    _require_argv_text(pattern)
+    if "\n" in pattern:
+        raise ValueError("'pattern' matches within one line and cannot contain a newline.")
+    cmd = ["grep", "--perl-regexp", "--line-number", "--null", "-I", "--full-name", "--threads=2"]
+    # The clone's config must not change the output format parsed below.
+    cmd += ["--no-color", "--no-column", "--no-heading", "--no-break", "--no-textconv", "--no-recurse-submodules"]
+    if args.get("ignore_case"):
+        cmd.append("--ignore-case")
+    cmd += ["-e", pattern, "HEAD", *_head_pathspec(args.get("path"))]
+
+    lines: list[str] = []
+    used = matches = 0
+    note = ""
+    current: bytes | None = None
+    with closing(_head_git(bindings, cmd, ok=(0, 1))) as chunks:
+        fields = _head_fields(chunks, (b"\0", b"\0", b"\n"), _HEAD_NAME_LIMIT)
+        for (name, _), (number, _), (line, cut) in zip(fields, fields, fields, strict=False):
+            if matches >= _SEARCH_MAX_MATCHES or used >= _HEAD_OUTPUT_LIMIT:
+                note = f"\n[stopped after {matches} matches; narrow 'pattern' or 'path' to see the rest]"
+                break
+            if name != current:
+                current = name
+                lines.append(_shown_name(name.removeprefix(b"HEAD:")))
+                used += len(lines[-1]) + 1
+            cut = cut or len(line) > _SEARCH_LINE_LIMIT
+            lines.append(f"{number.decode('ascii')}:{_shown_line(line[:_SEARCH_LINE_LIMIT], cut)}")
+            used += len(lines[-1]) + 1
+            matches += 1
+    if not matches:
+        return "No matches in the pull request's head commit.", {"matches": 0}
+    return "\n".join(lines) + note, {"matches": matches}
+
+
+def _list_head_files(bindings: ToolBindings, args: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+    # `ls-tree` knows no globs; comparing with the empty tree lists every file and does.
+    cmd = ["diff-tree", "-r", "-z", "--raw", "--no-renames", _EMPTY_TREE, "HEAD", *_head_pathspec(args.get("glob"))]
+    with closing(_head_git(bindings, cmd)) as chunks:
+        fields = _head_fields(chunks, (b"\0",), _HEAD_NAME_LIMIT)
+        # Each name follows a field like `:000000 100644 <old id> <new id> A`.
+        names, total = _render_names(
+            (meta.split()[1].decode("ascii"), name) for (meta, _), (name, _) in zip(fields, fields, strict=False)
+        )
+    if not total:
+        return "No files match in the pull request's head commit.", {"files": 0}
+    note = [] if len(names) == total else [f"[{total - len(names)} more; narrow 'glob' to see them]"]
+    return "\n".join([*names, *note]), {"files": total}
+
+
+def _build_head_tools(bindings: ToolBindings) -> tuple[HostTool[Any, Any], ...]:
+    def tool(
+        name: str,
+        run: Callable[[ToolBindings, Mapping[str, Any]], tuple[str, dict[str, Any]]],
+        parameters: Mapping[str, str],
+        required: list[str],
+    ) -> HostTool[Any, Any]:
+        def execute(args: dict[str, Any], _ctx: HostToolContext[Any]) -> str:
+            try:
+                text, summary = run(bindings, args)
+            except subprocess.TimeoutExpired:
+                error = f"{name} was stopped after {_HEAD_GIT_TIMEOUT:.0f}s; use a simpler pattern or a narrower path."
+            except GitCommandError as exc:
+                error = f"{name} failed: {exc.stderr.strip() or exc}"
+            except (OSError, ValueError) as exc:
+                error = f"{name}: {exc}"
+            else:
+                _audit(bindings, name, args, result=summary)
+                return text
+            _audit(bindings, name, args, error=error)
+            _raise_command(error)
+
+        return host_tool(
+            name=name,
+            description=_tool_description(bindings, name),
+            parameters={
+                "type": "object",
+                "properties": {
+                    key: {"type": kind, "description": _param_description(bindings, name, key)}
+                    for key, kind in parameters.items()
+                },
+                "required": required,
+                "additionalProperties": False,
+            },
+            execute=execute,
+        )
+
+    return (
+        tool(
+            "read_file",
+            _read_head_file,
+            {"path": "string", "start_line": "integer", "end_line": "integer"},
+            ["path"],
+        ),
+        tool(
+            "search_files",
+            _search_head_files,
+            {"pattern": "string", "path": "string", "ignore_case": "boolean"},
+            ["pattern"],
+        ),
+        tool("list_files", _list_head_files, {"glob": "string"}, []),
+    )
+
+
 # ---------- fetch_issue_thread ----------
 def _build_fetch_thread(bindings: ToolBindings) -> HostTool[Any, Any]:
     """Read an issue/PR thread of the current repo: the originating issue, or
@@ -3407,9 +3720,10 @@ def _build_classify_issue(bindings: ToolBindings) -> HostTool[Any, Any]:
 def build(bindings: ToolBindings) -> tuple[HostTool[Any, Any], ...]:
     """Return the full set of host tools bound to one task's context.
 
-    The toolset is intentionally identical across all task kinds so the LLM
+    The toolset is intentionally identical across task kinds so the LLM
     prompt cache stays warm across triage → follow-up → PR-conversation
-    transitions. Triage tools (`classify_issue`, `set_issue_labels`) enforce
+    transitions. Only a run on a contributor's checkout gets more: the tools
+    that replace omp's own for reading files. Triage tools (`classify_issue`, `set_issue_labels`) enforce
     their own scope at execution time — see the `inbound_is_pr` and
     already-classified guards inside `_build_classify_issue` /
     `_build_set_issue_labels`.
@@ -3439,6 +3753,7 @@ def build(bindings: ToolBindings) -> tuple[HostTool[Any, Any], ...]:
         _build_search_issues(bindings),
         _build_search_commits(bindings),
         _build_search_notes(bindings),
+        *(_build_head_tools(bindings) if bindings.review_mode else ()),
     )
     return tuple(_track_entry(bindings, tool) for tool in tools)
 
