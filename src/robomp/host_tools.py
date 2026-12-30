@@ -1334,7 +1334,14 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
                     "Follow the template in the system prompt verbatim."
                 )
         if bindings.intake is not None:
-            _enforce_public_text(bindings, "gh_open_pr", args, title, body, commits=True)
+            try:
+                slug = validate_branch_slug(args.get("branch_slug"))
+            except ValueError as exc:
+                msg = f"gh_open_pr rejected branch_slug: {exc}"
+                _audit(bindings, "gh_open_pr", args, error=msg)
+                _raise_command(msg)
+            _enforce_public_text(bindings, "gh_open_pr", args, title, body, slug, commits=True)
+            _name_intake_branch(bindings, args, slug)
         elif template.require_closing_keyword:
             # GitHub closes the linked issue on merge only when one of
             # `Fixes / Closes / Resolves #<n>` is present in the PR body.
@@ -1410,29 +1417,61 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
         _audit(bindings, "gh_open_pr", args, result=result)
         return f"opened #{pr.number}: {pr.html_url}"
 
+    properties: dict[str, Any] = {
+        "title": {"type": "string"},
+        "body": {
+            "type": "string",
+            "description": _param_description(bindings, "gh_open_pr", "body"),
+        },
+        "base": {
+            "type": "string",
+            "description": _param_description(bindings, "gh_open_pr", "base"),
+        },
+        "draft": {"type": "boolean", "default": False},
+        "skip_gates": _skip_gates_param(bindings, "gh_open_pr"),
+    }
+    required = ["title", "body"]
+    if bindings.intake is not None:
+        properties["branch_slug"] = {
+            "type": "string",
+            "description": _param_description(bindings, "gh_open_pr", "branch_slug"),
+        }
+        required.append("branch_slug")
     return host_tool(
         name="gh_open_pr",
         description=_tool_description(bindings, "gh_open_pr"),
         parameters={
             "type": "object",
-            "properties": {
-                "title": {"type": "string"},
-                "body": {
-                    "type": "string",
-                    "description": _param_description(bindings, "gh_open_pr", "body"),
-                },
-                "base": {
-                    "type": "string",
-                    "description": _param_description(bindings, "gh_open_pr", "base"),
-                },
-                "draft": {"type": "boolean", "default": False},
-                "skip_gates": _skip_gates_param(bindings, "gh_open_pr"),
-            },
-            "required": ["title", "body"],
+            "properties": properties,
+            "required": required,
             "additionalProperties": False,
         },
         execute=execute,
     )
+
+
+def _name_intake_branch(bindings: ToolBindings, args: Mapping[str, Any], slug: str) -> None:
+    """Rename a diagnostic run's branch to `slug` before `gh_open_pr` pushes it.
+
+    The run starts on a placeholder named after the diagnostic kind, since the
+    change is unknown until the PR is written. A branch origin already has keeps
+    its name: renaming it would strand what was pushed.
+    """
+    branch = bindings.workspace.branch
+    tracking = f"refs/remotes/origin/{branch}"
+    if _run_repo_command(bindings, ["git", "rev-parse", "--verify", "--quiet", tracking]).returncode == 0:
+        return
+    try:
+        rename_workspace_branch(
+            bindings.workspace,
+            slug,
+            slot_uid=bindings.slot_uid,
+            branch_prefix=bindings.repo_profile.pr_template.branch_prefix,
+        )
+    except (ValueError, GitCommandError) as exc:
+        msg = f"gh_open_pr could not rename branch {branch!r}: {exc}"
+        _audit(bindings, "gh_open_pr", args, error=msg)
+        _raise_command(msg)
 
 
 # ---------- gh_request_review ----------

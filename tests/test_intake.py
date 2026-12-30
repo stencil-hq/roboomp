@@ -311,22 +311,42 @@ def test_intake_host_tools_pr_guard_and_dismiss(env: None, db: Database, tmp_pat
         class _Ctx:
             tool_call_id = "call-1"
 
+        slug = {"branch_slug": "guard-zero-width"}
         for bad_body in (
             "## Repro\nFrom user report.\n## Cause\nx\n## Fix\ny\n## Verification\nz",
             f"## Repro\nKey {secret_key}\n## Cause\nx\n## Fix\ny\n## Verification\nz",
             "## Repro\nPath /Users/alice/app\n## Cause\nx\n## Fix\ny\n## Verification\nz",
         ):
             with pytest.raises(Exception, match="privacy/hygiene"):
-                open_pr.execute({"title": "fix: guard zero width", "body": bad_body}, _Ctx())  # type: ignore[arg-type]
+                open_pr.execute({"title": "fix: guard zero width", "body": bad_body, **slug}, _Ctx())  # type: ignore[arg-type]
 
         clean_body = "## Repro\nRegression test.\n## Cause\nZero width.\n## Fix\nGuard.\n## Verification\nPassed."
-        res = open_pr.execute({"title": "fix: guard zero width", "body": clean_body}, _Ctx())  # type: ignore[arg-type]
+        placeholder = ws.branch
+        for bad_slug in ({}, {"branch_slug": "Guard Zero"}, {"branch_slug": f"guard-{secret_key}"}):
+            with pytest.raises(Exception, match="branch_slug|privacy/hygiene"):
+                open_pr.execute({"title": "fix: guard zero width", "body": clean_body, **bad_slug}, _Ctx())  # type: ignore[arg-type]
+        assert ws.branch == placeholder
+
+        res = open_pr.execute({"title": "fix: guard zero width", "body": clean_body, **slug}, _Ctx())  # type: ignore[arg-type]
         assert "#77" in res
         assert ictx.pr_number == 77
         assert ictx.pr_url == "https://github.com/octo/widget/pull/77"
+        named = placeholder.rsplit("/", 1)[0] + "/guard-zero-width"
+        assert ws.branch == named
+        assert [pr["head"] for pr in github.opened_prs] == [named]
+        pushed = subprocess.run(
+            ["git", "-C", str(bare), "for-each-ref", "--format=%(refname)", "refs/heads/farm"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.split()
+        assert pushed == [f"refs/heads/{named}"]
         pr_issue = db.find_issue_by_pr("octo/widget", 77)
         assert pr_issue is not None
-        assert pr_issue.branch == ws.branch
+        assert pr_issue.branch == named
+        # Once origin has the branch, another name would strand what was pushed.
+        host_tools._name_intake_branch(bindings, slug, "another-name")
+        assert ws.branch == named
 
         (ws.repo_dir / "app.txt").write_text("v3\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(ws.repo_dir), "add", "app.txt"], check=True)
@@ -336,7 +356,7 @@ def test_intake_host_tools_pr_guard_and_dismiss(env: None, db: Database, tmp_pat
             capture_output=True,
         )
         with pytest.raises(Exception, match="commit message"):
-            open_pr.execute({"title": "fix: clean title", "body": clean_body}, _Ctx())  # type: ignore[arg-type]
+            open_pr.execute({"title": "fix: clean title", "body": clean_body, **slug}, _Ctx())  # type: ignore[arg-type]
 
         # The agent may push before it opens the PR: its commits are checked there too.
         with pytest.raises(Exception, match="commit message"):

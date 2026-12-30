@@ -57,6 +57,7 @@ description = "Open a PR from the workspace branch against `{{default_branch}}`.
 [gh_open_pr.parameters]
 body = "Markdown body. MUST follow the system prompt's PR body template for the issue's classification.{{#if pr_template.require_closing_keyword}} MUST include a closing keyword for the originating issue (e.g. `Fixes #N`).{{/if}} Embed worktree images (e.g. before/after screenshots) by repo-relative path (`![alt](shots/after.png)` or `<img src=\"shots/after.png\">`; png/jpg/jpeg/gif/webp); they are uploaded and the links rewritten. An invalid image reference fails the call with nothing posted."
 base = "Optional base branch override (default: `{{default_branch}}`)."
+branch_slug = "Kebab-case slug naming the change, 1-50 chars `[a-z0-9-]`, no leading/trailing/double hyphen (e.g. `skip-empty-chat-branches`, `cache-glyph-atlas-lookups`). Replaces the placeholder slug in the working branch name before the first push. Name what the PR changes, not the diagnostic kind: never `fix-crash` or `optimize-perf`."
 skip_gates = "Names of pre-publish gates to bypass{{#if gates.has_open_pr}} (gates: {{gates.open_pr}}){{/if}}; every other gate still runs. Name ONLY a gate whose failure you verified exists on `{{default_branch}}` and is NOT caused by your diff. Document each in the PR body (e.g. ``Skipped pre-publish gate `<name>`: `<command>` fails on `{{default_branch}}` due to <link>``). Dirty-tree gate still runs."
 
 [gh_request_review]
