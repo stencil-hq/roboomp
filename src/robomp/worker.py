@@ -18,7 +18,6 @@ import json
 import logging
 import os
 import random
-import shutil
 import stat
 import sys
 import threading
@@ -170,7 +169,6 @@ def _resolve_pragma_overrides(
 
 
 _AGENT_HOME = Path("/srv/agent-home")
-_AGENT_HOME_STAGE = Path("/srv/agent-home-stage")
 
 
 def _resolve_agent_home(settings: Settings) -> Path | None:
@@ -183,63 +181,6 @@ def _resolve_agent_home(settings: Settings) -> Path | None:
     if settings.agent_home_dir is not None:
         return settings.agent_home_dir
     return _AGENT_HOME if _AGENT_HOME.is_dir() else None
-
-
-def _stage_agent_home(agent_home: Path) -> None:
-    """Copy late-appearing staged agent config into the runtime HOME."""
-    if not _AGENT_HOME_STAGE.exists():
-        return
-
-    for rel in (Path(".agent"), Path(".omp/agent")):
-        src = _AGENT_HOME_STAGE / rel
-        if not src.exists():
-            continue
-
-        dst = agent_home / rel
-        try:
-            if os.path.lexists(dst):
-                if dst.is_dir() and not dst.is_symlink():
-                    shutil.rmtree(dst)
-                else:
-                    dst.unlink()
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(src, dst, dirs_exist_ok=True)
-        except OSError as exc:
-            log.warning("Failed to stage agent home path %s: %s", rel, exc)
-
-    chown_to_root = os.geteuid() == 0
-    for root, dirs, files in os.walk(agent_home):
-        root_path = Path(root)
-        if root_path == agent_home / ".omp":
-            # ~/.omp/run is slot-writable daemon presence state, not template
-            # config; keep it out of the read-only normalization below.
-            dirs[:] = [d for d in dirs if d != "run"]
-        try:
-            # `robomp provision` decides who may enter the HOME itself.
-            if root_path != agent_home:
-                root_path.chmod(0o755)
-                if chown_to_root:
-                    os.chown(root_path, 0, 0)
-        except OSError as exc:
-            log.warning("Failed to normalize agent home directory %s: %s", root_path, exc)
-
-        for name in dirs:
-            path = root_path / name
-            try:
-                path.chmod(0o755)
-                if chown_to_root:
-                    os.chown(path, 0, 0)
-            except OSError as exc:
-                log.warning("Failed to normalize agent home directory %s: %s", path, exc)
-
-        for name in files:
-            path = root_path / name
-            try:
-                path.chmod(0o644)
-                if chown_to_root:
-                    os.chown(path, 0, 0)
-            except OSError as exc:
-                log.warning("Failed to normalize agent home file %s: %s", path, exc)
 
 
 def _ensure_agent_run_dir(agent_home: Path, slot_group: str) -> None:
@@ -287,7 +228,6 @@ def _build_extra_env(settings: Settings) -> dict[str, str]:
     """
     agent_home = _resolve_agent_home(settings)
     if agent_home is not None and agent_home.is_dir():
-        _stage_agent_home(agent_home)
         _ensure_agent_run_dir(agent_home, settings.slot_group)
     else:
         agent_home = None
