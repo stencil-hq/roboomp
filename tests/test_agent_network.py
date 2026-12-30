@@ -52,9 +52,15 @@ def test_gateway_urls_reads_staged_models_and_the_broker(tmp_path: Path) -> None
         encoding="utf-8",
     )
     broker = GatewayConfig(type="omp-broker", url="http://broker:8765")
-    assert gateway_urls(tmp_path, broker) == {
+    assert gateway_urls(tmp_path, broker, relay_port=8082) == {
         "http://auth-gateway:4000",
         "https://gw.example/v1",
         "http://broker:8765",
     }
-    assert gateway_urls(None, None) == set()
+    assert gateway_urls(None, None, relay_port=8082) == set()
+
+
+def test_a_relayed_gateway_is_closed_to_agents() -> None:
+    broker = GatewayConfig(type="omp-broker", url="http://broker:8765", token_env="BROKER_TOKEN")
+    urls = gateway_urls(None, broker, relay_port=8082)
+    assert allowed_destinations(urls, [DEFAULT, LLM], lookup=lambda host: [host]) == set()

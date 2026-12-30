@@ -86,7 +86,7 @@ The shipped `docker-compose.yml` runs two hardened containers:
 - **`robomp`** — orchestrator + agents. Holds no forge token: every API call and git push goes through the proxy, signed with `ROBOMP_GH_PROXY_HMAC_KEY`.
 - **`gh-proxy`** — the only container with the PAT (`python -m robomp.proxy`); exposed only on the internal network. It pushes only to `<branch_prefix>/…` branches (`[pr_template]`, default `farm`), and to the release branch and tag only when `[release] enabled = true`.
 
-Each concurrent task runs under its own Linux UID slot (`[sandbox] group`, `uid_base`, `isolation`), so agents cannot read each other's workspaces or the orchestrator's state. Every checkout is a repository of its own on top of a shared clone that agents can only read; a push copies its commits into that clone, which is where the proxy pushes from. Agents can use the internet, but not roboomp's own port or any private address except their model gateway (`[gateway]` or the `baseUrl`s in `models.yml`): the entrypoint's firewall rejects those for the slot users, which needs `cap_add: [NET_ADMIN]` (dropped before roboomp starts). Without that capability it logs a warning and starts anyway, and the console stays locked unless `ROBOMP_REPLAY_TOKEN` is set. DNS has to be Docker's own resolver, as on any compose network, or a public one.
+Each concurrent task runs under its own Linux UID slot (`[sandbox] group`, `uid_base`, `isolation`), so agents cannot read each other's workspaces or the orchestrator's state. Every checkout is a repository of its own on top of a shared clone that agents can only read; a push copies its commits into that clone, which is where the proxy pushes from. Agents can use the internet, but not roboomp's own port or any private address except a model gateway roboomp does not relay (`[gateway]` without `token_env`, or the `baseUrl`s in your own `models.yml`): the entrypoint's firewall rejects those for the slot users, which needs `cap_add: [NET_ADMIN]` (dropped before roboomp starts). The container does not start without it. DNS has to be Docker's own resolver, as on any compose network, or a public one.
 
 A contributor's code never runs as the agent. On their pull requests the agent has no shell, only the `run_code` tool, which runs commands (and first the repo's `bootstrap`) as a second user per slot, in a copy of the checkout under `/data/code`. That user is in no shared group and starts with a clean environment, so the agent's checkout, session and gateway token, other tasks and roboomp's state are closed to it. It can use the internet, but no private address: not the model gateway, the Docker host, gh-proxy, the LAN or cloud metadata. Its processes are killed after every command and the copy is deleted with the task. `home_files` stay with the agent, as they may hold credentials; set a registry mirror in the repository's own config or `[workspace.env]`, which both users get. Without slot isolation `run_code` refuses and reviews are read-only. Agents run with `--no-extensions`: a pull request's own `.omp/extensions` never load. On a contributor's pull request omp also starts outside the checkout with `--untrusted-project`, so none of the PR's MCP servers, settings, system prompts, rules, skills or context files load either. That needs an omp release newer than 19.8.14; with an older one PR reviews fail, and `robomp doctor` says so. State lives in the `robomp_data` volume (`/data`).
 
@@ -118,7 +118,9 @@ provider = "internal"
 discovery = "litellm"
 ```
 
-Without `[gateway]`, omp uses direct provider API keys from `.env` (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, …).
+Agents never get the value of `token_env`, since any code they run could read it. They call the gateway through a relay in roboomp (loopback port `ROBOMP_GATEWAY_RELAY_PORT`, default 8082) with a token that ends with their run; the relay passes on model calls only and adds `headers` itself. In a `models_file`, every provider that uses `token_env` needs a `baseUrl`. An `omp-broker` still hands agents the providers' access tokens, as that is its purpose; use `omp-gateway` to keep those away too.
+
+Without `[gateway]`, omp uses direct provider API keys from `.env` (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, …). Agents, and the code they run, can read those.
 
 ## Toolchains (`[toolchains]`)
 
@@ -151,7 +153,7 @@ Global sections (not overridable per repo):
 | `[agent]` | `model`, `provider`, `thinking`, `omp_command`, `max_event_history`, `task_completion_max_reminders` |
 | `[runtime]` | `max_concurrency`, `task_timeout_seconds`, `task_timeout_hard_grace_seconds`, `request_timeout_seconds`, `event_max_retries`, `event_retry_delays`, `shutdown_drain_timeout_seconds`, `shutdown_kill_timeout_seconds`, `reclaim_workspace_caches` |
 | `[paths]` | `workspace_root`, `sqlite_path`, `log_dir`, `agent_home_dir` |
-| `[server]` | `bind_host`, `bind_port` |
+| `[server]` | `bind_host`, `bind_port`, `gateway_relay_port` |
 | `[rate_limit]` | `window_seconds`, `default`, `contributor`, `unlimited`, `pr_requests` (times an issue's author may send the bot back to its PR, default 3) |
 | `[question_autoclose]` | `enabled`, `hours`, `scan_seconds` |
 | `[issue_index]` | `sync_seconds` |
@@ -438,7 +440,7 @@ Global option: `--config PATH`.
 
 The console (built from `web/`) is served at `/` and at its client routes (`/queue`, `/runs`, `/runs/<delivery>`, `/notes`, `/logs`, `/repos`, `/repos/<owner>/<name>`, `/setup`), so links deep-link.
 
-The console and its API are open to anyone who can connect to roboomp, so publish the port only where you trust everyone, such as a tailnet or loopback. Agents and pull request code cannot connect, thanks to the entrypoint's firewall; where that is missing (no `cap_add: [NET_ADMIN]`, no slot isolation, or no Docker), the console admits nobody until `ROBOMP_REPLAY_TOKEN` is set (`openssl rand -hex 32`). You can also set the token to lock an open console. Then unlock it once per browser by entering the token, which roboomp exchanges for an HttpOnly, SameSite=Strict session cookie (30 days; rotating the token signs every browser out) and never puts in the page. Scripts send the token as `X-Robomp-Replay-Token` instead (`curl -H "X-Robomp-Replay-Token: $ROBOMP_REPLAY_TOKEN" http://localhost:8080/api/overview`).
+The console and its API are open to anyone who can connect to roboomp, so publish the port only where you trust everyone, such as a tailnet or loopback. Agents and pull request code cannot connect, thanks to the firewall the container insists on; without slot isolation or outside Docker there is none, and the console admits nobody until `ROBOMP_REPLAY_TOKEN` is set (`openssl rand -hex 32`). You can also set the token to lock an open console. Then unlock it once per browser by entering the token, which roboomp exchanges for an HttpOnly, SameSite=Strict session cookie (30 days; rotating the token signs every browser out) and never puts in the page. Scripts send the token as `X-Robomp-Replay-Token` instead (`curl -H "X-Robomp-Replay-Token: $ROBOMP_REPLAY_TOKEN" http://localhost:8080/api/overview`).
 
 Set `ROBOMP_PUBLIC_URL` (e.g. `https://robomp.example.com`) so the setup page can check and repair each repository's webhook at `<public_url>/webhook/github`; in proxy mode gh-proxy needs `ROBOMP_PUBLIC_URL` and `GITHUB_WEBHOOK_SECRET` too and only ever writes a webhook pointing there.
 

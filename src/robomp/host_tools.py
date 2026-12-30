@@ -57,6 +57,9 @@ log = logging.getLogger(__name__)
 _AGENT_HOME = Path("/srv/agent-home")
 _PRE_PR_CHECK_MAX_OUTPUT = 12_000
 _PR_CHECK_TIMEOUT = 120.0
+# Provider keys that agents without a `[gateway]` inherit. Repo commands have no
+# use for them; a repo whose tests do sets its own in `workspace.env`.
+_MODEL_CREDENTIAL = re.compile(r"\w+_API_KEY|OMP_AUTH_BROKER_TOKEN|ANTHROPIC_(AUTH|OAUTH)_TOKEN")
 _DIFF_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
@@ -310,7 +313,7 @@ def _repo_command_env(bindings: ToolBindings) -> dict[str, str]:
         session = slot_session_env(code_user.code_uid(bindings.code_lease.slot_uid))
         return code_user.command_env(bindings.workspace, overlay | session)
     env = os.environ.copy()
-    for key in secret_env_keys():
+    for key in (*secret_env_keys(), *filter(_MODEL_CREDENTIAL.fullmatch, env)):
         env[key] = ""
     settings = bindings.settings
     agent_home = settings.agent_home_dir if settings is not None and settings.agent_home_dir else _AGENT_HOME

@@ -158,10 +158,9 @@ async def check_gateway(
 ) -> list[str]:
     """What `doctor --online` would flag for `gateway` with `token` (empty: reachable, token accepted)."""
     config = GatewayConfig.model_validate({"type": gateway.type, "url": gateway.url, "token_env": gateway.token_env})
-    env = {gateway.token_env: token} if gateway.token_env is not None and token else {}
     async with httpx.AsyncClient(transport=transport, timeout=_HTTP_TIMEOUT) as client:
         # Every GATEWAY_TYPES type requires a url, so validation guarantees one.
-        results = await probe_gateway(client, config, str(config.url), env)
+        results = await probe_gateway(client, config, str(config.url), token)
     return [f"{result.name}: {result.detail}" for result in results if result.status != "ok"]
 
 

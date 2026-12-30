@@ -76,6 +76,7 @@ async def run_doctor(
 ) -> DoctorReport:
     """Run every offline check, plus gateway / forge probes when `online`."""
     env = os.environ if environ is None else environ
+    gateway_token = _gateway_token(settings, environ)
     checks: list[CheckResult] = []
 
     profiles = _check_repos(settings, checks)
@@ -84,7 +85,7 @@ async def run_doctor(
     checks.append(omp)
     if omp.status == "ok" and any(profile.pr_review.enabled for profile in profiles.values()):
         checks.append(await asyncio.to_thread(_check_untrusted_project, settings.omp_command, env))
-    checks.extend(_check_gateway_config(settings.gateway, env))
+    checks.extend(_check_gateway_config(settings.gateway, gateway_token))
     for repo, profile in profiles.items():
         checks.append(_check_commands(repo, profile, settings.toolchains_root, env))
 
@@ -92,10 +93,10 @@ async def run_doctor(
         gateway = settings.gateway
         if gateway is not None and gateway.url is not None:
             if http_client is not None:
-                checks.extend(await probe_gateway(http_client, gateway, gateway.url, env))
+                checks.extend(await probe_gateway(http_client, gateway, gateway.url, gateway_token))
             else:
                 async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
-                    checks.extend(await probe_gateway(client, gateway, gateway.url, env))
+                    checks.extend(await probe_gateway(client, gateway, gateway.url, gateway_token))
         checks.extend(await _check_forge(settings, github))
 
     return DoctorReport(checks=tuple(checks))
@@ -182,11 +183,19 @@ def _check_untrusted_project(command: str, env: Mapping[str, str]) -> CheckResul
     return CheckResult("omp:untrusted-project", "ok", f"supports {UNTRUSTED_PROJECT_FLAG}")
 
 
-def _check_gateway_config(gateway: GatewayConfig | None, env: Mapping[str, str]) -> list[CheckResult]:
+def _gateway_token(settings: Settings, environ: Mapping[str, str] | None) -> str:
+    """The gateway's token: from `environ` if given, else what `settings` hold, as `serve` clears it from its env."""
+    if environ is not None:
+        name = settings.gateway.token_env if settings.gateway is not None else None
+        return environ.get(name, "").strip() if name is not None else ""
+    return settings.gateway_token.get_secret_value() if settings.gateway_token is not None else ""
+
+
+def _check_gateway_config(gateway: GatewayConfig | None, token: str) -> list[CheckResult]:
     if gateway is None:
         return [CheckResult("gateway", "ok", "not configured (omp uses its own provider config)")]
     checks: list[CheckResult] = []
-    if gateway.token_env is not None and not env.get(gateway.token_env, "").strip():
+    if gateway.token_env is not None and not token:
         checks.append(CheckResult("gateway:token", "error", f"token_env {gateway.token_env} is not set"))
     if gateway.models_file is not None and not gateway.models_file.is_file():
         checks.append(CheckResult("gateway:models_file", "error", f"models_file {gateway.models_file} does not exist"))
@@ -250,9 +259,8 @@ def _check_commands(repo: str, profile: RepoProfile, toolchains_root: Path, env:
 # ---------------------------------------------------------------------------
 
 
-def _gateway_headers(gateway: GatewayConfig, env: Mapping[str, str]) -> dict[str, str]:
+def _gateway_headers(gateway: GatewayConfig, token: str) -> dict[str, str]:
     headers = dict(gateway.headers)
-    token = env.get(gateway.token_env, "").strip() if gateway.token_env is not None else ""
     if token:
         headers["Authorization"] = f"Bearer {token}"
         if gateway.type == "anthropic-compat":
@@ -284,14 +292,12 @@ async def _probe(
     return CheckResult(name, "error", f"GET {url} -> {status}")
 
 
-async def probe_gateway(
-    client: httpx.AsyncClient, gateway: GatewayConfig, url: str, env: Mapping[str, str]
-) -> list[CheckResult]:
-    """Reachability (+ token, read from `env` by `token_env`) probes for the gateway at `url`.
+async def probe_gateway(client: httpx.AsyncClient, gateway: GatewayConfig, url: str, token: str) -> list[CheckResult]:
+    """Reachability (+ `token`, unless empty) probes for the gateway at `url`.
 
     Shared by `doctor --online` and `robomp setup`, which checks a gateway before writing it.
     """
-    headers = _gateway_headers(gateway, env)
+    headers = _gateway_headers(gateway, token)
     if gateway.type == "omp-broker":
         return [await _probe(client, "gateway:healthz", f"{url}/v1/healthz", headers=gateway.headers)]
     if gateway.type == "omp-gateway":

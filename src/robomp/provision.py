@@ -20,8 +20,8 @@ everything agent processes later rely on:
    home-relative layout), then `workspace.home_files`, then `[gateway]` →
    `models.yml`.
 
-Only stdlib + `robomp.repo_config` are imported at runtime so the sandbox and
-worker can import the PATH/env helpers without cycles.
+Of robomp itself only `git_ops`, `repo_config` and `gateway_relay` are imported
+at runtime, so the sandbox and worker can import the PATH helpers without cycles.
 """
 
 from __future__ import annotations
@@ -41,6 +41,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
+from robomp.gateway_relay import agent_url, relay_models_file
 from robomp.git_ops import is_secret_env_key
 from robomp.repo_config import GatewayConfig, ToolchainConfig
 
@@ -112,7 +113,8 @@ def _emit_provider(lines: list[str], provider: str, fields: Sequence[tuple[str, 
     lines.extend(f"    {key}: {_yaml_scalar(value)}" for key, value in fields)
     if gateway.token_env:
         lines.append(f"    apiKey: {_yaml_scalar(gateway.token_env)}")
-    if gateway.headers:
+    # The relay adds the headers of a gateway it stands in front of.
+    if gateway.headers and gateway.token_env is None:
         lines.append("    headers:")
         lines.extend(
             f"      {_yaml_scalar(name)}: {_yaml_scalar(value)}" for name, value in sorted(gateway.headers.items())
@@ -125,16 +127,20 @@ def _require_url(gateway: GatewayConfig) -> str:
     return gateway.url
 
 
-def render_models_yml(gateway: GatewayConfig, *, configured_models: Iterable[str] = ()) -> str | None:
-    """Render omp's `models.yml` for `gateway`; `None` when the gateway needs none."""
+def render_models_yml(gateway: GatewayConfig, *, relay_port: int, configured_models: Iterable[str] = ()) -> str | None:
+    """Render omp's `models.yml` for `gateway`; `None` when the gateway needs none.
+
+    A gateway with a token is addressed through the relay on `relay_port`
+    (`robomp.gateway_relay`).
+    """
     if gateway.type == "omp-broker":
         return None
     if gateway.type == "models-file":
         if gateway.models_file is None:
             raise ValueError("gateway type 'models-file' requires `models_file`")
-        return gateway.models_file.read_text(encoding="utf-8")
+        return relay_models_file(gateway, relay_port)[0]
 
-    url = _require_url(gateway)
+    url = agent_url(gateway, _require_url(gateway), relay_port)
     lines = ["providers:"]
     if gateway.type == "omp-gateway":
         providers = gateway.providers or tuple(
@@ -152,22 +158,6 @@ def render_models_yml(gateway: GatewayConfig, *, configured_models: Iterable[str
             lines.append("    models:")
             lines.extend(f"      - id: {_yaml_scalar(model)}" for model in gateway.models)
     return "\n".join(lines) + "\n"
-
-
-def gateway_env(gateway: GatewayConfig | None, environ: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Env vars agent processes need to reach `gateway` (token forwarded by name)."""
-    if gateway is None:
-        return {}
-    env = os.environ if environ is None else environ
-    token = env.get(gateway.token_env, "") if gateway.token_env else ""
-    if gateway.type == "omp-broker":
-        out = {"OMP_AUTH_BROKER_URL": _require_url(gateway)}
-        if token:
-            out["OMP_AUTH_BROKER_TOKEN"] = token
-        return out
-    if token and gateway.token_env:
-        return {gateway.token_env: token}
-    return {}
 
 
 # ---------------------------------------------------------------------------
@@ -563,7 +553,11 @@ def _provision_agent_home(
     models_yml_path: str | None = None
     gateway = settings.gateway
     if gateway is not None:
-        rendered = render_models_yml(gateway, configured_models=_configured_models(settings, manifests))
+        rendered = render_models_yml(
+            gateway,
+            relay_port=settings.gateway_relay_port,
+            configured_models=_configured_models(settings, manifests),
+        )
         if rendered is not None:
             models_yml = agent_home / ".omp" / "agent" / "models.yml"
             models_yml_path = str(models_yml)

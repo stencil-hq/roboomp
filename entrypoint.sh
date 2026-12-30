@@ -110,15 +110,15 @@ python -m robomp provision
 #
 # Both may use the internet but no private address: those are the Docker host,
 # where the console's published port is, gh-proxy, the LAN and cloud metadata.
-# Agents alone reach their model gateway.
+# Agents alone reach their model gateway, through robomp's relay when it has a token.
 restrict_network() {
-    local port first last code_first code_last tables range gateways
+    local port relay_port first last code_first code_last tables range gateways
     local -a private
     gateways=$(python -m robomp.agent_network) || return 1
-    read -r port first last code_first code_last < <(python -c '
+    read -r port relay_port first last code_first code_last < <(python -c '
 from robomp.config import get_settings
 cfg = get_settings()
-print(cfg.bind_port, cfg.slot_uids[0], cfg.slot_uids[-1], cfg.code_uids[0], cfg.code_uids[-1])') || return 1
+print(cfg.bind_port, cfg.gateway_relay_port, cfg.slot_uids[0], cfg.slot_uids[-1], cfg.code_uids[0], cfg.code_uids[-1])') || return 1
     for tables in iptables ip6tables; do
         # Files in /proc have no size, so `-s` cannot tell whether IPv6 is in use.
         if [ "$tables" = ip6tables ] && ! grep -qs . /proc/net/if_inet6; then
@@ -138,6 +138,9 @@ print(cfg.bind_port, cfg.slot_uids[0], cfg.slot_uids[-1], cfg.code_uids[0], cfg.
             first_in_output "$tables" -o lo -p tcp --dport "$port" -m owner --uid-owner "$range" \
                 -j REJECT --reject-with tcp-reset || return 1
         done
+        # Model calls are the agents' alone.
+        first_in_output "$tables" -o lo -p tcp --dport "$relay_port" -m owner --uid-owner "$code_first-$code_last" \
+            -j REJECT --reject-with tcp-reset || return 1
     done
 }
 
@@ -173,18 +176,18 @@ for db_file in "$SQLITE_PATH" "$SQLITE_PATH-wal" "$SQLITE_PATH-shm"; do
     fi
 done
 
-# Tells robomp whether it may open the console without a token.
-export ROBOMP_AGENT_FIREWALL=0
-if restrict_network; then
-    ROBOMP_AGENT_FIREWALL=1
-    # Only the rules above needed NET_ADMIN; nothing started from here gets it back.
-    drop_net_admin=(setpriv --bounding-set=-net_admin --inh-caps=-net_admin --)
-    if "${drop_net_admin[@]}" true; then
-        exec "${drop_net_admin[@]}" "$@"
-    fi
-    echo "robomp: WARNING: keeping NET_ADMIN, dropping it needs SETPCAP" >&2
-    exec "$@"
+# Without it agents and pull request code could use the console, which asks for no token.
+if ! restrict_network; then
+    echo "robomp: not starting: the firewall that keeps agents off the console and the private network could" \
+        "not be installed; give this container 'cap_add: [NET_ADMIN]'" >&2
+    exit 1
 fi
-echo "robomp: WARNING: agents and pull request code can reach the private network, so the console stays" \
-    "locked without ROBOMP_REPLAY_TOKEN; give this container 'cap_add: [NET_ADMIN]'" >&2
+# Tells robomp that it may open the console without a token.
+export ROBOMP_AGENT_FIREWALL=1
+# Only the rules above needed NET_ADMIN; nothing started from here gets it back.
+drop_net_admin=(setpriv --bounding-set=-net_admin --inh-caps=-net_admin --)
+if "${drop_net_admin[@]}" true; then
+    exec "${drop_net_admin[@]}" "$@"
+fi
+echo "robomp: WARNING: keeping NET_ADMIN, dropping it needs SETPCAP" >&2
 exec "$@"

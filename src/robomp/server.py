@@ -29,6 +29,7 @@ from robomp.db import (
     get_database,
     iso_seconds_ago,
 )
+from robomp.gateway_relay import GatewayRelay
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import GitHubClient, ReactionSubject
 from robomp.intake import IntakePoller
@@ -226,6 +227,10 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
         cfg.ensure_paths()
         app.state.bag = _build_state(cfg, pool_factory)
         app.state.bag["started_at"] = time.time()
+        relay: GatewayRelay | None = None
+        if cfg.gateway is not None and cfg.gateway_token is not None:
+            relay = GatewayRelay(cfg.gateway, cfg.gateway_token.get_secret_value(), port=cfg.gateway_relay_port)
+            await relay.start()
         pool: _AppPool = app.state.bag["pool"]
         await pool.start()
         autoclose: AutocloseScheduler = app.state.bag["autoclose"]
@@ -247,6 +252,8 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
                 drain_timeout=cfg.shutdown_drain_timeout_seconds,
                 kill_timeout=cfg.shutdown_kill_timeout_seconds,
             )
+            if relay is not None:
+                await relay.stop()
 
     app = FastAPI(title="roboomp", version=__version__, lifespan=lifespan)
 

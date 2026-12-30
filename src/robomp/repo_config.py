@@ -105,6 +105,7 @@ _GLOBAL_SECTION_FIELDS: dict[str, dict[str, str]] = {
     "server": {
         "bind_host": "bind_host",
         "bind_port": "bind_port",
+        "gateway_relay_port": "gateway_relay_port",
     },
     "rate_limit": {
         "window_seconds": "rate_limit_window_seconds",

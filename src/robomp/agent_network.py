@@ -1,4 +1,4 @@
-"""The private addresses agents may connect to: their model gateway, nothing else.
+"""The private addresses agents may connect to: their model gateway, unless robomp relays it, and nothing else.
 
 The container entrypoint runs `python -m robomp.agent_network` and accepts each
 `<network> <port>` line it prints before rejecting private addresses for the
@@ -16,23 +16,24 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from robomp.config import get_settings
-from robomp.provision import gateway_env, resolve_agent_home
+from robomp.gateway_relay import agent_url
+from robomp.provision import resolve_agent_home
 from robomp.repo_config import GatewayConfig
 
 _ROUTES = Path("/proc/net/route")
 _BASE_URL = re.compile(r"""^[\s-]*["']?baseUrl["']?\s*:\s*["']?([^"'\s#]+)""", re.MULTILINE)
 
 
-def gateway_urls(agent_home: Path | None, gateway: GatewayConfig | None) -> set[str]:
+def gateway_urls(agent_home: Path | None, gateway: GatewayConfig | None, *, relay_port: int) -> set[str]:
     """Every model endpoint agents are configured with: `models.yml` providers and the auth broker."""
     urls = set()
     if agent_home is not None:
         models_yml = agent_home / ".omp" / "agent" / "models.yml"
         if models_yml.is_file():
             urls.update(_BASE_URL.findall(models_yml.read_text(encoding="utf-8")))
-    broker = gateway_env(gateway).get("OMP_AUTH_BROKER_URL")
-    if broker:
-        urls.add(broker)
+    if gateway is not None and gateway.type == "omp-broker" and gateway.url is not None:
+        # The relay's loopback address when it has a token, which needs no permission.
+        urls.add(agent_url(gateway, gateway.url, relay_port))
     return urls
 
 
@@ -87,7 +88,7 @@ def allowed_destinations(
 
 def main() -> None:
     settings = get_settings()
-    urls = gateway_urls(resolve_agent_home(settings), settings.gateway)
+    urls = gateway_urls(resolve_agent_home(settings), settings.gateway, relay_port=settings.gateway_relay_port)
     networks = connected_networks(_ROUTES.read_text(encoding="ascii"))
     for network, port in allowed_destinations(urls, networks):
         sys.stdout.write(f"{network} {port}\n")

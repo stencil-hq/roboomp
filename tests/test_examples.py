@@ -9,6 +9,7 @@ import pytest
 import yaml
 
 from robomp import persona
+from robomp.gateway_relay import agent_url
 from robomp.provision import render_models_yml
 from robomp.repo_config import RepoProfile, load_file_config
 from robomp.worker import ReleaseTaskContext
@@ -82,13 +83,14 @@ def test_example_gateways_render_models_yml(path: Path) -> None:
     cfg = load_file_config(path)
     assert cfg.gateway is not None, f"{path} declares no [gateway]"
 
-    rendered = render_models_yml(cfg.gateway, configured_models=cfg.all_configured_models())
+    rendered = render_models_yml(cfg.gateway, relay_port=8082, configured_models=cfg.all_configured_models())
 
     assert rendered is not None
     providers = yaml.safe_load(rendered)["providers"]
     assert providers
+    assert cfg.gateway.url is not None
     for entry in providers.values():
-        assert entry["baseUrl"] == cfg.gateway.url
+        assert entry["baseUrl"] == agent_url(cfg.gateway, cfg.gateway.url, 8082) != cfg.gateway.url
         assert entry["apiKey"] == "ROBOMP_GATEWAY_TOKEN"
 
 
@@ -96,13 +98,13 @@ def test_oh_my_pi_gateway_renders_pi_native_models_yml() -> None:
     cfg = load_file_config(OMP_DIR / "robomp.toml")
     assert cfg.gateway is not None
 
-    rendered = render_models_yml(cfg.gateway, configured_models=cfg.all_configured_models())
+    rendered = render_models_yml(cfg.gateway, relay_port=8082, configured_models=cfg.all_configured_models())
 
     assert rendered is not None
     providers = yaml.safe_load(rendered)["providers"]
     assert providers
     assert {entry["transport"] for entry in providers.values()} == {"pi-native"}
-    assert {entry["baseUrl"] for entry in providers.values()} == {"http://host.docker.internal:4000"}
+    assert {entry["baseUrl"].partition(":8082")[2] for entry in providers.values()} == {"/host.docker.internal:4000"}
 
 
 def test_oh_my_pi_profile_resolves_gates_caches_and_release() -> None:

@@ -175,6 +175,7 @@ class Settings(BaseSettings):
     _manifests: ManifestSet | None = PrivateAttr(default=None)
     _intake_urls: dict[str, SecretStr] = PrivateAttr(default_factory=dict)
     _intake_tokens: dict[str, SecretStr] = PrivateAttr(default_factory=dict)
+    _gateway_token: SecretStr | None = PrivateAttr(default=None)
 
     # Paths of the `robomp.toml` manifests in effect (informational once loaded).
     config_files: Annotated[tuple[Path, ...], NoDecode] = Field((), alias="ROBOMP_CONFIG")
@@ -292,6 +293,9 @@ class Settings(BaseSettings):
     # Server
     bind_host: str = Field("0.0.0.0", alias="ROBOMP_BIND_HOST")
     bind_port: int = Field(8080, alias="ROBOMP_BIND_PORT")
+    # Loopback port of the relay through which agents reach the model gateway
+    # (`robomp.gateway_relay`).
+    gateway_relay_port: int = Field(8082, alias="ROBOMP_GATEWAY_RELAY_PORT")
     # gh-proxy only, see `_ProxyEnvLoader.webhook_token`.
     webhook_token: SecretStr | None = None
     # Base URL the forge reaches robomp at (e.g. https://robomp.example.com).
@@ -400,7 +404,22 @@ class Settings(BaseSettings):
                     f"ROBOMP_MAX_CONCURRENCY={self.max_concurrency}"
                 )
         self._capture_intake_env()
+        self._capture_gateway_token()
         return self
+
+    def _capture_gateway_token(self) -> None:
+        """Hold `[gateway].token_env`'s value here and keep the variable itself from every child process."""
+        name = self.gateway.token_env if self.gateway is not None else None
+        if name is None:
+            return
+        register_secret_env_keys((name,))
+        raw = (os.environ.get(name) or "").strip()
+        self._gateway_token = SecretStr(raw) if raw else None
+
+    @property
+    def gateway_token(self) -> SecretStr | None:
+        """The model gateway's own token. Only `robomp.gateway_relay` sends it; agents get a token per run."""
+        return self._gateway_token
 
     def _capture_intake_env(self) -> None:
         """Capture intake base URLs, pull tokens and push tokens from process env into private SecretStr maps.

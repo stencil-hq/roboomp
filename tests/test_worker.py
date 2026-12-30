@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import stat
 import subprocess
 import threading
@@ -22,6 +23,7 @@ import pytest
 
 from robomp import worker
 from robomp.config import Settings, load_settings
+from robomp.gateway_relay import RUN_TOKEN_PATTERN
 from robomp.git_ops import DirtyState
 from robomp.github_client import PullRequestInfo
 from robomp.repo_config import ArtifactCacheSpec, PrivateCacheSpec, RepoProfile, TriageConfig, WorkspaceConfig
@@ -523,8 +525,11 @@ def test_run_rpc_applies_repo_agent_overrides_and_gateway_env(
     assert kwargs["model"] == "acme/special-model"
     assert kwargs["thinking"] == "low"
     assert kwargs["provider"] == "acme-gw"
-    assert kwargs["env"]["OMP_AUTH_BROKER_URL"] == "https://broker.example"
-    assert kwargs["env"]["OMP_AUTH_BROKER_TOKEN"] == "broker-secret"
+    assert kwargs["env"]["OMP_AUTH_BROKER_URL"].endswith(":8082/broker.example")
+    assert re.fullmatch(RUN_TOKEN_PATTERN, kwargs["env"]["OMP_AUTH_BROKER_TOKEN"])
+    # omp merges this over robomp's own environment, so the variable has to be blanked, not left out.
+    assert kwargs["env"]["BROKER_TOKEN"] == ""
+    assert "broker-secret" not in str(kwargs)
 
 
 def _run_blocking(inputs: worker.TaskInputs, bindings: SimpleNamespace, *, task_kind: str = "triage_issue") -> None:

@@ -38,7 +38,7 @@ from robomp.blame import (
 )
 from robomp.config import Settings
 from robomp.db import Database, RepoNoteRow
-from robomp.git_ops import secret_env_keys
+from robomp.gateway_relay import agent_access
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import GitHubError, RepoInfo
 from robomp.notes import (
@@ -50,7 +50,6 @@ from robomp.notes import (
     apply_retro_verdict,
     prune_stale_notes,
 )
-from robomp.provision import gateway_env
 from robomp.repo_config import NotesConfig
 from robomp.sandbox import SandboxManager, _reap_slot, _slot_pids
 from robomp.slot_pool import SlotPool
@@ -354,34 +353,34 @@ class OmpRetroSynthesizer:
         try:
             cwd_dir, slot_env = _prepare_retro_scratch(scratch_root, slot_uid)
             rpc_env = _build_extra_env(self._settings)
-            rpc_env.update(gateway_env(self._settings.gateway))
             rpc_env.update(slot_env)
-            for key in secret_env_keys():
-                rpc_env[key] = ""
 
-            with RpcClient(
-                executable=self._settings.omp_command,
-                cwd=cwd_dir,
-                env=rpc_env,
-                user=slot_uid,
-                group=slot_uid if slot_uid is not None else None,
-                extra_groups=[self._settings.slot_group] if slot_uid is not None else None,
-                tools=(),
-                no_session=True,
-                no_skills=True,
-                no_rules=True,
-                no_ui=True,
-                no_title=True,
-                model=chosen_model,
-                provider=chosen_provider,
-                thinking=chosen_thinking if chosen_thinking != "off" else None,
-                append_system_prompt=system_prompt,
-                custom_tools=(verdict_tool,),
-                extra_args=("--no-extensions",),
-                request_timeout=min(self._settings.request_timeout_seconds, notes_config.task_timeout_seconds),
-                startup_timeout=60.0,
-                max_event_history=self._settings.max_event_history,
-            ) as client:
+            with (
+                agent_access(self._settings) as gateway_vars,
+                RpcClient(
+                    executable=self._settings.omp_command,
+                    cwd=cwd_dir,
+                    env=rpc_env | gateway_vars,
+                    user=slot_uid,
+                    group=slot_uid if slot_uid is not None else None,
+                    extra_groups=[self._settings.slot_group] if slot_uid is not None else None,
+                    tools=(),
+                    no_session=True,
+                    no_skills=True,
+                    no_rules=True,
+                    no_ui=True,
+                    no_title=True,
+                    model=chosen_model,
+                    provider=chosen_provider,
+                    thinking=chosen_thinking if chosen_thinking != "off" else None,
+                    append_system_prompt=system_prompt,
+                    custom_tools=(verdict_tool,),
+                    extra_args=("--no-extensions",),
+                    request_timeout=min(self._settings.request_timeout_seconds, notes_config.task_timeout_seconds),
+                    startup_timeout=60.0,
+                    max_event_history=self._settings.max_event_history,
+                ) as client,
+            ):
                 client.prompt_and_wait(kickoff_prompt, timeout=notes_config.task_timeout_seconds)
                 if not captured:
                     client.prompt_and_wait(

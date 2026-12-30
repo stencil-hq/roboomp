@@ -42,6 +42,7 @@ from robomp.artifact_cache import compute_key as artifact_compute_key
 from robomp.cancellation import register_cancel_hook, unregister_cancel_hook
 from robomp.config import Settings
 from robomp.db import Database, issue_key
+from robomp.gateway_relay import agent_access
 from robomp.git_ops import DirtyState, inspect_dirty_state, secret_env_keys
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import CommentInfo, IssueInfo, PullRequestInfo, RepoInfo
@@ -53,7 +54,6 @@ from robomp.host_tools import (
     _git_identity_env,
 )
 from robomp.issue_index import duplicate_candidates
-from robomp.provision import gateway_env
 from robomp.push_intake import DIGEST_KIND
 from robomp.repo_config import RepoProfile
 from robomp.sandbox import (
@@ -781,7 +781,6 @@ def _run_rpc_blocking(
         host_tools.bootstrap_workspace(bindings)
     repo_profile = bindings.repo_profile
     rpc_env = _build_extra_env(settings)
-    rpc_env.update(gateway_env(settings.gateway))
     rpc_env.update(
         _prepare_slot_runtime_env(
             inputs.workspace,
@@ -892,31 +891,34 @@ def _run_rpc_blocking(
             profile=repo_profile,
         )
 
-    with RpcClient(
-        executable=omp_command,
-        cwd=launch_dir,
-        session_dir=session_dir,
-        env=rpc_env,
-        no_session=False,
-        no_title=True,
-        model=chosen_model,
-        provider=chosen_provider,
-        thinking=chosen_thinking if chosen_thinking != "off" else None,
-        append_system_prompt=append_system_prompt,
-        tools=_UNTRUSTED_TOOLS if untrusted else None,
-        custom_tools=custom_tools,
-        request_timeout=settings.request_timeout_seconds,
-        startup_timeout=60.0,
-        max_event_history=settings.max_event_history,
-        extra_args=extra_args,
-        user=inputs.slot_uid,
-        group=inputs.slot_uid if inputs.slot_uid is not None else None,
-        extra_groups=(
-            [settings.slot_group, *(() if untrusted else (_resolve_cache_gid(settings.slot_group),))]
-            if inputs.slot_uid is not None
-            else None
-        ),
-    ) as client:
+    with (
+        agent_access(settings) as gateway_vars,
+        RpcClient(
+            executable=omp_command,
+            cwd=launch_dir,
+            session_dir=session_dir,
+            env=rpc_env | gateway_vars,
+            no_session=False,
+            no_title=True,
+            model=chosen_model,
+            provider=chosen_provider,
+            thinking=chosen_thinking if chosen_thinking != "off" else None,
+            append_system_prompt=append_system_prompt,
+            tools=_UNTRUSTED_TOOLS if untrusted else None,
+            custom_tools=custom_tools,
+            request_timeout=settings.request_timeout_seconds,
+            startup_timeout=60.0,
+            max_event_history=settings.max_event_history,
+            extra_args=extra_args,
+            user=inputs.slot_uid,
+            group=inputs.slot_uid if inputs.slot_uid is not None else None,
+            extra_groups=(
+                [settings.slot_group, *(() if untrusted else (_resolve_cache_gid(settings.slot_group),))]
+                if inputs.slot_uid is not None
+                else None
+            ),
+        ) as client,
+    ):
         # Arm cancellation: from this point the API can kill the omp subprocess
         # out from under us, which makes `prompt_and_wait` raise an `RpcError`
         # we'll let propagate. The `with` exit calls `client.stop()` again, but

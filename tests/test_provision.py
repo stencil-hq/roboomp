@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,12 +13,17 @@ import yaml
 
 from robomp import provision
 from robomp.config import Settings, load_settings
-from robomp.provision import gateway_env, provision_all, render_models_yml, toolchain_path_entries
+from robomp.provision import provision_all, render_models_yml, toolchain_path_entries
 from robomp.repo_config import GatewayConfig, ToolchainConfig
 
 # ---------------------------------------------------------------------------
 # render_models_yml
 # ---------------------------------------------------------------------------
+
+
+_PORT = 8082
+# omp treats 127.0.0.1 as a server on the LAN, which a public gateway is not.
+_REMOTE_RELAY = "http://127.0.0.2:8082" if sys.platform == "linux" else "http://127.0.0.1:8082"
 
 
 def test_omp_gateway_explicit_providers_are_pi_native() -> None:
@@ -28,14 +34,10 @@ def test_omp_gateway_explicit_providers_are_pi_native() -> None:
         providers=("openai-codex", "anthropic"),
         headers={"X-Team": "infra"},
     )
-    rendered = render_models_yml(gateway, configured_models=("google/gemini-3",))
+    rendered = render_models_yml(gateway, relay_port=_PORT, configured_models=("google/gemini-3",))
     assert rendered is not None
-    provider = {
-        "transport": "pi-native",
-        "baseUrl": "https://gw.example",
-        "apiKey": "GW_TOKEN",
-        "headers": {"X-Team": "infra"},
-    }
+    # The relay adds the headers.
+    provider = {"transport": "pi-native", "baseUrl": f"{_REMOTE_RELAY}/gw.example", "apiKey": "GW_TOKEN"}
     assert yaml.safe_load(rendered) == {"providers": {"openai-codex": provider, "anthropic": provider}}
 
 
@@ -43,6 +45,7 @@ def test_omp_gateway_derives_providers_from_configured_models() -> None:
     gateway = GatewayConfig(type="omp-gateway", url="https://gw.example")
     rendered = render_models_yml(
         gateway,
+        relay_port=_PORT,
         configured_models=("anthropic/claude-opus-4-5", "openai-codex/gpt-5.2", "anthropic/claude-sonnet-4-5", "bare"),
     )
     assert rendered is not None
@@ -52,7 +55,7 @@ def test_omp_gateway_derives_providers_from_configured_models() -> None:
 
 
 def test_omp_gateway_defaults_providers_without_models() -> None:
-    rendered = render_models_yml(GatewayConfig(type="omp-gateway", url="https://gw.example"))
+    rendered = render_models_yml(GatewayConfig(type="omp-gateway", url="https://gw.example"), relay_port=_PORT)
     assert rendered is not None
     assert list(yaml.safe_load(rendered)["providers"]) == ["openai-codex", "anthropic"]
 
@@ -61,19 +64,17 @@ def test_openai_compat_renders_discovery_models_and_quotes_odd_scalars() -> None
     gateway = GatewayConfig(
         type="openai-compat",
         url="https://gw.example/v1",
-        token_env="GW_TOKEN",
         provider="corp",
         models=("gpt-x", "no", "1.5"),
         headers={"X-Odd": 'a: b\nline "two" #c'},
     )
-    rendered = render_models_yml(gateway)
+    rendered = render_models_yml(gateway, relay_port=_PORT)
     assert rendered is not None
     assert yaml.safe_load(rendered) == {
         "providers": {
             "corp": {
                 "baseUrl": "https://gw.example/v1",
                 "api": "openai-completions",
-                "apiKey": "GW_TOKEN",
                 "headers": {"X-Odd": 'a: b\nline "two" #c'},
                 "discovery": {"type": "openai-models-list"},
                 "models": [{"id": "gpt-x"}, {"id": "no"}, {"id": "1.5"}],
@@ -84,7 +85,7 @@ def test_openai_compat_renders_discovery_models_and_quotes_odd_scalars() -> None
 
 def test_anthropic_compat_minimal() -> None:
     gateway = GatewayConfig(type="anthropic-compat", url="https://claude.example", discovery="none")
-    rendered = render_models_yml(gateway)
+    rendered = render_models_yml(gateway, relay_port=_PORT)
     assert rendered is not None
     assert yaml.safe_load(rendered) == {
         "providers": {"gateway": {"baseUrl": "https://claude.example", "api": "anthropic-messages"}}
@@ -92,36 +93,50 @@ def test_anthropic_compat_minimal() -> None:
 
 
 def test_omp_broker_renders_nothing() -> None:
-    assert render_models_yml(GatewayConfig(type="omp-broker", url="https://broker.example")) is None
+    assert render_models_yml(GatewayConfig(type="omp-broker", url="https://broker.example"), relay_port=_PORT) is None
 
 
 def test_models_file_is_passed_through(tmp_path: Path) -> None:
     models_file = tmp_path / "models.yml"
     models_file.write_text("providers:\n  local:\n    baseUrl: http://127.0.0.1:1234\n", encoding="utf-8")
-    rendered = render_models_yml(GatewayConfig(type="models-file", models_file=models_file))
+    rendered = render_models_yml(GatewayConfig(type="models-file", models_file=models_file), relay_port=_PORT)
     assert rendered == models_file.read_text(encoding="utf-8")
     assert yaml.safe_load(rendered) == {"providers": {"local": {"baseUrl": "http://127.0.0.1:1234"}}}
 
 
-# ---------------------------------------------------------------------------
-# gateway_env
-# ---------------------------------------------------------------------------
+def test_models_file_relays_only_providers_that_use_the_token(tmp_path: Path) -> None:
+    models_file = tmp_path / "models.yml"
+    models_file.write_text(
+        """
+providers:
+  mine:
+    baseUrl: https://gw.example/v1
+    apiKey: GW_TOKEN
+    models:
+      - id: a
+      - id: b
+        baseUrl: http://10.0.0.5:4000/v1
+  other:
+    baseUrl: https://other.example/v1
+    apiKey: OTHER_KEY
+""",
+        encoding="utf-8",
+    )
+    gateway = GatewayConfig(type="models-file", models_file=models_file, token_env="GW_TOKEN")
+    rendered = render_models_yml(gateway, relay_port=_PORT)
+    assert rendered is not None
+    providers = yaml.safe_load(rendered)["providers"]
+    assert providers["mine"]["baseUrl"] == f"{_REMOTE_RELAY}/gw.example/v1"
+    assert providers["mine"]["models"][1]["baseUrl"] == "http://127.0.0.1:8082/10.0.0.5:4000/v1"
+    assert providers["other"] == {"baseUrl": "https://other.example/v1", "apiKey": "OTHER_KEY"}
 
 
-def test_gateway_env_forwards_token_by_name() -> None:
-    gateway = GatewayConfig(type="openai-compat", url="https://gw.example", token_env="GW_TOKEN")
-    assert gateway_env(gateway, {"GW_TOKEN": "secret", "OTHER": "x"}) == {"GW_TOKEN": "secret"}
-    assert gateway_env(gateway, {"GW_TOKEN": ""}) == {}
-    assert gateway_env(None, {"GW_TOKEN": "secret"}) == {}
-
-
-def test_gateway_env_broker() -> None:
-    gateway = GatewayConfig(type="omp-broker", url="https://broker.example", token_env="BROKER_TOKEN")
-    assert gateway_env(gateway, {"BROKER_TOKEN": "t"}) == {
-        "OMP_AUTH_BROKER_URL": "https://broker.example",
-        "OMP_AUTH_BROKER_TOKEN": "t",
-    }
-    assert gateway_env(gateway, {}) == {"OMP_AUTH_BROKER_URL": "https://broker.example"}
+def test_models_file_provider_with_the_token_needs_a_base_url(tmp_path: Path) -> None:
+    models_file = tmp_path / "models.yml"
+    models_file.write_text("providers:\n  anthropic:\n    apiKey: GW_TOKEN\n", encoding="utf-8")
+    gateway = GatewayConfig(type="models-file", models_file=models_file, token_env="GW_TOKEN")
+    with pytest.raises(ValueError, match="anthropic.*needs a baseUrl"):
+        render_models_yml(gateway, relay_port=_PORT)
 
 
 # ---------------------------------------------------------------------------
@@ -303,7 +318,13 @@ def test_provision_all_end_to_end(provision_env: Settings, monkeypatch: pytest.M
     assert report.models_yml_path == str(models_yml)
     assert report.gateway_mode == "omp-gateway"
     assert yaml.safe_load(models_yml.read_text(encoding="utf-8")) == {
-        "providers": {"anthropic": {"transport": "pi-native", "baseUrl": "https://gw.example", "apiKey": "GW_TOKEN"}}
+        "providers": {
+            "anthropic": {
+                "transport": "pi-native",
+                "baseUrl": f"{_REMOTE_RELAY}/gw.example",
+                "apiKey": "GW_TOKEN",
+            }
+        }
     }
     assert {".agent/AGENTS.md", ".omp/agent/config.yml", ".bunfig.toml", ".omp/agent/models.yml"} <= set(
         report.staged_files
