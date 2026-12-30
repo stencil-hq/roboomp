@@ -211,6 +211,31 @@ async def test_streams_answers_as_they_arrive_and_hangs_up_with_the_agent() -> N
         await asyncio.wait_for(relay.stop(), 5)
 
 
+async def test_refuses_the_tunnel_so_that_omp_falls_back(caplog: pytest.LogCaptureFixture) -> None:
+    with socket.create_server(("127.0.0.1", 0)) as probe:
+        port = probe.getsockname()[1]
+    upstream = _Gateway()
+    relay = GatewayRelay(_GATEWAY, _SECRET, port=port, transport=httpx.MockTransport(upstream))
+    await relay.start()
+    try:
+        with agent_access(_settings(_GATEWAY, port=port)) as env:
+            headers = {
+                "Authorization": f"Bearer {env['GW_TOKEN']}",
+                "Connection": "Upgrade",
+                "Upgrade": "websocket",
+                "Sec-WebSocket-Version": "13",
+                "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+            }
+            async with httpx.AsyncClient(timeout=5) as client:
+                response = await client.get(f"http://127.0.0.1:{port}/gw.example/api/v1/tunnel", headers=headers)
+    finally:
+        await asyncio.wait_for(relay.stop(), 5)
+    assert response.status_code == 403
+    assert upstream.requests == []
+    # Every model call of every agent may try it.
+    assert [record for record in caplog.records if record.levelname != "INFO"] == []
+
+
 def test_repo_commands_get_no_model_credentials(
     tmp_path: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -224,8 +224,6 @@ class GatewayRelay:
         config = uvicorn.Config(
             self,
             lifespan="off",
-            # omp retries a refused tunnel upgrade as plain requests.
-            ws="none",
             log_config=None,
             access_log=False,
             server_header=False,
@@ -244,6 +242,11 @@ class GatewayRelay:
         await self._client.aclose()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "websocket":
+            # The gateway's tunnel, which omp tries first; it then sends plain requests.
+            await receive()
+            await send({"type": "websocket.close"})
+            return
         response = await self._answer(Request(scope, receive))
         await response(scope, receive, send)
 
