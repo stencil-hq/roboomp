@@ -356,37 +356,6 @@ def test_a_retried_run_shows_no_trace_or_tools_from_earlier_attempts(settings: S
     assert tools == {"calls": []}
 
 
-def test_release_runs_resolve_their_release_key(settings: Settings) -> None:
-    from robomp.tasks import release_tag
-
-    payload = {
-        "action": "completed",
-        "workflow_run": {"head_commit": {"message": "chore: bump version to 1.2.3"}, "html_url": "u"},
-        "repository": {"full_name": REPO},
-    }
-    tag = release_tag(settings, payload)
-    assert tag == "v1.2.3"
-    session_dir = settings.workspace_root / "octo__widget__release" / f".omp-session-{tag}"
-    session_dir.mkdir(parents=True)
-    app = make_app(settings)
-    with TestClient(app, headers=AUTH) as client:
-        db = db_of(app)
-        db.upsert_release(repo=REPO, tag=tag, version="1.2.3", current_sha="a" * 40, session_dir=str(session_dir))
-        db.record_event(
-            delivery_id="ci", event_type="workflow_run", repo=REPO, issue_key=f"{REPO}#release", payload=payload
-        )
-        assert db.claim_next_event().delivery_id == "ci"
-        started = parse_iso(db.run_record("ci").started_at)
-        _write(session_dir / f"{STEM_A}.jsonl", [_prompt(started, "repair the release")])
-        db.log_tool_call(issue_key=f"{REPO}#{tag}", tool="gh_release_retag", args={})
-        tools = client.get("/api/runs/ci/tools").json()
-        trace = client.get("/api/runs/ci/trace").json()
-    close_database()
-
-    assert [call["tool"] for call in tools["calls"]] == ["gh_release_retag"]
-    assert _texts(trace) == ["repair the release"]
-
-
 def test_trace_stream_replays_in_bounded_batches(settings: Settings, monkeypatch) -> None:
     from robomp import console
 

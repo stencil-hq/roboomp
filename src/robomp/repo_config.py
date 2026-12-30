@@ -37,7 +37,7 @@ from typing import Any, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationInfo, field_validator, model_validator
 
-GateStage = Literal["push", "open_pr", "retag"]
+GateStage = Literal["push", "open_pr"]
 AgentThinking = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 GatewayType = Literal["omp-gateway", "openai-compat", "anthropic-compat", "omp-broker", "models-file"]
 GatewayDiscovery = Literal["openai-models-list", "proxy", "litellm", "none"]
@@ -222,9 +222,9 @@ class BootstrapStep(_BuildStep):
 
 
 class GateSpec(_BuildStep):
-    """Check the bot runs before pushing, opening a PR, or retagging."""
+    """Check the bot runs before pushing or opening a PR."""
 
-    on: tuple[GateStage, ...] = Field(("push", "open_pr", "retag"), min_length=1)
+    on: tuple[GateStage, ...] = Field(("push", "open_pr"), min_length=1)
     mutates: bool = False
     when_package_json_script: str | None = None
     timeout: float = Field(600.0, gt=0)
@@ -614,12 +614,11 @@ class MediaConfig(_Frozen):
 
 
 class ReleaseConfig(_Frozen):
+    """`[release]`: which commits and tags are releases whose CI is tracked."""
+
     enabled: bool = False
     commit_prefix: str = "chore: bump version to "
     tag_prefix: str = "v"
-    max_rounds: int = Field(5, ge=1)
-    task_timeout_seconds: float = Field(3600.0, gt=0)
-    models: tuple[str, ...] = ()
 
 
 class IntakeConfig(_Frozen):
@@ -1110,7 +1109,7 @@ class FileConfig(PolicyOverrides):
         return merged
 
     def all_configured_models(self) -> tuple[str, ...]:
-        """Every model id named in `[agent].model`, profile / repo `agent.model`, and `release.models`."""
+        """Every model id named in `[agent].model`, profile / repo `agent.model`, `notes.models` and `intake.models`."""
         models: dict[str, None] = {}
         raw_global = self.agent.get("model")
         for model in _split_models(None if raw_global is None else str(raw_global)):
@@ -1118,9 +1117,6 @@ class FileConfig(PolicyOverrides):
         for layers in self._policy_stacks(include_profiles=True):
             for model in _split_models(_merge_section(layers[1:], "agent", AgentOverrides).model):
                 models.setdefault(model)
-            for entry in _merge_section(layers, "release", ReleaseConfig).models:
-                for model in _split_models(entry):
-                    models.setdefault(model)
             for entry in _merge_section(layers, "notes", NotesConfig).models:
                 for model in _split_models(entry):
                     models.setdefault(model)

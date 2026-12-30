@@ -97,18 +97,6 @@ class AbortController:
             self.stop()
 
 
-@dataclass(slots=True, frozen=True)
-class ReleaseToolContext:
-    """Release identity and remote-drift snapshot for host tools."""
-
-    repo: str
-    tag: str
-    version: str
-    key: str
-    expected_sha: str
-    default_branch: str
-
-
 @dataclass(slots=True)
 class IntakeToolContext:
     """Per-task state and outcome handoff for crash/performance diagnostic runs."""
@@ -172,7 +160,8 @@ class ToolBindings:
     # back out to the worker; `None` for unit tests that exercise tools
     # without a live RpcClient.
     abort: AbortController | None = None
-    release: ReleaseToolContext | None = None
+    # Where tool calls are recorded when the work belongs to no issue or intake item.
+    audit_key: str | None = None
     intake: IntakeToolContext | None = None
     # Tool call ids whose `execute()` was entered, recorded by the wrapper in
     # `build`. The worker consults it on an errored `tool_execution_end` to
@@ -186,8 +175,8 @@ class ToolBindings:
 
     @property
     def issue_key(self) -> str:
-        if self.release is not None:
-            return self.release.key
+        if self.audit_key is not None:
+            return self.audit_key
         if self.intake is not None:
             return self.intake.key
         issue = _require_issue(self)
@@ -277,12 +266,6 @@ def _require_issue(bindings: ToolBindings) -> IssueInfo:
     if bindings.issue is None:
         _raise_command("this tool requires issue context")
     return bindings.issue
-
-
-def _require_release(bindings: ToolBindings) -> ReleaseToolContext:
-    if bindings.release is None:
-        _raise_command("this tool requires release context")
-    return bindings.release
 
 
 def _git_identity_env(author_name: str, author_email: str) -> dict[str, str]:
@@ -1144,6 +1127,10 @@ def _guarded_push_branch(bindings: ToolBindings, args: Mapping[str, Any], tool_n
         _raise_command(
             f"refusing to push: branch={branch!r} does not match workspace branch {bindings.workspace.branch!r}."
         )
+    if branch == bindings.repo.default_branch:
+        msg = f"refusing to push: {branch!r} is the default branch; changes reach it through a pull request."
+        _audit(bindings, tool_name, args, error=msg)
+        _raise_command(msg)
     # Cosmetic repair BEFORE the head snapshot: commits whose messages carry
     # shell-literal `\n` escapes are rewritten in place (message-only).
     _repair_commit_message_escapes(bindings, args, tool_name=tool_name)
@@ -1280,258 +1267,6 @@ def _check_unconsulted_notes(
     )
     _audit(bindings, tool_name, args, result={"advised_note_ids": advised_ids}, error="pre-publish notes advisory")
     _raise_command(msg)
-
-
-_NON_FAILURE_JOB_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
-
-
-# ---------- release_ci_status ----------
-def _build_release_ci_status(bindings: ToolBindings) -> HostTool[Any, Any]:
-    def execute(args: dict[str, Any], _ctx: HostToolContext[Any]) -> str:
-        release = _require_release(bindings)
-        try:
-            runs = _run_coro(
-                bindings.loop,
-                bindings.github.list_workflow_runs(release.repo, head_sha=release.expected_sha),
-            )
-            rendered_runs: list[dict[str, Any]] = []
-            for run in runs:
-                jobs = _run_coro(
-                    bindings.loop,
-                    bindings.github.list_workflow_jobs(release.repo, run.id),
-                )
-                failed_jobs = [
-                    {
-                        "id": job.id,
-                        "name": job.name,
-                        "conclusion": job.conclusion,
-                        "failed_steps": list(job.failed_steps),
-                        "url": job.html_url,
-                    }
-                    for job in jobs
-                    if job.conclusion not in _NON_FAILURE_JOB_CONCLUSIONS
-                ]
-                rendered_runs.append(
-                    {
-                        "id": run.id,
-                        "name": run.name,
-                        "status": run.status,
-                        "conclusion": run.conclusion,
-                        "url": run.html_url,
-                        "failed_jobs": failed_jobs,
-                    }
-                )
-        except GitHubError as exc:
-            msg = f"GitHub Actions lookup failed: {exc.status} {exc.message}"
-            _audit(bindings, "release_ci_status", args, error=msg)
-            _raise_command(msg)
-        result = {"sha": release.expected_sha, "runs": rendered_runs}
-        _audit(bindings, "release_ci_status", args, result=result)
-        return json.dumps(result)
-
-    return host_tool(
-        name="release_ci_status",
-        description=_tool_description(bindings, "release_ci_status"),
-        parameters={"type": "object", "properties": {}, "additionalProperties": False},
-        execute=execute,
-    )
-
-
-# ---------- release_job_log ----------
-def _build_release_job_log(bindings: ToolBindings) -> HostTool[Any, Any]:
-    def execute(args: dict[str, Any], _ctx: HostToolContext[Any]) -> str:
-        release = _require_release(bindings)
-        job_id = args.get("job_id")
-        if not isinstance(job_id, int) or isinstance(job_id, bool):
-            _raise_command("release_job_log requires an integer 'job_id'.")
-        tail_raw = args.get("tail_lines", 200)
-        if not isinstance(tail_raw, int) or isinstance(tail_raw, bool):
-            _raise_command("release_job_log 'tail_lines' must be an integer.")
-        tail_lines = max(1, min(tail_raw, 1000))
-        try:
-            log_tail = _run_coro(
-                bindings.loop,
-                bindings.github.get_job_log_tail(release.repo, job_id, tail_lines=tail_lines),
-            )
-        except GitHubError as exc:
-            msg = f"GitHub Actions log lookup failed: {exc.status} {exc.message}"
-            _audit(bindings, "release_job_log", args, error=msg)
-            _raise_command(msg)
-        _audit(
-            bindings,
-            "release_job_log",
-            args,
-            result={"job_id": job_id, "tail_lines": tail_lines, "returned_lines": len(log_tail.splitlines())},
-        )
-        return log_tail
-
-    return host_tool(
-        name="release_job_log",
-        description=_tool_description(bindings, "release_job_log"),
-        parameters={
-            "type": "object",
-            "properties": {
-                "job_id": {
-                    "type": "integer",
-                    "description": _param_description(bindings, "release_job_log", "job_id"),
-                },
-                "tail_lines": {
-                    "type": "integer",
-                    "description": _param_description(bindings, "release_job_log", "tail_lines"),
-                },
-            },
-            "required": ["job_id"],
-            "additionalProperties": False,
-        },
-        execute=execute,
-    )
-
-
-# ---------- release_retag ----------
-def _build_release_retag(bindings: ToolBindings) -> HostTool[Any, Any]:
-    def refuse(args: Mapping[str, Any], message: str) -> NoReturn:
-        _audit(bindings, "release_retag", args, error=message)
-        _raise_command(message)
-
-    def execute(args: dict[str, Any], _ctx: HostToolContext[Any]) -> dict[str, Any]:
-        release = _require_release(bindings)
-        summary = args.get("summary")
-        if not isinstance(summary, str) or not summary.strip():
-            _raise_command("release_retag requires a non-empty 'summary'.")
-        summary = summary.strip()
-        if bindings.workspace.branch != release.default_branch:
-            refuse(
-                args,
-                "refusing to retag: workspace branch "
-                f"{bindings.workspace.branch!r} does not match release branch {release.default_branch!r}.",
-            )
-
-        _run_pre_publish_gates(bindings, args, tool_name="release_retag", stage="retag", stage_label="retag")
-
-        status = _run_repo_command(bindings, ["git", "status", "--porcelain", "--untracked-files=normal"])
-        if status.returncode != 0:
-            err = (status.stderr or status.stdout).strip() or f"exit {status.returncode}"
-            refuse(args, f"refusing to retag: could not inspect working tree: {err}")
-        if status.stdout.strip():
-            dirty = "\n  ".join(status.stdout.strip().splitlines())
-            refuse(
-                args,
-                "refusing to retag: working tree is dirty.\n  "
-                f"{dirty}\n"
-                "Commit (or `git stash`) every change before retagging.",
-            )
-
-        identities = _run_repo_command(
-            bindings,
-            ["git", "log", "--format=%H%x09%ae%x09%an", f"origin/{release.default_branch}..HEAD"],
-        )
-        if identities.returncode != 0:
-            err = (identities.stderr or identities.stdout).strip() or f"exit {identities.returncode}"
-            refuse(
-                args,
-                f"refusing to retag: could not inspect commit authors for origin/{release.default_branch}..HEAD: {err}",
-            )
-        offending: list[str] = []
-        for line in identities.stdout.strip().splitlines():
-            parts = line.split("\t")
-            if len(parts) < 3:
-                continue
-            sha, email, name = parts[0], parts[1], parts[2]
-            if email != bindings.author_email or name != bindings.author_name:
-                offending.append(f"{sha[:12]} {name} <{email}>")
-        if offending:
-            details = "\n  ".join(offending)
-            refuse(
-                args,
-                "refusing to retag: commit author identity mismatch. "
-                f"Expected `{bindings.author_name} <{bindings.author_email}>`. "
-                f"Offending commits:\n  {details}\n"
-                "Amend each commit with `git commit --amend --reset-author --no-edit` "
-                f"(or rebase with `git rebase -i origin/{release.default_branch} --exec "
-                "'git commit --amend --reset-author --no-edit'`) and try again.",
-            )
-
-        subject_proc = _run_repo_command(bindings, ["git", "log", "-1", "--format=%s"])
-        if subject_proc.returncode != 0:
-            err = (subject_proc.stderr or subject_proc.stdout).strip() or f"exit {subject_proc.returncode}"
-            refuse(args, f"refusing to retag: could not inspect HEAD subject: {err}")
-        prefix = bindings.settings.release_commit_prefix if bindings.settings is not None else "chore: bump version to "
-        if not subject_proc.stdout.strip().startswith(prefix):
-            refuse(
-                args,
-                f"refusing to retag: HEAD subject must start with {prefix!r} — "
-                "CI's release concurrency group keys on it (#2564); reword the body, not the subject.",
-            )
-
-        head_proc = _run_repo_command(bindings, ["git", "rev-parse", "HEAD"])
-        if head_proc.returncode != 0:
-            err = (head_proc.stderr or head_proc.stdout).strip() or f"exit {head_proc.returncode}"
-            refuse(args, f"refusing to retag: git rev-parse failed: {err}")
-        new_head = head_proc.stdout.strip()
-        if new_head == release.expected_sha:
-            refuse(args, "refusing to retag: HEAD still points at the failing release sha; commit the fix first.")
-
-        try:
-            remote_tag_sha = _run_coro(
-                bindings.loop,
-                bindings.github.get_tag_sha(release.repo, release.tag),
-            )
-        except GitHubError as exc:
-            refuse(args, f"GitHub tag lookup failed: {exc.status} {exc.message}")
-        if remote_tag_sha != release.expected_sha:
-            refuse(args, "refusing to retag: tag moved remotely — a human intervened; aborting.")
-
-        try:
-            pushed = bindings.git_transport.push_release(
-                repo=release.repo,
-                repo_dir=bindings.workspace.repo_dir,
-                branch=release.default_branch,
-                tag=release.tag,
-                expected_head=new_head,
-                slot_uid=bindings.slot_uid,
-            )
-        except HeadDriftError:
-            refuse(
-                args,
-                "refusing to retag: HEAD changed between preflight and push "
-                "(another commit landed; rerun the gate by re-issuing release_retag).",
-            )
-        except GitCommandError as exc:
-            err = (exc.stderr or exc.stdout).strip() or f"exit {exc.returncode}"
-            refuse(args, f"git push failed: {err}")
-        except GitHubError as exc:
-            refuse(args, f"gh-proxy rejected push: {exc.status} {exc.message}")
-
-        row = bindings.db.get_release(release.key)
-        if row is None:
-            refuse(args, f"release state missing for {release.key}")
-        bindings.db.set_release_sha(release.key, pushed.head)
-        bindings.db.set_release_state(release.key, "awaiting_ci")
-        result: dict[str, Any] = {
-            "pushed": pushed.head,
-            "tag": release.tag,
-            "round": row.rounds,
-        }
-        _audit(bindings, "release_retag", args, result={**result, "summary": summary})
-        return result
-
-    return host_tool(
-        name="release_retag",
-        description=_tool_description(bindings, "release_retag"),
-        parameters={
-            "type": "object",
-            "properties": {
-                "summary": {
-                    "type": "string",
-                    "description": _param_description(bindings, "release_retag", "summary"),
-                },
-                "skip_gates": _skip_gates_param(bindings, "release_retag"),
-            },
-            "required": ["summary"],
-            "additionalProperties": False,
-        },
-        execute=execute,
-    )
 
 
 # ---------- gh_push_branch ----------
@@ -1888,10 +1623,7 @@ def _build_abort_task(bindings: ToolBindings) -> HostTool[Any, Any]:
             "task_aborted",
             extra={"issue": bindings.issue_key, "reason": reason},
         )
-        if bindings.release is not None:
-            bindings.db.set_release_state(bindings.release.key, "failed", error=reason)
-        else:
-            bindings.db.set_issue_state(bindings.issue_key, "abandoned")
+        bindings.db.set_issue_state(bindings.issue_key, "abandoned")
         if bindings.abort is not None:
             bindings.abort.signal(reason)
         return "aborted"
@@ -3738,9 +3470,6 @@ def build(bindings: ToolBindings) -> tuple[HostTool[Any, Any], ...]:
         _build_post_comment(bindings),
         _build_close_duplicate(bindings),
         _build_push_branch(bindings),
-        _build_release_ci_status(bindings),
-        _build_release_job_log(bindings),
-        _build_release_retag(bindings),
         _build_open_pr(bindings),
         _build_request_review(bindings),
         _build_repro_record(bindings),
@@ -3769,4 +3498,4 @@ def _track_entry(bindings: ToolBindings, tool: HostTool[Any, Any]) -> HostTool[A
     return replace(tool, execute=execute)
 
 
-__all__ = ["AbortController", "ReleaseToolContext", "IntakeToolContext", "ToolBindings", "build"]
+__all__ = ["AbortController", "IntakeToolContext", "ToolBindings", "build"]

@@ -271,10 +271,10 @@ async def test_dispatch_routes_completed_workflow_to_release_handler(
     db: Database,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    seen: list[tuple[str, int]] = []
+    seen: list[str] = []
 
-    async def fake_handle_release_ci(*, payload, attempts, **_kwargs) -> None:
-        seen.append((str(payload.get("action")), attempts))
+    async def fake_handle_release_ci(*, payload, **_kwargs) -> None:
+        seen.append(str(payload.get("action")))
 
     monkeypatch.setattr(tasks, "handle_release_ci", fake_handle_release_ci, raising=False)
     row = EventRow(
@@ -291,7 +291,7 @@ async def test_dispatch_routes_completed_workflow_to_release_handler(
 
     await _make_pool(settings, db)._dispatch(row)  # noqa: SLF001
 
-    assert seen == [("completed", 2)]
+    assert seen == ["completed"]
 
 
 @pytest.mark.asyncio

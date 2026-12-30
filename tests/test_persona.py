@@ -17,7 +17,7 @@ from robomp.repo_config import (
     RepoProfile,
     TriageConfig,
 )
-from robomp.worker import DirectiveInfo, ReleaseTaskContext, ThreadMessage
+from robomp.worker import DirectiveInfo, ThreadMessage
 
 
 @dataclass(slots=True, frozen=True)
@@ -248,53 +248,6 @@ def test_system_append_pr_review_renders_configured_bot_login() -> None:
     assert "**robomp**" not in out
 
 
-def _release_context() -> ReleaseTaskContext:
-    return ReleaseTaskContext(
-        tag="v17.2.8",
-        version="17.2.8",
-        round=2,
-        max_rounds=5,
-        head_sha="a" * 40,
-        default_branch="main",
-        failures_text="## CI / check (failure)\n`bun check` failed",
-        run_urls=("https://example.invalid/runs/10",),
-    )
-
-
-def test_release_prompts_preserve_retag_contract() -> None:
-    release = _release_context()
-    system = persona.system_append_release(
-        repo=_Repo(),
-        release=release,
-        workspace=_Workspace(branch="main"),
-        release_commit_prefix="chore: bump version to ",
-    )
-    kickoff = persona.kickoff_release(
-        repo=_Repo(),
-        release=release,
-        workspace=_Workspace(branch="main"),
-    )
-    followup = persona.followup_release(
-        repo=_Repo(),
-        release=release,
-        workspace=_Workspace(branch="main"),
-    )
-
-    assert "`chore: bump version to 17.2.8`" in system
-    assert "NEVER bump versions or changelogs" in system
-    assert "After `release_retag` succeeds, END YOUR TURN" in system
-    assert "`bun check` failed" in kickoff
-    assert "2/5" in kickoff
-    assert "still failing" in followup
-    assert "crash-resumed round" in followup
-
-
-def test_release_todo_phases_end_in_retag() -> None:
-    phases = persona.seed_phases("handle_release_ci")
-    assert [phase["name"] for phase in phases] == ["Diagnose", "Fix", "Retag"]
-    assert phases[-1]["tasks"][-1] == "Call release_retag and end the turn"
-
-
 def test_kickoff_lists_duplicate_candidates_with_state() -> None:
     original = IssueIndexEntry(
         repo="octo/widget",
@@ -521,7 +474,6 @@ def test_profile_scope_formats_gates_and_label_taxonomy() -> None:
         gates["open_pr"]
         == "`fmt`: `ruff format .` (auto-amended into HEAD) → `lint`: `ruff check .` → `test`: `pytest -q`"
     )
-    assert gates["retag"] == "`fmt`: `ruff format .` (auto-amended into HEAD)"
     assert gates["mutating_commands"] == "`ruff format .`"
     assert gates["has_push"] and gates["has_any"] and gates["has_mutating"]
 

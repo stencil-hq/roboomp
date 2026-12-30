@@ -896,28 +896,6 @@ def push_staged(
     _track_push(lambda args: _run_pool_git(args, pool_dir), branch, staged.head)
 
 
-def push_release_staged(
-    pool_dir: Path,
-    branch: str,
-    tag: str,
-    staged: StagedPush,
-    *,
-    token: str | None,
-    remote_url: str | None = None,
-    auth_url: str | None = None,
-) -> None:
-    """Atomically fast-forward a release branch to a staged commit and force its tag there."""
-    _push_from_pool(
-        pool_dir,
-        ["--atomic"],
-        [f"{staged.head}:refs/heads/{branch}", f"+{staged.head}:refs/tags/{tag}"],
-        token=token,
-        remote_url=remote_url,
-        auth_url=auth_url,
-    )
-    _track_push(lambda args: _run_pool_git(args, pool_dir), branch, staged.head)
-
-
 def record_push(repo_dir: Path, branch: str, head: str, slot_uid: int | None = None) -> PushResult:
     """Tell the checkout that origin's `branch` is at `head` now, which is the lease of its next push."""
     slot_kwargs = _slot_subprocess_kwargs(slot_uid)
@@ -945,22 +923,6 @@ def push(
     return record_push(repo_dir, branch, staged.head, slot_uid)
 
 
-def push_release(
-    repo_dir: Path,
-    *,
-    pool_dir: Path,
-    branch: str,
-    tag: str,
-    expected_head: str,
-    token: str | None,
-    slot_uid: int | None = None,
-) -> PushResult:
-    """Stage, push and record a release: its branch and its tag move to the same commit."""
-    staged = stage_push(repo_dir, pool_dir=pool_dir, branch=branch, expected_head=expected_head, slot_uid=slot_uid)
-    push_release_staged(pool_dir, branch, tag, staged, token=token)
-    return record_push(repo_dir, branch, staged.head, slot_uid)
-
-
 __all__ = [
     "AUTH_ENV_VAR",
     "SECRET_ENV_KEYS",
@@ -981,7 +943,6 @@ __all__ = [
     "pool_identity",
     "pool_run_kwargs",
     "push",
-    "push_release",
     "redact_credentials",
     "rev_parse_head",
 ]

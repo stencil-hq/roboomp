@@ -1,364 +1,185 @@
-from __future__ import annotations
+"""`handle_release_ci`: what CI verdicts make of a release's state."""
 
-import os
-import subprocess
-from pathlib import Path
+from __future__ import annotations
 
 import httpx
 import pytest
 
 from robomp import tasks
 from robomp.config import Settings
-from robomp.db import Database
+from robomp.db import Database, ReleaseRow
 from robomp.github_client import GitHubClient
-from robomp.sandbox import SandboxManager
 
 _REPO = "octo/widget"
 _TAG = "v17.2.8"
-_VERSION = "17.2.8"
+_SHA = "a" * 40
+_FIX = "b" * 40
 
 
-def _git(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(
-        ["git", *args],
-        cwd=cwd,
-        check=True,
-        capture_output=True,
-        text=True,
-        env=os.environ
-        | {
-            "GIT_AUTHOR_NAME": "release-test",
-            "GIT_AUTHOR_EMAIL": "release-test@example.invalid",
-            "GIT_COMMITTER_NAME": "release-test",
-            "GIT_COMMITTER_EMAIL": "release-test@example.invalid",
-        },
-    )
-    return proc.stdout.strip()
-
-
-def _release_repo(tmp_path: Path) -> tuple[Path, str]:
-    origin = tmp_path / "origin.git"
-    seed = tmp_path / "seed"
-    _git(tmp_path, "init", "--bare", "--initial-branch=main", str(origin))
-    _git(tmp_path, "init", "--initial-branch=main", str(seed))
-    (seed / "README.md").write_text("release\n", encoding="utf-8")
-    _git(seed, "add", "README.md")
-    _git(seed, "commit", "-m", f"chore: bump version to {_VERSION}")
-    _git(seed, "remote", "add", "origin", str(origin))
-    _git(seed, "push", "--set-upstream", "origin", "main")
-    return origin, _git(seed, "rev-parse", "HEAD")
+@pytest.fixture(autouse=True)
+def _sentinel_on(settings: Settings) -> None:
+    settings.release_sentinel_enabled = True
 
 
 def _run(
-    run_id: int,
+    run_id: int = 1,
+    conclusion: str | None = "success",
     *,
-    conclusion: str | None,
-    status: str = "completed",
+    sha: str = _SHA,
     name: str = "CI",
-    head_sha: str,
+    attempt: int = 1,
 ) -> dict[str, object]:
     return {
         "id": run_id,
         "name": name,
         "event": "push",
-        "status": status,
+        "status": "in_progress" if conclusion is None else "completed",
         "conclusion": conclusion,
         "head_branch": "main",
-        "head_sha": head_sha,
+        "head_sha": sha,
         "html_url": f"https://example/runs/{run_id}",
-        "run_attempt": 1,
+        "run_attempt": attempt,
+        "created_at": "2026-01-01T00:00:00Z",
     }
 
 
-def _payload(head_sha: str, clone_url: Path, *, conclusion: str) -> dict[str, object]:
-    return {
-        "action": "completed",
-        "repository": {
-            "full_name": _REPO,
-            "default_branch": "main",
-            "clone_url": str(clone_url),
-            "private": False,
-        },
-        "workflow_run": {
-            "id": 1,
-            "name": "CI",
-            "head_branch": "main",
-            "head_sha": head_sha,
-            "html_url": "https://example/runs/1",
-            "conclusion": conclusion,
-            "head_commit": {"message": f"chore: bump version to {_VERSION}"},
-        },
-    }
+class _Forge:
+    """The tag, the workflow runs and the published release a forge would report."""
 
+    def __init__(self, *runs: dict[str, object], tag: str = _TAG, tag_sha: str | None = _SHA) -> None:
+        self.runs = list(runs)
+        self.tag = tag
+        self.tag_sha = tag_sha
+        self.published = True
 
-def _github(
-    *,
-    head_sha: str,
-    runs: list[dict[str, object]] | None = None,
-    tag_sha: str | None = None,
-    release_exists: bool = True,
-) -> GitHubClient:
-    resolved_tag_sha = head_sha if tag_sha is None else tag_sha
+    def client(self) -> GitHubClient:
+        return GitHubClient("token", transport=httpx.MockTransport(self._answer))
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def _answer(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
-        if path.endswith(f"/git/ref/tags/{_TAG}"):
-            return httpx.Response(200, json={"object": {"type": "commit", "sha": resolved_tag_sha}})
-        if path.endswith("/actions/runs"):
-            return httpx.Response(200, json={"workflow_runs": runs or []})
-        if path.endswith("/jobs"):
-            return httpx.Response(200, json={"jobs": []})
-        if path.endswith("/logs"):
-            return httpx.Response(200, text="failure")
-        if path.endswith(f"/releases/tags/{_TAG}"):
-            if not release_exists:
+        if path.endswith(f"/git/ref/tags/{self.tag}"):
+            if self.tag_sha is None:
                 return httpx.Response(404, json={"message": "Not Found"})
-            return httpx.Response(
-                200,
-                json={
-                    "tag_name": _TAG,
-                    "name": _VERSION,
-                    "draft": False,
-                    "prerelease": False,
-                    "html_url": "https://example/release",
-                    "assets": [],
-                },
-            )
+            return httpx.Response(200, json={"object": {"type": "commit", "sha": self.tag_sha}})
+        if path.endswith("/actions/runs"):
+            sha = request.url.params["head_sha"]
+            return httpx.Response(200, json={"workflow_runs": [run for run in self.runs if run["head_sha"] == sha]})
+        if path.endswith(f"/releases/tags/{self.tag}"):
+            return httpx.Response(200, json={"tag_name": self.tag, "draft": not self.published})
         raise AssertionError(f"unexpected GitHub request: {request.url}")
 
-    return GitHubClient("token", transport=httpx.MockTransport(handler))
+
+async def _deliver(
+    settings: Settings, db: Database, forge: _Forge, run: dict[str, object], *, tag: str = _TAG
+) -> ReleaseRow | None:
+    """Handle the delivery of a finished run; returns the row of its release."""
+    payload = {
+        "action": "completed",
+        "repository": {"full_name": _REPO, "default_branch": "main"},
+        "workflow_run": run | {"head_commit": {"message": f"chore: bump version to {tag.removeprefix('v')}\n\nNotes"}},
+    }
+    await tasks.handle_release_ci(settings=settings, db=db, github=forge.client(), payload=payload)
+    return next((row for row in db.list_releases() if row.tag == tag), None)
 
 
-async def _handle(
-    *,
-    settings: Settings,
-    db: Database,
-    sandbox: SandboxManager,
-    github: GitHubClient,
-    payload: dict[str, object],
+@pytest.mark.parametrize("tag_sha", [None, _FIX])
+async def test_verdict_on_a_commit_without_the_tag_is_ignored(
+    settings: Settings, db: Database, tag_sha: str | None
 ) -> None:
-    await tasks.handle_release_ci(
-        settings=settings,
-        db=db,
-        github=github,
-        sandbox=sandbox,
-        git_transport=sandbox.transport,
-        payload=payload,
-        delivery_id="delivery-1",
-    )
+    run = _run(conclusion="failure")
+    assert await _deliver(settings, db, _Forge(run, tag_sha=tag_sha), run) is None
 
 
-@pytest.mark.asyncio
-async def test_stale_release_event_does_not_create_round(
-    settings: Settings,
-    db: Database,
-    tmp_path: Path,
+async def test_an_event_queued_before_the_sentinel_was_switched_off_does_nothing(
+    settings: Settings, db: Database
 ) -> None:
-    origin, head = _release_repo(tmp_path)
-    sandbox = SandboxManager(settings.workspace_root)
-    await _handle(
-        settings=settings,
-        db=db,
-        sandbox=sandbox,
-        github=_github(head_sha=head, tag_sha="new-tag-sha"),
-        payload=_payload(head, origin, conclusion="failure"),
-    )
-    assert db.get_release(f"{_REPO}#{_TAG}") is None
+    settings.release_sentinel_enabled = False
+    run = _run(conclusion="failure")
+    assert await _deliver(settings, db, _Forge(run), run) is None
 
 
-@pytest.mark.asyncio
-async def test_success_marks_release_green_when_all_runs_and_release_exist(
-    settings: Settings,
-    db: Database,
-    tmp_path: Path,
-) -> None:
-    origin, head = _release_repo(tmp_path)
-    sandbox = SandboxManager(settings.workspace_root)
-    runs = [_run(1, conclusion="success", head_sha=head)]
-    await _handle(
-        settings=settings,
-        db=db,
-        sandbox=sandbox,
-        github=_github(head_sha=head, runs=runs),
-        payload=_payload(head, origin, conclusion="success"),
-    )
-    row = db.get_release(f"{_REPO}#{_TAG}")
-    assert row is not None and row.state == "green"
+async def test_release_is_green_once_every_run_is_and_it_is_published(settings: Settings, db: Database) -> None:
+    ci = _run(1)
+    forge = _Forge(ci, _run(2, None, name="Nix"))
+    row = await _deliver(settings, db, forge, ci)
+    assert row is not None and (row.state, row.version, row.current_sha) == ("awaiting_ci", "17.2.8", _SHA)
+
+    nix = _run(2, "cancelled", name="Nix")
+    forge.runs = [ci, nix]
+    row = await _deliver(settings, db, forge, nix)
+    assert row is not None and (row.state, row.last_error) == ("green", None)
 
 
-@pytest.mark.asyncio
-async def test_success_waits_for_an_in_progress_run(
-    settings: Settings,
-    db: Database,
-    tmp_path: Path,
-) -> None:
-    origin, head = _release_repo(tmp_path)
-    sandbox = SandboxManager(settings.workspace_root)
-    runs = [
-        _run(1, conclusion="success", head_sha=head),
-        _run(2, conclusion=None, status="in_progress", name="Nix", head_sha=head),
-    ]
-    await _handle(
-        settings=settings,
-        db=db,
-        sandbox=sandbox,
-        github=_github(head_sha=head, runs=runs),
-        payload=_payload(head, origin, conclusion="success"),
-    )
-    row = db.get_release(f"{_REPO}#{_TAG}")
+async def test_green_ci_without_a_published_release_is_a_failure(settings: Settings, db: Database) -> None:
+    run = _run()
+    forge = _Forge(run)
+    forge.published = False
+    row = await _deliver(settings, db, forge, run)
+    assert row is not None
+    assert (row.state, row.last_error) == ("failed", "CI green but GitHub Release missing/draft")
+
+
+async def test_runs_that_were_only_cancelled_prove_nothing(settings: Settings, db: Database) -> None:
+    run = _run(conclusion="cancelled")
+    row = await _deliver(settings, db, _Forge(run), run)
     assert row is not None and row.state == "awaiting_ci"
 
 
-@pytest.mark.asyncio
-async def test_green_ci_without_release_marks_failed(
-    settings: Settings,
-    db: Database,
-    tmp_path: Path,
-) -> None:
-    origin, head = _release_repo(tmp_path)
-    sandbox = SandboxManager(settings.workspace_root)
-    runs = [_run(1, conclusion="success", head_sha=head)]
-    await _handle(
-        settings=settings,
-        db=db,
-        sandbox=sandbox,
-        github=_github(head_sha=head, runs=runs, release_exists=False),
-        payload=_payload(head, origin, conclusion="success"),
-    )
-    row = db.get_release(f"{_REPO}#{_TAG}")
+@pytest.mark.parametrize("conclusion", ["failure", "timed_out", "startup_failure", "action_required"])
+async def test_failing_run_fails_the_release_and_is_named(settings: Settings, db: Database, conclusion: str) -> None:
+    # The forge's list still shows the run as it was before the delivery.
+    forge = _Forge(_run(1), _run(2, None, name="Deploy"))
+    row = await _deliver(settings, db, forge, _run(2, conclusion, name="Deploy"))
     assert row is not None
-    assert row.state == "failed"
-    assert row.last_error == "CI green but GitHub Release missing/draft"
+    assert (row.state, row.last_error) == ("failed", f"Deploy ended as {conclusion}: https://example/runs/2")
 
 
-@pytest.mark.asyncio
-async def test_cancelled_nix_run_does_not_block_green(
-    settings: Settings,
-    db: Database,
-    tmp_path: Path,
-) -> None:
-    origin, head = _release_repo(tmp_path)
-    sandbox = SandboxManager(settings.workspace_root)
-    runs = [
-        _run(1, conclusion="success", head_sha=head),
-        _run(2, conclusion="cancelled", name="Nix", head_sha=head),
-    ]
-    await _handle(
-        settings=settings,
-        db=db,
-        sandbox=sandbox,
-        github=_github(head_sha=head, runs=runs),
-        payload=_payload(head, origin, conclusion="success"),
-    )
-    row = db.get_release(f"{_REPO}#{_TAG}")
+async def test_rerun_on_the_same_commit_updates_a_finished_release(settings: Settings, db: Database) -> None:
+    red = _run(conclusion="failure")
+    forge = _Forge(red)
+    row = await _deliver(settings, db, forge, red)
+    assert row is not None and row.state == "failed"
+
+    rerun = _run(attempt=2)
+    forge.runs = [rerun]
+    row = await _deliver(settings, db, forge, rerun)
+    assert row is not None and (row.state, row.last_error) == ("green", None)
+
+    # The first attempt's delivery was delayed: the rerun has the last word.
+    row = await _deliver(settings, db, forge, red)
     assert row is not None and row.state == "green"
 
-
-@pytest.mark.asyncio
-async def test_failure_bumps_round_and_runs_agent(
-    settings: Settings,
-    db: Database,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    origin, head = _release_repo(tmp_path)
-    sandbox = SandboxManager(settings.workspace_root)
-    calls: list[int] = []
-
-    async def fake_run_task(*, task_kind: str, inputs) -> None:
-        assert task_kind == "handle_release_ci"
-        assert inputs.release is not None
-        calls.append(inputs.release.round)
-        inputs.db.set_release_state(f"{_REPO}#{_TAG}", "awaiting_ci")
-
-    monkeypatch.setattr(tasks, "run_task", fake_run_task)
-    runs = [_run(1, conclusion="failure", head_sha=head)]
-    await _handle(
-        settings=settings,
-        db=db,
-        sandbox=sandbox,
-        github=_github(head_sha=head, runs=runs),
-        payload=_payload(head, origin, conclusion="failure"),
-    )
-    row = db.get_release(f"{_REPO}#{_TAG}")
-    assert calls == [1]
-    assert row is not None and row.rounds == 1 and row.state == "awaiting_ci"
-
-
-@pytest.mark.asyncio
-async def test_failure_at_round_cap_marks_failed_without_agent(
-    settings: Settings,
-    db: Database,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    origin, head = _release_repo(tmp_path)
-    sandbox = SandboxManager(settings.workspace_root)
-    key = f"{_REPO}#{_TAG}"
-    db.upsert_release(
-        repo=_REPO,
-        tag=_TAG,
-        version=_VERSION,
-        current_sha=head,
-        session_dir="/session",
-    )
-    for round_number in range(settings.release_max_rounds):
-        db.bump_release_round(key, failed_sha=f"older-{round_number}")
-
-    called = False
-
-    async def fake_run_task(**_kwargs) -> None:
-        nonlocal called
-        called = True
-
-    monkeypatch.setattr(tasks, "run_task", fake_run_task)
-    await _handle(
-        settings=settings,
-        db=db,
-        sandbox=sandbox,
-        github=_github(head_sha=head),
-        payload=_payload(head, origin, conclusion="failure"),
-    )
-    row = db.get_release(key)
-    assert called is False
+    red_again = _run(conclusion="failure", attempt=3)
+    forge.runs = [red_again]
+    row = await _deliver(settings, db, forge, red_again)
     assert row is not None and row.state == "failed"
-    assert row.last_error is not None and row.last_error.startswith(f"round cap {settings.release_max_rounds} reached")
 
 
-@pytest.mark.asyncio
-async def test_fixing_same_sha_resumes_without_round_bump(
-    settings: Settings,
-    db: Database,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    origin, head = _release_repo(tmp_path)
-    sandbox = SandboxManager(settings.workspace_root)
-    key = f"{_REPO}#{_TAG}"
-    db.upsert_release(
-        repo=_REPO,
-        tag=_TAG,
-        version=_VERSION,
-        current_sha=head,
-        session_dir="/session",
-    )
-    db.bump_release_round(key, failed_sha=head)
-    calls: list[int] = []
+async def test_fix_on_a_moved_tag_updates_a_failed_release(settings: Settings, db: Database) -> None:
+    red, fixed = _run(conclusion="failure"), _run(2, sha=_FIX)
+    forge = _Forge(red, fixed)
+    row = await _deliver(settings, db, forge, red)
+    assert row is not None and row.state == "failed"
 
-    async def fake_run_task(*, inputs, **_kwargs) -> None:
-        assert inputs.release is not None
-        calls.append(inputs.release.round)
-        inputs.db.set_release_state(key, "awaiting_ci")
+    forge.tag_sha = _FIX
+    row = await _deliver(settings, db, forge, fixed)
+    assert row is not None and (row.state, row.current_sha, row.last_error) == ("green", _FIX, None)
 
-    monkeypatch.setattr(tasks, "run_task", fake_run_task)
-    runs = [_run(1, conclusion="failure", head_sha=head)]
-    await _handle(
-        settings=settings,
-        db=db,
-        sandbox=sandbox,
-        github=_github(head_sha=head, runs=runs),
-        payload=_payload(head, origin, conclusion="failure"),
-    )
-    row = db.get_release(key)
-    assert calls == [1]
-    assert row is not None and row.rounds == 1
+    # The old commit has no say any more.
+    row = await _deliver(settings, db, forge, red)
+    assert row is not None and (row.state, row.current_sha) == ("green", _FIX)
+
+
+async def test_rerun_of_an_older_release_leaves_the_current_one_alone(settings: Settings, db: Database) -> None:
+    old = _run(conclusion="failure")
+    old_forge = _Forge(old)
+    await _deliver(settings, db, old_forge, old)
+    current = _run(2, conclusion="failure", sha=_FIX) | {"created_at": "2026-01-02T00:00:00Z"}
+    await _deliver(settings, db, _Forge(current, tag="v17.2.9", tag_sha=_FIX), current, tag="v17.2.9")
+    states = {row.tag: row.state for row in db.list_releases()}
+    assert states == {_TAG: "superseded", "v17.2.9": "failed"}
+
+    rerun = _run(attempt=2)
+    old_forge.runs = [rerun]
+    await _deliver(settings, db, old_forge, rerun)
+    assert {row.tag: row.state for row in db.list_releases()} == states

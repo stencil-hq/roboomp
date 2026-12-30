@@ -12,7 +12,6 @@ from robomp import persona
 from robomp.gateway_relay import agent_url
 from robomp.provision import render_models_yml
 from robomp.repo_config import RepoProfile, load_file_config
-from robomp.worker import ReleaseTaskContext
 
 EXAMPLES_DIR = Path(__file__).resolve().parents[1] / "examples"
 EXAMPLE_CONFIGS = sorted(EXAMPLES_DIR.glob("*/robomp.toml"))
@@ -113,7 +112,6 @@ def test_oh_my_pi_profile_resolves_gates_caches_and_release() -> None:
 
     assert [gate.name for gate in profile.gates_for_stage("push")] == ["fix", "check"]
     assert [gate.name for gate in profile.gates_for_stage("open_pr")] == ["fix", "check", "test"]
-    assert [gate.name for gate in profile.gates_for_stage("retag")] == ["fix", "check"]
     assert profile.release.enabled
     assert not cfg.resolve_repo("someone/else").release.enabled
 
@@ -187,29 +185,6 @@ def test_oh_my_pi_pr_review_carries_rank_and_provider_labels() -> None:
     assert "provider:" in out
 
 
-def test_oh_my_pi_release_carries_commit_prefix() -> None:
-    profile = _omp_profile()
-    release = ReleaseTaskContext(
-        tag="v17.2.8",
-        version="17.2.8",
-        round=1,
-        max_rounds=profile.release.max_rounds,
-        head_sha="a" * 40,
-        default_branch="main",
-        failures_text="## CI / check (failure)",
-        run_urls=(),
-    )
-    out = persona.system_append_release(
-        repo=_Repo(),
-        release=release,
-        workspace=_Workspace(branch="main"),
-        release_commit_prefix=profile.release.commit_prefix,
-        profile=profile,
-    )
-
-    assert "`chore: bump version to 17.2.8`" in out
-
-
 TERN_DIR = EXAMPLES_DIR / "tern"
 TERN_REPO = "stencil-hq/tern"
 
@@ -244,8 +219,7 @@ def test_tern_profile_inherits_rust_cargo_and_layers_workspace_gates() -> None:
     assert not gates["fmt-check"].mutates
     assert gates["test"].on == ("open_pr",)
     every_stage = ["fmt", "fmt-check", "boundary", "css-ts-lint", "clippy"]
-    for stage in ("push", "retag"):
-        assert [gate.name for gate in profile.gates_for_stage(stage)] == every_stage
+    assert [gate.name for gate in profile.gates_for_stage("push")] == every_stage
     assert [gate.name for gate in profile.gates_for_stage("open_pr")] == [*every_stage, "test"]
 
     assert profile.triage.area_labels

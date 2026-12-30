@@ -39,7 +39,7 @@ from functools import cache, lru_cache
 from importlib import resources
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from robomp.git_ops import DirtyState
 from robomp.github_client import CommentInfo, IssueIndexEntry, IssueInfo, PullRequestInfo, RepoInfo
@@ -48,16 +48,12 @@ from robomp.repo_config import FEATURE_TYPES, CustomLabelDimension, GateSpec, Re
 from robomp.sandbox import Workspace, is_pr_head_branch
 from robomp.steering import Speaker
 
-if TYPE_CHECKING:
-    from robomp.worker import ReleaseTaskContext
-
 _BUNDLED_PACKAGE = "robomp.prompts"
 STANDARD_FRAGMENTS: tuple[str, ...] = (
     "philosophy",
     "triage_rules",
     "merit_gate",
     "pr_review_rubric",
-    "release_notes",
 )
 
 # ---------------------------------------------------------------------------
@@ -422,15 +418,12 @@ def _dimension_doc(key: str, dimension: CustomLabelDimension) -> str:
 def _gates_scope(profile: RepoProfile) -> dict[str, Any]:
     push = _gate_chain(profile.gates_for_stage("push"))
     open_pr = _gate_chain(profile.gates_for_stage("open_pr"))
-    retag = _gate_chain(profile.gates_for_stage("retag"))
     mutating = ", ".join(_gate_command(gate) for gate in profile.gates if gate.mutates)
     return {
         "push": push,
         "open_pr": open_pr,
-        "retag": retag,
         "has_push": bool(push),
         "has_open_pr": bool(open_pr),
-        "has_retag": bool(retag),
         "has_any": bool(profile.gates),
         "mutating_commands": mutating,
         "has_mutating": bool(mutating),
@@ -756,60 +749,6 @@ def system_append_pr_review(
         profile=profile,
         default_branch=_repo_default_branch(repo),
         issue_number=issue.number,
-    )
-
-
-def system_append_release(
-    *,
-    repo: RepoInfo,
-    release: ReleaseTaskContext,
-    workspace: Workspace,
-    release_commit_prefix: str,
-    profile: RepoProfile | None = None,
-) -> str:
-    """Render the invariant release-repair instructions for every round."""
-    return _prompt(
-        "system_append_release.md",
-        {
-            "repo": repo,
-            "release": release,
-            "workspace": workspace,
-            "release_commit_prefix": release_commit_prefix,
-        },
-        profile=profile,
-        default_branch=_repo_default_branch(repo),
-    )
-
-
-def kickoff_release(
-    *,
-    repo: RepoInfo,
-    release: ReleaseTaskContext,
-    workspace: Workspace,
-    profile: RepoProfile | None = None,
-) -> str:
-    """Render the first failed-CI round for a release."""
-    return _prompt(
-        "kickoff_release.md",
-        {"repo": repo, "release": release, "workspace": workspace},
-        profile=profile,
-        default_branch=_repo_default_branch(repo),
-    )
-
-
-def followup_release(
-    *,
-    repo: RepoInfo,
-    release: ReleaseTaskContext,
-    workspace: Workspace,
-    profile: RepoProfile | None = None,
-) -> str:
-    """Render a later or crash-resumed failed-CI release round."""
-    return _prompt(
-        "followup_release.md",
-        {"repo": repo, "release": release, "workspace": workspace},
-        profile=profile,
-        default_branch=_repo_default_branch(repo),
     )
 
 
@@ -1321,8 +1260,6 @@ _SAMPLE_ISSUE_NUMBER = 1
 
 def _sample_scope(default_branch: str) -> dict[str, Any]:
     """Union of every call scope the bundled prompts render with, filled with dummy values."""
-    from robomp.worker import ReleaseTaskContext
-
     root = Path("/nonexistent/robomp-validate")
     return {
         "repo": RepoInfo(
@@ -1364,17 +1301,6 @@ def _sample_scope(default_branch: str) -> dict[str, Any]:
             body="Sample PR body",
             head_sha="0" * 40,
         ),
-        "release": ReleaseTaskContext(
-            tag="v1.0.0",
-            version="1.0.0",
-            round=1,
-            max_rounds=5,
-            head_sha="0" * 40,
-            default_branch=default_branch,
-            failures_text="## CI (failure)",
-            run_urls=("https://example.invalid/runs/1",),
-        ),
-        "release_commit_prefix": "chore: release ",
         "bot_login": "sample-bot",
         "candidates": "(no similar issues or PRs in the local index)",
         "repo_notes": "- **[Note #1 · invariant] Sample invariant** (`src/sample.py`)\n  Rule: keep sample invariant.",
@@ -1548,7 +1474,6 @@ __all__ = [
     "finalized_issue_comment",
     "finalized_pr_comment",
     "followup_comment",
-    "followup_release",
     "followup_review",
     "host_tool_description",
     "host_tool_parameter_description",
@@ -1558,7 +1483,6 @@ __all__ = [
     "kickoff_directive",
     "kickoff_performance",
     "kickoff_pr_review",
-    "kickoff_release",
     "kickoff_retro",
     "question_autoclose_suffix",
     "render",
@@ -1568,7 +1492,6 @@ __all__ = [
     "seed_phases",
     "system_append",
     "system_append_pr_review",
-    "system_append_release",
     "system_append_retro",
     "system_append_intake",
     "unable_to_reproduce_comment",

@@ -491,74 +491,33 @@ def test_close_issue_propagates_error() -> None:
     assert exc.value.status == 404
 
 
-def test_release_action_reads_parse_runs_jobs_and_failed_steps() -> None:
+def test_workflow_runs_of_a_commit_are_parsed() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/repos/octo/widget/actions/runs":
-            assert request.url.params["head_sha"] == "abc"
-            assert request.url.params["per_page"] == "100"
-            return httpx.Response(
-                200,
-                json={
-                    "workflow_runs": [
-                        {
-                            "id": 10,
-                            "name": "CI",
-                            "event": "push",
-                            "status": "completed",
-                            "conclusion": "failure",
-                            "head_branch": "main",
-                            "head_sha": "abc",
-                            "html_url": "https://example/runs/10",
-                            "run_attempt": 2,
-                        }
-                    ]
-                },
-            )
-        assert request.url.path == "/repos/octo/widget/actions/runs/10/jobs"
-        assert request.url.params["filter"] == "latest"
+        assert request.url.path == "/repos/octo/widget/actions/runs"
+        assert request.url.params["head_sha"] == "abc"
+        assert request.url.params["per_page"] == "100"
         return httpx.Response(
             200,
             json={
-                "jobs": [
+                "workflow_runs": [
                     {
-                        "id": 20,
-                        "run_id": 10,
-                        "name": "test",
+                        "id": 10,
+                        "name": "CI",
+                        "event": "push",
                         "status": "completed",
                         "conclusion": "failure",
-                        "html_url": "https://example/jobs/20",
-                        "steps": [
-                            {"name": "checkout", "conclusion": "success"},
-                            {"name": "tests", "conclusion": "failure"},
-                            {"name": "cleanup", "conclusion": "skipped"},
-                        ],
+                        "head_branch": "main",
+                        "head_sha": "abc",
+                        "html_url": "https://example/runs/10",
+                        "run_attempt": 2,
                     }
                 ]
             },
         )
 
     client = GitHubClient("tok", transport=httpx.MockTransport(handler))
-    runs = _run_async(client.list_workflow_runs("octo/widget", head_sha="abc"))
-    jobs = _run_async(client.list_workflow_jobs("octo/widget", runs[0].id))
-    assert runs[0].run_attempt == 2
-    assert runs[0].head_sha == "abc"
-    assert jobs[0].failed_steps == ("tests",)
-
-
-def test_job_log_tail_follows_redirect_and_caps_retained_bytes() -> None:
-    payload = b"discard\n" + (b"x" * (4 * 1024 * 1024)) + b"\nlast\n"
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith("/logs"):
-            return httpx.Response(302, headers={"location": "https://logs.example/job.txt"})
-        assert request.url.host == "logs.example"
-        return httpx.Response(200, content=payload)
-
-    client = GitHubClient("tok", transport=httpx.MockTransport(handler))
-    tail = _run_async(client.get_job_log_tail("octo/widget", 20, tail_lines=2))
-    assert len(tail.encode()) <= 4 * 1024 * 1024
-    assert tail.endswith("\nlast")
-    assert "discard" not in tail
+    [run] = _run_async(client.list_workflow_runs("octo/widget", head_sha="abc"))
+    assert (run.id, run.run_attempt, run.head_sha, run.conclusion) == (10, 2, "abc", "failure")
 
 
 def test_tag_dereference_and_release_metadata() -> None:

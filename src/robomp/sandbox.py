@@ -89,9 +89,6 @@ from robomp.git_ops import (
 from robomp.git_ops import (
     push as git_push,
 )
-from robomp.git_ops import (
-    push_release as git_push_release,
-)
 from robomp.provision import toolchain_path_entries
 from robomp.repo_config import RepoProfile, ToolchainConfig, WorkspaceConfig
 
@@ -268,19 +265,6 @@ class GitTransport(Protocol):
         """Push `branch` to origin. MUST refuse if HEAD has drifted from `expected_head`."""
         ...
 
-    def push_release(
-        self,
-        *,
-        repo: str,
-        repo_dir: Path,
-        branch: str,
-        tag: str,
-        expected_head: str,
-        slot_uid: int | None = None,
-    ) -> PushResult:
-        """Atomically push a release branch and move its tag."""
-        ...
-
 
 class LocalGitTransport:
     """Default GitTransport: run git in-process with ephemeral PAT injection.
@@ -335,26 +319,6 @@ class LocalGitTransport:
             repo_dir,
             pool_dir=pool_path(repo_dir.parent.parent, repo),
             branch=branch,
-            expected_head=expected_head,
-            token=self._token,
-            slot_uid=slot_uid,
-        )
-
-    def push_release(
-        self,
-        *,
-        repo: str,
-        repo_dir: Path,
-        branch: str,
-        tag: str,
-        expected_head: str,
-        slot_uid: int | None = None,
-    ) -> PushResult:
-        return git_push_release(
-            repo_dir,
-            pool_dir=pool_path(repo_dir.parent.parent, repo),
-            branch=branch,
-            tag=tag,
             expected_head=expected_head,
             token=self._token,
             slot_uid=slot_uid,
@@ -1431,82 +1395,6 @@ class SandboxManager:
 
         if git("rev-parse", "HEAD").strip() != head:
             git("checkout", "-q", "--force", "--detach", head)
-
-    def ensure_release_workspace(
-        self,
-        *,
-        repo: str,
-        clone_url: str,
-        default_branch: str,
-        tag: str,
-        author_name: str,
-        author_email: str,
-        slot_uid: int | None = None,
-        profile: RepoProfile | None = None,
-    ) -> Workspace:
-        """Create or reset the repository's reusable main-branch release checkout."""
-        with self._repo_lock(repo):
-            self._require_pool_user(repo, slot_uid)
-            pool = self.ensure_clone(
-                repo=repo,
-                clone_url=clone_url,
-                default_branch=default_branch,
-                refresh=False,
-            )
-            self.transport.fetch_pool(repo=repo, pool_dir=pool)
-            ws_root = self.workspace_root(repo, "release")
-            repo_dir = ws_root / "repo"
-            session_dir = ws_root / f".omp-session-{tag}"
-            context_dir = ws_root / "context"
-            artifacts_dir = ws_root / "artifacts"
-            ws_root.mkdir(parents=True, exist_ok=True)
-            _close_workspace(ws_root)
-            profile = profile if profile is not None else self._profile(repo)
-
-            resumed = _has_checkout(repo_dir)
-            start = None if resumed else self._pool_commit(pool, f"refs/remotes/origin/{default_branch}")
-            if start is None and not resumed:
-                raise GitCommandError(
-                    ["git", "rev-parse", f"origin/{default_branch}"], 128, "", "no commit to start from"
-                )
-            work_dir = self._enter_workspace(
-                ws_root,
-                session_dir,
-                profile=profile,
-                slot_uid=slot_uid,
-                new_checkout=not resumed,
-            )
-            self._open_checkout(
-                work_dir,
-                pool,
-                start=start,
-                branch=default_branch,
-                default_branch=default_branch,
-                author_name=author_name,
-                author_email=author_email,
-                slot_uid=slot_uid,
-            )
-            if work_dir != repo_dir:
-                work_dir.rename(repo_dir)
-            for command in (
-                ["checkout", "--force", "-B", default_branch, f"origin/{default_branch}"],
-                ["reset", "--hard", f"origin/{default_branch}"],
-                ["clean", "-fd"],
-            ):
-                _slot_git(command, repo_dir, slot_uid, slot_group=self._slot_group)
-            workspace = Workspace(
-                root=ws_root,
-                repo_dir=repo_dir,
-                session_dir=session_dir,
-                context_dir=context_dir,
-                artifacts_dir=artifacts_dir,
-                branch=default_branch,
-                repo_full_name=repo,
-                issue_number="release",
-                profile=profile,
-            )
-            self._populate_artifact_caches(workspace, profile=profile, slot_uid=slot_uid)
-            return workspace
 
     def _populate_artifact_caches(
         self,

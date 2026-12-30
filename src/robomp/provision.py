@@ -522,7 +522,6 @@ def _home_file_path(agent_home: Path, relpath: str) -> Path:
 def _configured_models(settings: Settings, manifests: ManifestSet | None) -> tuple[str, ...]:
     models = list(manifests.all_configured_models()) if manifests is not None else []
     models.extend(settings.model_pool)
-    models.extend(settings.release_model_pool)
     return tuple(dict.fromkeys(models))
 
 

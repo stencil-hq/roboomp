@@ -44,7 +44,6 @@ from robomp.github_client import (
     RepoInvitation,
     RepoLabelInfo,
     ReviewCommentInfo,
-    WorkflowJobInfo,
     WorkflowRunInfo,
 )
 from robomp.proxy_hmac import HEADER_SIGNATURE, HEADER_TIMESTAMP, sign
@@ -201,22 +200,6 @@ class GitHubProxyClient:
             params={"repo": repo, "head_sha": head_sha},
         )
         return [_workflow_run_from(item) for item in (data.get("items") if isinstance(data, dict) else None) or []]
-
-    async def list_workflow_jobs(self, repo: str, run_id: int) -> list[WorkflowJobInfo]:
-        data = await self._request(
-            "GET",
-            "/gh/v1/workflow_jobs",
-            params={"repo": repo, "run_id": run_id},
-        )
-        return [_workflow_job_from(item) for item in (data.get("items") if isinstance(data, dict) else None) or []]
-
-    async def get_job_log_tail(self, repo: str, job_id: int, *, tail_lines: int = 200) -> str:
-        data = await self._request(
-            "GET",
-            "/gh/v1/job_log_tail",
-            params={"repo": repo, "job_id": job_id, "tail": tail_lines},
-        )
-        return str(data.get("text") or "") if isinstance(data, dict) else ""
 
     async def get_tag_sha(self, repo: str, tag: str) -> str | None:
         data = await self._request("GET", "/gh/v1/tag_ref", params={"repo": repo, "tag": tag})
@@ -628,20 +611,6 @@ class ProxyGitTransport:
         self._post("/gh/v1/git/push", {"repo": repo, "branch": branch, "head": staged.head, "lease": staged.lease})
         return record_push(repo_dir, branch, staged.head, slot_uid)
 
-    def push_release(
-        self,
-        *,
-        repo: str,
-        repo_dir: Path,
-        branch: str,
-        tag: str,
-        expected_head: str,
-        slot_uid: int | None = None,
-    ) -> PushResult:
-        staged = self._stage(repo, repo_dir, branch, expected_head, slot_uid)
-        self._post("/gh/v1/git/push_release", {"repo": repo, "branch": branch, "tag": tag, "head": staged.head})
-        return record_push(repo_dir, branch, staged.head, slot_uid)
-
     @staticmethod
     def _stage(repo: str, repo_dir: Path, branch: str, expected_head: str, slot_uid: int | None) -> StagedPush:
         """Hand the commits over through the shared pool: the proxy, which has the token, never opens a checkout."""
@@ -670,20 +639,6 @@ def _workflow_run_from(data: Any) -> WorkflowRunInfo:
         head_sha=str(data.get("head_sha") or ""),
         html_url=str(data.get("html_url") or ""),
         run_attempt=int(data.get("run_attempt") or 1),
-    )
-
-
-def _workflow_job_from(data: Any) -> WorkflowJobInfo:
-    if not isinstance(data, dict):
-        raise GitHubError(500, "proxy returned malformed workflow job payload")
-    return WorkflowJobInfo(
-        id=int(data.get("id") or 0),
-        run_id=int(data.get("run_id") or 0),
-        name=str(data.get("name") or ""),
-        status=str(data.get("status") or ""),
-        conclusion=str(data["conclusion"]) if data.get("conclusion") is not None else None,
-        html_url=str(data.get("html_url") or ""),
-        failed_steps=tuple(str(step) for step in data.get("failed_steps") or []),
     )
 
 

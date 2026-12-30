@@ -12,7 +12,7 @@
 # installs every language toolchain declared below at boot.
 #
 # This manifest selects toolchains, cache locations, required checks, labels,
-# and the release sentinel. Build recipes and prompt fragments live in .omp/robo/.
+# and release tracking. Build recipes and prompt fragments live in .omp/robo/.
 #
 # Bot identity, credentials and the forge mode stay in env (`ROBOMP_*`) or in
 # the [bot] / [github] tables of your deployment's own robomp.toml.
@@ -29,7 +29,7 @@ url = "http://host.docker.internal:4000"
 token_env = "ROBOMP_GATEWAY_TOKEN"
 # providers = ["anthropic", "openai-codex"]   # default: derived from configured models
 
-# Release sentinel stays off for any repo not opted in below.
+# Release CI is tracked only for repos that opt in below.
 [release]
 enabled = false
 
@@ -181,31 +181,31 @@ CARGO_BUILD_JOBS = "16"
 name = "fmt"
 recipe = "fmt"
 mutates = true
-on = ["push", "open_pr", "retag"]
+on = ["push", "open_pr"]
 timeout = 180
 
 [[profiles.tern.gates]]
 name = "fmt-check"
 recipe = "fmt-check"
-on = ["push", "open_pr", "retag"]
+on = ["push", "open_pr"]
 timeout = 180
 
 [[profiles.tern.gates]]
 name = "boundary"
 recipe = "boundary"
-on = ["push", "open_pr", "retag"]
+on = ["push", "open_pr"]
 timeout = 180
 
 [[profiles.tern.gates]]
 name = "css-ts-lint"
 recipe = "css-ts-lint"
-on = ["push", "open_pr", "retag"]
+on = ["push", "open_pr"]
 timeout = 300
 
 [[profiles.tern.gates]]
 name = "clippy"
 recipe = "clippy"
-on = ["push", "open_pr", "retag"]
+on = ["push", "open_pr"]
 timeout = 1200
 
 [[profiles.tern.gates]]
@@ -265,13 +265,8 @@ enabled = true
 retro_enabled = true
 
 # Release notes are cut as `docs(tern): cut the <version> release notes` and
-# tagged `v<version>`. Off by default: enable once the bot may push to `main`
-# and create tags. The sentinel can only fix what reproduces in this Linux
-# container (fmt, clippy, Linux tests, lint); macOS / Windows / iOS / Android
-# CI jobs and code-signing failures still need a maintainer.
+# tagged `v<version>`. Enable to see in the console how their CI went.
 [repos."stencil-hq/tern".release]
 enabled = false
 commit_prefix = "docs(tern): cut the "
 tag_prefix = "v"
-max_rounds = 5
-task_timeout_seconds = 3600

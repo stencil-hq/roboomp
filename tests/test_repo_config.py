@@ -84,10 +84,22 @@ priority_labels = ["p0", "p1"]
 
 [repos."Octo/Widget".release]
 enabled = true
-max_rounds = 2
+tag_prefix = "widget-"
 
 [repos."octo/plain"]
 """
+
+
+@pytest.mark.parametrize("key", ["max_rounds", "task_timeout_seconds", "models"])
+def test_unknown_release_key_is_named_in_the_error(tmp_path: Path, key: str) -> None:
+    with pytest.raises(ValidationError, match=rf"repos\.octo/widget\.release\.{key}\n +Extra inputs are not permitted"):
+        load_file_config(_write(tmp_path, f'[repos."octo/widget".release]\n{key} = 1\n'))
+
+
+def test_unknown_gate_stage_is_refused_with_the_known_ones(tmp_path: Path) -> None:
+    text = '[[repos."octo/widget".gates]]\nname = "t"\ncommand = ["true"]\non = ["publish"]\n'
+    with pytest.raises(ValidationError, match="should be 'push' or 'open_pr'"):
+        load_file_config(_write(tmp_path, text))
 
 
 def test_profile_inheritance_merges_layers(tmp_path: Path) -> None:
@@ -115,7 +127,7 @@ def test_profile_inheritance_merges_layers(tmp_path: Path) -> None:
     assert profile.effective_pr_review_areas() == ("area:compiler",)
     assert set(profile.effective_pr_review_custom_dimensions()) == {"team", "crate"}
     assert profile.release.enabled is True
-    assert profile.release.max_rounds == 2
+    assert profile.release.tag_prefix == "widget-"
     assert profile.release.commit_prefix == "chore: bump version to "
 
 
@@ -445,8 +457,8 @@ model = "global/a,global/b"
 [github]
 repo_allowlist = ["octo/off", "extra/one"]
 
-[release]
-models = ["rel/x"]
+[intake]
+models = ["intake/x"]
 
 [repos."octo/on".agent]
 model = "repo/on"
@@ -467,7 +479,7 @@ model = "repo/off"
     assert cfg.resolve_repo("octo/on").enabled is True
     assert cfg.all_toolchain_configs() == ()
     assert cfg.all_shared_caches() == ()
-    assert cfg.all_configured_models() == ("global/a", "global/b", "rel/x", "repo/on")
+    assert cfg.all_configured_models() == ("global/a", "global/b", "intake/x", "repo/on")
 
 
 def test_config_dir_tracks_loaded_file(tmp_path: Path) -> None:

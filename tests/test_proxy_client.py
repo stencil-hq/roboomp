@@ -222,7 +222,7 @@ async def test_repo_prompt_fragments_use_default_branch_blobs(proxy_settings: Se
                 json=[
                     {"type": "file", "name": "pr_review_rubric.md", "sha": "a" * 40},
                     {"type": "symlink", "name": "philosophy.md", "sha": "b" * 40},
-                    {"type": "dir", "name": "release_notes.md", "sha": "c" * 40},
+                    {"type": "dir", "name": "triage_rules.md", "sha": "c" * 40},
                     {"type": "file", "name": "host_tools.toml", "sha": "d" * 40},
                 ],
             )
@@ -832,13 +832,11 @@ def test_proxy_git_transport_push_bodies(proxy_settings: Settings, upstream_repo
     )
     for _ in range(2):
         transport.push_branch(repo="octo/widget", repo_dir=repo_dir, branch=branch, expected_head=head)
-    transport.push_release(repo="octo/widget", repo_dir=repo_dir, branch="main", tag="v1.2.3", expected_head=head)
 
     push = {"repo": "octo/widget", "branch": branch, "head": head}
     assert captured == [
         ("/gh/v1/git/push", push | {"lease": ""}),
         ("/gh/v1/git/push", push | {"lease": head}),
-        ("/gh/v1/git/push_release", {"repo": "octo/widget", "branch": "main", "tag": "v1.2.3", "head": head}),
     ]
 
 
@@ -900,25 +898,6 @@ async def test_release_read_payloads_deserialize() -> None:
                     ]
                 },
             )
-        if path == "/gh/v1/workflow_jobs":
-            return httpx.Response(
-                200,
-                json={
-                    "items": [
-                        {
-                            "id": 2,
-                            "run_id": 1,
-                            "name": "test",
-                            "status": "completed",
-                            "conclusion": "failure",
-                            "html_url": "https://example/job",
-                            "failed_steps": ["tests"],
-                        }
-                    ]
-                },
-            )
-        if path == "/gh/v1/job_log_tail":
-            return httpx.Response(200, json={"text": "failure"})
         if path == "/gh/v1/tag_ref":
             return httpx.Response(200, json={"sha": "abc"})
         assert path == "/gh/v1/release_by_tag"
@@ -940,13 +919,9 @@ async def test_release_read_payloads_deserialize() -> None:
         transport=httpx.MockTransport(handler),
     )
     runs = await client.list_workflow_runs("octo/widget", head_sha="abc")
-    jobs = await client.list_workflow_jobs("octo/widget", 1)
-    log_tail = await client.get_job_log_tail("octo/widget", 2, tail_lines=120)
     tag_sha = await client.get_tag_sha("octo/widget", "v1.2.3")
     release = await client.get_release_by_tag("octo/widget", "v1.2.3")
     assert runs[0].head_sha == "abc"
-    assert jobs[0].failed_steps == ("tests",)
-    assert log_tail == "failure"
     assert tag_sha == "abc"
     assert release is not None and release.asset_names == ("omp.tar.gz",)
 

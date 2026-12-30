@@ -166,7 +166,7 @@ export interface ResolvedProfile {
     custom_dimensions: Record<string, CustomDimension> | null;
   };
   pr_template: { required_sections: string[]; feature_sections: string[] | null; require_closing_keyword: boolean; branch_prefix: string };
-  release: { enabled: boolean; commit_prefix: string; tag_prefix: string; max_rounds: number; task_timeout_seconds: number; models: string[] };
+  release: { enabled: boolean; commit_prefix: string; tag_prefix: string };
   media: { max_image_bytes: number };
   notes: { enabled: boolean; retro_enabled: boolean };
 }
@@ -204,7 +204,7 @@ export function modelPool(model: string | null): string[] {
     .filter(Boolean);
 }
 
-const STAGE_LABELS: Record<string, string> = { push: "push", open_pr: "open PR", retag: "retag" };
+const STAGE_LABELS: Record<string, string> = { push: "push", open_pr: "open PR" };
 
 export function stageLabel(stage: string): string {
   return STAGE_LABELS[stage] ?? stage;

@@ -7,7 +7,7 @@
 # `build_on_miss` produce the omp-natives addon.
 #
 # This manifest selects toolchains, cache limits, required checks, labels, and
-# the release sentinel. Build recipes and prompt fragments live in .omp/robo/.
+# release tracking. Build recipes and prompt fragments live in .omp/robo/.
 #
 # Bot identity, credentials and the forge mode stay in env (`ROBOMP_*`) or in
 # the [bot] / [github] tables of your deployment's own robomp.toml.
@@ -23,7 +23,7 @@ url = "http://host.docker.internal:4000"
 token_env = "ROBOMP_GATEWAY_TOKEN"
 # providers = ["anthropic", "openai-codex"]   # default: derived from configured models
 
-# Release sentinel stays off for any repo not opted in below.
+# Release CI is tracked only for repos that opt in below.
 [release]
 enabled = false
 
@@ -37,13 +37,13 @@ extends = "builtin:node-bun"
 name = "fix"
 recipe = "fix"
 mutates = true
-on = ["push", "open_pr", "retag"]
+on = ["push", "open_pr"]
 timeout = 600
 
 [[profiles.oh-my-pi.gates]]
 name = "check"
 recipe = "check"
-on = ["push", "open_pr", "retag"]
+on = ["push", "open_pr"]
 timeout = 900
 
 [[profiles.oh-my-pi.gates]]
@@ -169,5 +169,3 @@ from_default_branch = true
 enabled = true
 commit_prefix = "chore: bump version to "
 tag_prefix = "v"
-max_rounds = 5
-task_timeout_seconds = 3600

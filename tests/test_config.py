@@ -186,22 +186,6 @@ def test_pick_model_covers_full_pool(monkeypatch: pytest.MonkeyPatch, env: dict[
     assert seen == {"a", "b", "c"}
 
 
-def test_release_model_falls_back_to_general_pool(monkeypatch: pytest.MonkeyPatch, env: dict[str, str]) -> None:
-    monkeypatch.setenv("ROBOMP_MODEL", "a")
-    reset_settings_cache()
-    cfg = Settings()  # type: ignore[call-arg]
-    assert cfg.release_model_pool == ("a",)
-    assert cfg.pick_release_model() == "a"
-
-
-def test_release_model_pool_csv_parses(monkeypatch: pytest.MonkeyPatch, env: dict[str, str]) -> None:
-    monkeypatch.setenv("ROBOMP_MODEL", "fallback")
-    monkeypatch.setenv("ROBOMP_RELEASE_MODEL", " release-a, release-b ,, ")
-    reset_settings_cache()
-    cfg = Settings()  # type: ignore[call-arg]
-    assert cfg.release_model_pool == ("release-a", "release-b")
-
-
 def test_max_concurrency_default_is_8(env: dict[str, str]) -> None:
     cfg = Settings()  # type: ignore[call-arg]
     assert cfg.max_concurrency == 8
@@ -271,14 +255,12 @@ def test_for_repo_bridges_env_without_toml(
     monkeypatch: pytest.MonkeyPatch, env: dict[str, str], tmp_path: Path
 ) -> None:
     monkeypatch.setenv("ROBOMP_RELEASE_SENTINEL_ENABLED", "true")
-    monkeypatch.setenv("ROBOMP_RELEASE_MODEL", "r1, r2")
     monkeypatch.setenv("ROBOMP_PR_REVIEW_ENABLED", "false")
     monkeypatch.setenv("ROBOMP_PR_REVIEW_SKIP_BOTS", "@Renovate-Bot")
     monkeypatch.setenv("ROBOMP_PROMPTS_DIR", str(tmp_path / "prompts"))
     cfg = Settings()  # type: ignore[call-arg]
     profile = cfg.for_repo("octo/widget")
     assert profile.release.enabled is True
-    assert profile.release.models == ("r1", "r2")
     assert profile.pr_review.enabled is False
     assert profile.pr_review.skip_bots == ("renovate-bot",)
     assert profile.prompts_dirs == (tmp_path / "prompts",)
@@ -295,18 +277,18 @@ def test_for_repo_env_sits_between_toml_defaults_and_repo(
 enabled = false
 
 [release]
-max_rounds = 9
 commit_prefix = "release: "
+tag_prefix = "r"
 
 [prompts]
 dir = "toml-prompts"
 
 [repos."octo/widget".release]
 enabled = true
-max_rounds = 2
+commit_prefix = "widget: "
 """,
     )
-    monkeypatch.setenv("ROBOMP_RELEASE_MAX_ROUNDS", "4")
+    monkeypatch.setenv("ROBOMP_RELEASE_COMMIT_PREFIX", "env: ")
     monkeypatch.setenv("ROBOMP_PROMPTS_DIR", str(tmp_path / "env-prompts"))
     cfg = load_settings(path)
     widget = cfg.for_repo("octo/widget")
@@ -314,9 +296,9 @@ max_rounds = 2
     # Unset env fields keep their defaults out of the way of TOML values.
     assert widget.pr_review.enabled is False
     # Repo table beats env; env beats top-level TOML defaults.
-    assert widget.release.max_rounds == 2
-    assert other.release.max_rounds == 4
-    assert other.release.commit_prefix == "release: "
+    assert widget.release.commit_prefix == "widget: "
+    assert other.release.commit_prefix == "env: "
+    assert other.release.tag_prefix == "r"
     assert other.release.enabled is False
     assert widget.prompts_dirs == (tmp_path / "toml-prompts", tmp_path / "env-prompts")
     assert cfg.any_release_sentinel_enabled()

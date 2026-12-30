@@ -35,7 +35,6 @@ from robomp.git_ops import (
     GitCommandError,
     StagedPush,
     pool_run_kwargs,
-    push_release_staged,
     push_staged,
     validate_fetch_ref,
 )
@@ -161,16 +160,6 @@ def _require_base64(value: Any, field: str) -> bytes:
         raise HTTPException(400, f"invalid '{field}': not strict base64") from exc
 
 
-_RELEASE_TAG_RE = re.compile(r"v[0-9][A-Za-z0-9._-]*")
-
-
-def _require_release_tag(value: Any) -> str:
-    tag = _require_str(value, "tag")
-    if not _RELEASE_TAG_RE.fullmatch(tag):
-        raise HTTPException(400, "invalid tag")
-    return tag
-
-
 _COMMIT_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
@@ -229,13 +218,6 @@ def _require_bot_branch(cfg: Settings, repo: str, branch: str) -> None:
     if not branch.startswith(f"{prefix}/"):
         log.warning("gh-proxy: refusing push outside the bot's branches", extra={"repo": repo, "branch": branch})
         raise HTTPException(403, f"branch must start with '{prefix}/'")
-
-
-def _require_releases_enabled(cfg: Settings, repo: str) -> None:
-    """Refuse a release push, the one way to move a default branch, unless the manifest turned releases on."""
-    if not cfg.for_repo(repo).release.enabled:
-        log.warning("gh-proxy: refusing release push; releases are off", extra={"repo": repo})
-        raise HTTPException(403, "releases are not enabled for this repo")
 
 
 def _public_webhook_url(cfg: Settings) -> str | None:
@@ -613,28 +595,6 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         except GitHubError as exc:
             return _gh_error_response(exc)
         return JSONResponse({"items": [_serialize(item) for item in items]})
-
-    @app.get("/gh/v1/workflow_jobs")
-    async def list_workflow_jobs(request: Request, repo: str, run_id: int) -> JSONResponse:
-        await _authenticate(request)
-        _validate_repo_name(repo)
-        github: GitHubClient = request.app.state.github
-        try:
-            items = await github.list_workflow_jobs(repo, run_id)
-        except GitHubError as exc:
-            return _gh_error_response(exc)
-        return JSONResponse({"items": [_serialize(item) for item in items]})
-
-    @app.get("/gh/v1/job_log_tail")
-    async def get_job_log_tail(request: Request, repo: str, job_id: int, tail: int = 200) -> JSONResponse:
-        await _authenticate(request)
-        _validate_repo_name(repo)
-        github: GitHubClient = request.app.state.github
-        try:
-            text = await github.get_job_log_tail(repo, job_id, tail_lines=max(1, min(tail, 1000)))
-        except GitHubError as exc:
-            return _gh_error_response(exc)
-        return JSONResponse({"text": text})
 
     @app.get("/gh/v1/tag_ref")
     async def get_tag_ref(request: Request, repo: str, tag: str) -> JSONResponse:
@@ -1253,39 +1213,6 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         except GitCommandError as exc:
             return _git_error_response(exc)
         return JSONResponse({"head": head, "branch": branch})
-
-    @app.post("/gh/v1/git/push_release")
-    async def git_push_release_endpoint(request: Request) -> JSONResponse:
-        data = await _json_body(request)
-        repo = _require_str(data.get("repo"), "repo")
-        _validate_repo_name(repo)
-        branch = _require_branch(data.get("branch"))
-        tag = _require_release_tag(data.get("tag"))
-        head = _require_commit(data.get("head"), "head")
-        _require_releases_enabled(settings, repo)
-        pool_dir = _pool_dir(settings, repo)
-        remote = await asyncio.to_thread(
-            _origin_remote_auth,
-            pool_dir,
-            repo,
-            _resolve_token(settings),
-            push=True,
-            forge_web_url=forge_web_url,
-        )
-        try:
-            await _run_git_op(
-                push_release_staged,
-                pool_dir,
-                branch,
-                tag,
-                StagedPush(head=head, lease=""),
-                token=remote.token,
-                remote_url=remote.url,
-                auth_url=remote.auth_url,
-            )
-        except GitCommandError as exc:
-            return _git_error_response(exc, client_error=True)
-        return JSONResponse({"head": head, "branch": branch, "tag": tag})
 
     return app
 

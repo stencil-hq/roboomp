@@ -33,7 +33,7 @@ IssueState = Literal[
     "abandoned",
 ]
 
-ReleaseState = Literal["awaiting_ci", "fixing", "green", "failed", "superseded"]
+ReleaseState = Literal["awaiting_ci", "green", "failed", "superseded"]
 
 IntakeState = Literal["queued", "running", "pending_ack", "done", "dismissed", "released"]
 
@@ -59,12 +59,12 @@ def event_pool(event_type: str, payload: Mapping[str, Any]) -> EventPool:
     """Pool a new event runs in.
 
     `housekeeping` never starts an agent, so it needs no slot: workspace cleanup
-    on close and the protected-config check on a PR push. `light` is triage of
+    on close, the protected-config check on a PR push and release CI verdicts. `light` is triage of
     an issue and review of a PR; it ends there or, when it needs a native build,
     moves to `work` (see `Database.move_to_work_pool`). `work` is everything else.
     """
     action = payload.get("action")
-    if event_type == "issues" and action == "closed":
+    if event_type == "workflow_run" or (event_type == "issues" and action == "closed"):
         return "housekeeping"
     if event_type == "issues" and action in ("opened", "reopened"):
         return "light"
@@ -75,7 +75,24 @@ def event_pool(event_type: str, payload: Mapping[str, Any]) -> EventPool:
     return "work"
 
 
-SCHEMA = """
+# On their own, because `_migrate` rebuilds the table of an older database with them.
+_RELEASES_TABLE = """
+CREATE TABLE IF NOT EXISTS releases (
+  key             TEXT PRIMARY KEY,
+  repo            TEXT NOT NULL,
+  tag             TEXT NOT NULL,
+  version         TEXT NOT NULL,
+  state           TEXT NOT NULL
+    CHECK (state IN ('awaiting_ci','green','failed','superseded')),
+  current_sha     TEXT NOT NULL,
+  last_error      TEXT,
+  created_at      TEXT NOT NULL,     -- when its CI started: tells the newer of two releases
+  updated_at      TEXT NOT NULL
+)
+"""
+_RELEASES_INDEX = "CREATE INDEX IF NOT EXISTS releases_repo ON releases(repo, updated_at)"
+
+SCHEMA = f"""
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
@@ -120,22 +137,8 @@ CREATE TABLE IF NOT EXISTS issues (
   updated_at     TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS releases (
-  key             TEXT PRIMARY KEY,
-  repo            TEXT NOT NULL,
-  tag             TEXT NOT NULL,
-  version         TEXT NOT NULL,
-  state           TEXT NOT NULL
-    CHECK (state IN ('awaiting_ci','fixing','green','failed','superseded')),
-  current_sha     TEXT NOT NULL,
-  last_failed_sha TEXT,
-  rounds          INTEGER NOT NULL DEFAULT 0,
-  last_error      TEXT,
-  session_dir     TEXT,
-  created_at      TEXT NOT NULL,
-  updated_at      TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS releases_repo ON releases(repo, updated_at);
+{_RELEASES_TABLE};
+{_RELEASES_INDEX};
 
 CREATE TABLE IF NOT EXISTS tool_calls (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -405,8 +408,6 @@ class RunRecord:
     author: str | None
     on_pull_request: bool
     """An `issue_comment` posted on a pull request (`issue.pull_request` present, as dispatch decides)."""
-    release_message: str | None
-    """`workflow_run.head_commit.message`: names the release tag of a release-CI run."""
     issue_state: str | None
     classification: str | None
     pr_number: int | None
@@ -466,7 +467,6 @@ _RUN_META_PATHS = (
     "$.sender.login",
     "$.issue.user.login",
     "$.pull_request.user.login",
-    "$.workflow_run.head_commit.message",
 )
 _RUN_SELECT = f"""
     SELECT e.rowid AS rid, e.delivery_id, e.event_type, e.repo, e.issue_key, e.received_at, e.state,
@@ -498,7 +498,6 @@ def _run_record(row: sqlite3.Row) -> RunRecord:
         sender_login,
         issue_login,
         pr_login,
-        release_message,
     ) = meta
     return RunRecord(
         rowid=int(row["rid"]),
@@ -521,7 +520,6 @@ def _run_record(row: sqlite3.Row) -> RunRecord:
         html_url=_first_str(issue_url, pr_url, run_url),
         author=_first_str(comment_login, review_login, sender_login, issue_login, pr_login),
         on_pull_request=bool(row["on_pr"]),
-        release_message=_first_str(release_message),
         issue_state=row["issue_state"],
         classification=row["classification"],
         pr_number=int(row["pr_number"]) if row["pr_number"] is not None else None,
@@ -543,7 +541,7 @@ class IssueRow:
 
 @dataclass(slots=True, frozen=True)
 class ReleaseRow:
-    """Durable state for one release tag's CI repair loop."""
+    """What CI says about one release tag."""
 
     key: str
     repo: str
@@ -551,10 +549,7 @@ class ReleaseRow:
     version: str
     state: ReleaseState
     current_sha: str
-    last_failed_sha: str | None
-    rounds: int
     last_error: str | None
-    session_dir: str | None
     created_at: str
     updated_at: str
 
@@ -634,13 +629,13 @@ def _release_row_from_db_row(row: sqlite3.Row) -> ReleaseRow:
         version=row["version"],
         state=row["state"],
         current_sha=row["current_sha"],
-        last_failed_sha=row["last_failed_sha"],
-        rounds=int(row["rounds"]),
         last_error=row["last_error"],
-        session_dir=row["session_dir"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
+
+
+_RELEASE_COLUMNS = "key, repo, tag, version, state, current_sha, last_error, created_at, updated_at"
 
 
 FINALIZED_STATES: frozenset[IssueState] = frozenset({"merged", "closed", "abandoned"})
@@ -876,6 +871,17 @@ class Database:
                 "AND finished_at >= '2026-12-24' AND pool='triage'"
             )
             self._conn.execute("PRAGMA user_version = 2")
+        if "rounds" in {row[1] for row in self._conn.execute("PRAGMA table_info(releases)")}:
+            # From when an agent repaired releases. SQLite cannot change a CHECK in place.
+            self._conn.execute("ALTER TABLE releases RENAME TO releases_old")
+            self._conn.execute(_RELEASES_TABLE)
+            self._conn.execute(
+                f"INSERT INTO releases ({_RELEASE_COLUMNS}) SELECT key, repo, tag, version, "
+                "CASE WHEN state IN ('fixing','awaiting_approval') THEN 'awaiting_ci' ELSE state END, "
+                "current_sha, last_error, created_at, updated_at FROM releases_old ORDER BY rowid"
+            )
+            self._conn.execute("DROP TABLE releases_old")
+            self._conn.execute(_RELEASES_INDEX)
         # Console indexes. Every console list/count must stay index-backed: the
         # events table holds hundreds of thousands of rows whose payloads spill
         # into overflow pages, so even reading a column stored after
@@ -1756,91 +1762,41 @@ class Database:
         return out
 
     # ---- releases ----
-    def upsert_release(
-        self,
-        *,
-        repo: str,
-        tag: str,
-        version: str,
-        current_sha: str,
-        session_dir: str | None,
+    def track_release(
+        self, *, repo: str, tag: str, version: str, sha: str, started_at: str | None = None
     ) -> ReleaseRow:
-        """Create release state once and preserve later lifecycle transitions."""
+        """The row of a release, created when CI first reports on it.
+
+        `started_at` is when that CI run was created, now if unknown. Of a
+        repo's releases, each unfinished one is superseded as soon as a newer
+        one is known.
+        """
         key = f"{repo}#{tag}"
         now = _utcnow()
+        with self._txn() as conn:
+            created = conn.execute(
+                "INSERT OR IGNORE INTO releases (key, repo, tag, version, state, current_sha, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, 'awaiting_ci', ?, ?, ?)",
+                (key, repo, tag, version, sha, started_at or now, now),
+            ).rowcount
+            if created:
+                conn.execute(
+                    "UPDATE releases SET state='superseded', updated_at=? "
+                    "WHERE repo=? AND state IN ('awaiting_ci','failed') AND EXISTS ("
+                    "SELECT 1 FROM releases AS newer "
+                    "WHERE newer.repo=releases.repo AND newer.created_at > releases.created_at)",
+                    (now, repo),
+                )
+            row = conn.execute(f"SELECT {_RELEASE_COLUMNS} FROM releases WHERE key=?", (key,)).fetchone()
+        return _release_row_from_db_row(row)
+
+    def set_release_state(self, key: str, state: ReleaseState, *, sha: str, error: str | None = None) -> None:
+        """Record what CI says about `sha`, the commit the tag points to now."""
         with self._lock:
             self._conn.execute(
-                """
-                INSERT OR IGNORE INTO releases
-                  (key, repo, tag, version, state, current_sha, session_dir, created_at, updated_at)
-                VALUES (?, ?, ?, ?, 'awaiting_ci', ?, ?, ?, ?)
-                """,
-                (key, repo, tag, version, current_sha, session_dir, now, now),
+                "UPDATE releases SET state=?, current_sha=?, last_error=?, updated_at=? WHERE key=?",
+                (state, sha, self._redacted(error), _utcnow(), key),
             )
-        row = self.get_release(key)
-        assert row is not None
-        return row
-
-    def get_release(self, key: str) -> ReleaseRow | None:
-        """Return state for one repository tag."""
-        with self._lock:
-            row = self._conn.execute(
-                """
-                SELECT key, repo, tag, version, state, current_sha, last_failed_sha,
-                       rounds, last_error, session_dir, created_at, updated_at
-                FROM releases
-                WHERE key=?
-                """,
-                (key,),
-            ).fetchone()
-        return _release_row_from_db_row(row) if row is not None else None
-
-    def get_active_release(self, repo: str) -> ReleaseRow | None:
-        """Return the newest release still awaiting or repairing CI."""
-        with self._lock:
-            row = self._conn.execute(
-                """
-                SELECT key, repo, tag, version, state, current_sha, last_failed_sha,
-                       rounds, last_error, session_dir, created_at, updated_at
-                FROM releases
-                WHERE repo=? AND state IN ('awaiting_ci','fixing')
-                ORDER BY updated_at DESC, rowid DESC
-                LIMIT 1
-                """,
-                (repo,),
-            ).fetchone()
-        return _release_row_from_db_row(row) if row is not None else None
-
-    def set_release_state(self, key: str, state: ReleaseState, *, error: str | None = None) -> None:
-        """Transition a release and replace its surfaced error."""
-        with self._lock:
-            self._conn.execute(
-                "UPDATE releases SET state=?, last_error=?, updated_at=? WHERE key=?",
-                (state, error, _utcnow(), key),
-            )
-
-    def set_release_sha(self, key: str, sha: str) -> None:
-        """Record the tag's current authoritative commit."""
-        with self._lock:
-            self._conn.execute(
-                "UPDATE releases SET current_sha=?, updated_at=? WHERE key=?",
-                (sha, _utcnow(), key),
-            )
-
-    def bump_release_round(self, key: str, *, failed_sha: str) -> ReleaseRow:
-        """Start another fix round for a failing release commit."""
-        with self._lock:
-            self._conn.execute(
-                """
-                UPDATE releases
-                SET rounds=rounds+1, last_failed_sha=?, state='fixing', last_error=NULL, updated_at=?
-                WHERE key=?
-                """,
-                (failed_sha, _utcnow(), key),
-            )
-        row = self.get_release(key)
-        assert row is not None
-        return row
 
     def list_releases(self, limit: int = 50, *, repo: str | None = None) -> list[ReleaseRow]:
         """List recently updated releases, optionally of one repo only (matched case-insensitively)."""
@@ -1848,8 +1804,7 @@ class Database:
         with self._lock:
             rows = self._conn.execute(
                 f"""
-                SELECT key, repo, tag, version, state, current_sha, last_failed_sha,
-                       rounds, last_error, session_dir, created_at, updated_at
+                SELECT {_RELEASE_COLUMNS}
                 FROM releases
                 {where}
                 ORDER BY updated_at DESC, rowid DESC

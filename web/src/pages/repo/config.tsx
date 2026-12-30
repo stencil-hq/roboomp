@@ -152,16 +152,6 @@ function ProfileSections(props: { p: ResolvedProfile }) {
   const release: Fact[] = [
     { label: "Tag prefix", mono: true, value: <>{p().release.tag_prefix || "none"}</> },
     { label: "Commit prefix", mono: true, value: <>{p().release.commit_prefix}</> },
-    { label: "Max rounds", value: <>{p().release.max_rounds}</> },
-    { label: "Task timeout", value: <>{fmtDuration(p().release.task_timeout_seconds)}</> },
-    {
-      label: "Models",
-      value: (
-        <Show when={p().release.models.length} fallback={<Inherited>instance release pool</Inherited>}>
-          <Chips values={p().release.models} />
-        </Show>
-      ),
-    },
     { label: "Max image size", value: <>{fmtBytes(p().media.max_image_bytes)}</> },
   ];
   const prompts: Fact[] = [
@@ -235,7 +225,7 @@ function ProfileSections(props: { p: ResolvedProfile }) {
         </div>
       </Pane>
 
-      <Pane code="CFG-04" title="Gates" bleed foot="Checks roboomp runs before it pushes, opens a PR or retags">
+      <Pane code="CFG-04" title="Gates" bleed foot="Checks roboomp runs before it pushes or opens a PR">
         <StepTable steps={p().gates} kind="gate" />
       </Pane>
 
@@ -297,7 +287,7 @@ function ProfileSections(props: { p: ResolvedProfile }) {
         <Facts items={review} columns={2} />
       </Pane>
 
-      <Pane code="CFG-08" title="Release and media" tools={<Switched on={p().release.enabled} />} foot="Release sentinel: fixes red CI on version bumps and retags · images in bot-authored bodies upload as attachments">
+      <Pane code="CFG-08" title="Release and media" tools={<Switched on={p().release.enabled} />} foot="Release sentinel: tracks CI on version bumps · images in bot-authored bodies upload as attachments">
         <Facts items={release} columns={2} />
       </Pane>
 

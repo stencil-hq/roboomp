@@ -20,7 +20,7 @@ from robomp.repo_config import (
 
 BUILTIN_PREFIX = "builtin:"
 
-_ALL_STAGES = ("push", "open_pr", "retag")
+_ALL_STAGES = ("push", "open_pr")
 
 _PYTHON_UV = PolicyOverrides(
     toolchains=ToolchainConfig(tools={"uv": "latest"}),

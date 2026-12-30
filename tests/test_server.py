@@ -170,16 +170,9 @@ def test_releases_endpoint_returns_recent_release_state(settings: Settings) -> N
     app = _create_app(settings)
     with TestClient(app, headers={"X-Robomp-Replay-Token": "legacy-token"}) as client:
         db = get_database(settings.sqlite_path)
-        row = db.upsert_release(
-            repo="octo/widget",
-            tag="v2.0.0",
-            version="2.0.0",
-            current_sha="b" * 40,
-            session_dir="/tmp/release-v2",
-        )
-        db.set_release_state(row.key, "failed", error="CI green but GitHub Release missing/draft")
-        updated_row = db.get_release(row.key)
-        assert updated_row is not None
+        row = db.track_release(repo="octo/widget", tag="v2.0.0", version="2.0.0", sha="b" * 40)
+        db.set_release_state(row.key, "failed", sha="b" * 40, error="CI green but GitHub Release missing/draft")
+        [updated_row] = db.list_releases()
         resp = client.get("/releases?limit=1")
     close_database()
 
@@ -193,10 +186,7 @@ def test_releases_endpoint_returns_recent_release_state(settings: Settings) -> N
                 "version": "2.0.0",
                 "state": "failed",
                 "current_sha": "b" * 40,
-                "last_failed_sha": None,
-                "rounds": 0,
                 "last_error": "CI green but GitHub Release missing/draft",
-                "session_dir": "/tmp/release-v2",
                 "created_at": updated_row.created_at,
                 "updated_at": updated_row.updated_at,
             }

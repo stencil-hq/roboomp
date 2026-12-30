@@ -51,23 +51,6 @@ branch = "Optional branch override; defaults to the workspace branch."
 base = "Optional base branch the pre-push gates diff against (default: repo default). Pass the same `base` you will give `gh_open_pr`."
 skip_gates = "Names of pre-publish gates to bypass{{#if gates.has_push}} (gates: {{gates.push}}){{/if}}; every other gate still runs. Name ONLY a gate whose failure you verified (e.g. `git diff origin/{{default_branch}}..HEAD` against the failing paths) exists on `{{default_branch}}` and is NOT caused by your diff. Dirty-tree gate still runs — commit everything first."
 
-[release_ci_status]
-description = "Refresh every GitHub Actions run for the release tag's expected commit and list non-green jobs with failed steps. Release tasks only."
-
-[release_job_log]
-description = "Fetch the tail of one GitHub Actions job log when the failure dossier lacks enough detail. Release tasks only."
-
-[release_job_log.parameters]
-job_id = "GitHub Actions job id from the failure dossier or `release_ci_status`."
-tail_lines = "Lines from the end of the log, 1-1000. Default 200."
-
-[release_retag]
-description = "Terminal release action: {{#if gates.has_retag}}Pre-publish gate: {{gates.retag}}. {{/if}}Verify release invariants, then atomically push `{{default_branch}}` and move the release tag to the new HEAD. End the turn after success; the next CI verdict resumes the session."
-
-[release_retag.parameters]
-summary = "One sentence naming the root-cause fix and local verification completed this round."
-skip_gates = "Names of pre-retag gates to bypass{{#if gates.has_retag}} (gates: {{gates.retag}}){{/if}}; every other gate still runs. Name ONLY a gate with verified pre-existing breakage on `{{default_branch}}` unrelated to this fix. Clean-tree, identity, subject, SHA, and remote-tag gates always run."
-
 [gh_open_pr]
 description = "Open a PR from the workspace branch against `{{default_branch}}`. {{#if gates.has_open_pr}}Pre-publish gate: {{gates.open_pr}}. No PR is created unless every gate passes; on failure, fix and retry. Pre-existing `{{default_branch}}` breakage NOT caused by your diff → `skip_gates` naming only the failing gate, and document the bypass in the PR body.{{else}}No repo-specific pre-publish gates configured.{{/if}} Worktree images the body references are uploaded and their links rewritten before the PR is created."
 

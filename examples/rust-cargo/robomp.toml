@@ -6,7 +6,7 @@
 # (installed by `robomp provision`; the toolchain is fetched into RUSTUP_HOME on
 # first use, honouring rust-toolchain.toml), cargo registry / rustup caches
 # shared across agent slots, a target dir per slot, and the `cargo fmt`
-# (amended into HEAD) / `cargo clippy -D warnings` (every push / PR / retag) /
+# (amended into HEAD) / `cargo clippy -D warnings` (every push / PR) /
 # `cargo test` (opening a PR) gates.
 
 # Model gateway the agents talk to, rendered into omp's models.yml at boot.

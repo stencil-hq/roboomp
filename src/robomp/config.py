@@ -209,9 +209,6 @@ class Settings(BaseSettings):
     # Release sentinel
     release_sentinel_enabled: bool = Field(False, alias="ROBOMP_RELEASE_SENTINEL_ENABLED")
     release_commit_prefix: str = Field("chore: bump version to ", alias="ROBOMP_RELEASE_COMMIT_PREFIX")
-    release_max_rounds: int = Field(5, alias="ROBOMP_RELEASE_MAX_ROUNDS")
-    release_task_timeout_seconds: float = Field(3600.0, alias="ROBOMP_RELEASE_TASK_TIMEOUT_SECONDS")
-    release_model: str | None = Field(None, alias="ROBOMP_RELEASE_MODEL")
 
     # gh-proxy. Set BOTH to route GitHub through the proxy; leave both empty
     # to keep PAT-on-orchestrator behavior. Mixing the two (PAT + proxy) is
@@ -778,13 +775,9 @@ class Settings(BaseSettings):
         for field_name, key in (
             ("release_sentinel_enabled", "enabled"),
             ("release_commit_prefix", "commit_prefix"),
-            ("release_max_rounds", "max_rounds"),
-            ("release_task_timeout_seconds", "task_timeout_seconds"),
         ):
             if wants(field_name):
                 release[key] = getattr(self, field_name)
-        if self.release_model and self.release_model.strip() and wants("release_model"):
-            release["models"] = self.release_model_pool
         return PolicyOverrides(pr_review=PrReviewConfig(**pr_review), release=ReleaseConfig(**release))
 
     def any_release_sentinel_enabled(self) -> bool:
@@ -820,17 +813,6 @@ class Settings(BaseSettings):
     def pick_model(self) -> str:
         """Random selection from the pool (uniform). One-element pools return that one."""
         return random.choice(self.model_pool)
-
-    @property
-    def release_model_pool(self) -> tuple[str, ...]:
-        """Release-specific model pool, falling back to the general pool."""
-        return _parse_model_pool(self.release_model) or self.model_pool
-
-    def pick_release_model(self) -> str:
-        """Select a release model, falling back to the general selector."""
-        if not self.release_model or not self.release_model.strip():
-            return self.pick_model()
-        return random.choice(self.release_model_pool)
 
     @property
     def event_retry_delays(self) -> tuple[float, ...]:

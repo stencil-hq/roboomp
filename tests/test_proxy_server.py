@@ -987,48 +987,6 @@ async def test_git_push_takes_full_commit_ids_only(proxy_settings: Settings, fie
     assert field in resp.text
 
 
-async def test_git_push_release_requires_hmac(proxy_settings: Settings) -> None:
-    app = _build_app(proxy_settings)
-    body = json.dumps(
-        {
-            "repo": "octo/widget",
-            "branch": "main",
-            "tag": "v1.2.3",
-            "head": "0" * 40,
-        }
-    ).encode()
-    async with await _async_client(app) as client:
-        resp = await client.post(
-            "/gh/v1/git/push_release",
-            content=body,
-            headers={"Content-Type": "application/json"},
-        )
-    assert resp.status_code == 401
-
-
-async def test_git_push_release_rejects_invalid_tag(proxy_settings: Settings) -> None:
-    app = _build_app(proxy_settings)
-    body = json.dumps(
-        {
-            "repo": "octo/widget",
-            "branch": "main",
-            "tag": "release/1.2.3",
-            "head": "0" * 40,
-        }
-    ).encode()
-    async with await _async_client(app) as client:
-        resp = await client.post(
-            "/gh/v1/git/push_release",
-            content=body,
-            headers={
-                **_signed("POST", "/gh/v1/git/push_release", body),
-                "Content-Type": "application/json",
-            },
-        )
-    assert resp.status_code == 400
-    assert "tag" in resp.text
-
-
 async def test_release_read_endpoints_proxy_typed_github_shapes(proxy_settings: Settings) -> None:
     upstream: list[str] = []
 
@@ -1053,28 +1011,6 @@ async def test_release_read_endpoints_proxy_typed_github_shapes(proxy_settings: 
                     ]
                 },
             )
-        if request.url.path == "/repos/octo/widget/actions/runs/7/jobs":
-            return httpx.Response(
-                200,
-                json={
-                    "jobs": [
-                        {
-                            "id": 8,
-                            "run_id": 7,
-                            "name": "check",
-                            "status": "completed",
-                            "conclusion": "failure",
-                            "html_url": "https://example.invalid/job/8",
-                            "steps": [
-                                {"name": "install", "conclusion": "success"},
-                                {"name": "bun check", "conclusion": "failure"},
-                            ],
-                        }
-                    ]
-                },
-            )
-        if request.url.path == "/repos/octo/widget/actions/jobs/8/logs":
-            return httpx.Response(200, text="install ok\nbun check failed")
         if request.url.path == "/repos/octo/widget/git/ref/tags/v1.2.3":
             return httpx.Response(200, json={"object": {"type": "commit", "sha": "abc"}})
         if request.url.path == "/repos/octo/widget/releases/tags/v1.2.3":
@@ -1098,12 +1034,6 @@ async def test_release_read_endpoints_proxy_typed_github_shapes(proxy_settings: 
 
     async with await _async_client(app) as client:
         runs = await signed_get(client, "/gh/v1/workflow_runs", {"repo": "octo/widget", "head_sha": "abc"})
-        jobs = await signed_get(client, "/gh/v1/workflow_jobs", {"repo": "octo/widget", "run_id": 7})
-        log_tail = await signed_get(
-            client,
-            "/gh/v1/job_log_tail",
-            {"repo": "octo/widget", "job_id": 8, "tail": 5000},
-        )
         tag = await signed_get(client, "/gh/v1/tag_ref", {"repo": "octo/widget", "tag": "v1.2.3"})
         release = await signed_get(
             client,
@@ -1112,8 +1042,6 @@ async def test_release_read_endpoints_proxy_typed_github_shapes(proxy_settings: 
         )
 
     assert runs.json()["items"][0]["head_sha"] == "abc"
-    assert jobs.json()["items"][0]["failed_steps"] == ["bun check"]
-    assert log_tail.json() == {"text": "install ok\nbun check failed"}
     assert tag.json() == {"sha": "abc"}
     assert release.json()["asset_names"] == ["omp.tar.gz"]
     assert "head_sha=abc" in upstream[0]
@@ -1224,37 +1152,23 @@ async def test_git_push_rejects_attacker_origin(proxy_settings: Settings, upstre
     assert not _bare_has_branch(upstream_repo, branch)
 
 
-async def test_git_push_refuses_branches_outside_the_bot_prefix(proxy_settings: Settings, upstream_repo: Path) -> None:
-    """A validly signed push to `main` is what a stolen HMAC key buys; it must not land."""
+async def test_git_push_refuses_default_branch_and_tags(proxy_settings: Settings, upstream_repo: Path) -> None:
+    """A validly signed push to `main` or a tag is what a stolen HMAC key buys; it must not land."""
+    proxy_settings.release_sentinel_enabled = True
     staged = json.loads(_staged_push(proxy_settings, upstream_repo, "farm/abc/feature"))
-    before = _git(["-C", str(upstream_repo), "rev-parse", "main"], upstream_repo).stdout
+    before = _git(["-C", str(upstream_repo), "for-each-ref"], upstream_repo).stdout
+    lease = _git(["-C", str(upstream_repo), "rev-parse", "main"], upstream_repo).stdout.strip()
     app = _build_app(proxy_settings)
     async with await _async_client(app) as client:
-        for branch in ("main", "refs/heads/main", "farm", "farmer/x"):
-            body = json.dumps(staged | {"branch": branch, "lease": before.strip()}).encode()
+        for branch in ("main", "refs/heads/main", "v1.2.3", "refs/tags/v1.2.3", "farm", "farmer/x"):
+            body = json.dumps(staged | {"branch": branch, "lease": lease}).encode()
             resp = await client.post(
                 "/gh/v1/git/push",
                 content=body,
                 headers={**_signed("POST", "/gh/v1/git/push", body), "Content-Type": "application/json"},
             )
             assert resp.status_code == 403, f"{branch}: {resp.text}"
-    assert _git(["-C", str(upstream_repo), "rev-parse", "main"], upstream_repo).stdout == before
-    assert not _bare_has_branch(upstream_repo, "farmer/x")
-
-
-async def test_git_push_release_refused_while_releases_are_off(proxy_settings: Settings, upstream_repo: Path) -> None:
-    staged = json.loads(_staged_push(proxy_settings, upstream_repo, "farm/abc/feature"))
-    before = _git(["-C", str(upstream_repo), "rev-parse", "main"], upstream_repo).stdout
-    app = _build_app(proxy_settings)
-    body = json.dumps(staged | {"branch": "main", "tag": "v1.2.3"}).encode()
-    async with await _async_client(app) as client:
-        resp = await client.post(
-            "/gh/v1/git/push_release",
-            content=body,
-            headers={**_signed("POST", "/gh/v1/git/push_release", body), "Content-Type": "application/json"},
-        )
-    assert resp.status_code == 403, resp.text
-    assert _git(["-C", str(upstream_repo), "rev-parse", "main"], upstream_repo).stdout == before
+    assert _git(["-C", str(upstream_repo), "for-each-ref"], upstream_repo).stdout == before
 
 
 async def test_git_push_rejects_origin_with_wrong_repo(proxy_settings: Settings, upstream_repo: Path) -> None:

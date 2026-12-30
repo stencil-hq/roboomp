@@ -429,6 +429,8 @@ def test_stored_errors_and_tool_calls_hold_no_secrets(db: Database) -> None:
         assert db.claim_next_event() is not None
     db.mark_event("failed", "failed", error=f"boom {secret}")
     db.schedule_retry("retried", delay_seconds=0, error=f"again {secret}")
+    release = db.track_release(repo="o/r", tag="v1", version="1", sha="a")
+    db.set_release_state(release.key, "failed", sha="a", error=f"CI said {secret}")
     db.log_tool_call(
         issue_key="o/r#1",
         tool="gh_post_comment",
@@ -440,6 +442,7 @@ def test_stored_errors_and_tool_calls_hold_no_secrets(db: Database) -> None:
     assert db.get_event("skipped").last_error == f"skip {marker}"
     assert db.get_event("failed").last_error == f"boom {marker}"
     assert db.get_event("retried").last_error == f"again {marker}"
+    assert db.list_releases()[0].last_error == f"CI said {marker}"
     [call] = db.tool_calls_between("o/r#1", "0", "9")
     assert call.args == {"body": [marker, 5], marker: None, "path": f"/tmp/{marker}"}
     assert call.result == {"nested": {"output": f"x{marker}y", "ok": True}}
@@ -797,43 +800,77 @@ def test_requeue_claimed_closure_only_flips_claimed(db: Database) -> None:
     assert not db.requeue_claimed_closure(_KEY)
 
 
-def test_release_lifecycle_and_active_selection(db: Database) -> None:
-    first = db.upsert_release(
-        repo="octo/widget",
-        tag="v1.2.3",
-        version="1.2.3",
-        current_sha="sha-1",
-        session_dir="/sessions/v1.2.3",
+def _release_states(db: Database) -> dict[str, str]:
+    return {row.tag: row.state for row in db.list_releases()}
+
+
+def test_newer_release_supersedes_unfinished_older_ones(db: Database) -> None:
+    for day, tag, state in ((1, "v1", "green"), (2, "v2", "failed"), (3, "v3", "awaiting_ci")):
+        row = db.track_release(
+            repo="octo/widget", tag=tag, version=tag, sha=tag, started_at=f"2026-01-0{day}T00:00:00Z"
+        )
+        db.set_release_state(row.key, state, sha=tag)
+    other = db.track_release(repo="octo/other", tag="v1", version="1", sha="x", started_at="2026-01-01T00:00:00Z")
+
+    current = db.track_release(repo="octo/widget", tag="v4", version="4", sha="v4", started_at="2026-01-04T00:00:00Z")
+    assert current.state == "awaiting_ci"
+    states = {row.key: row.state for row in db.list_releases()}
+    assert states == {
+        "octo/widget#v1": "green",
+        "octo/widget#v2": "superseded",
+        "octo/widget#v3": "superseded",
+        "octo/widget#v4": "awaiting_ci",
+        other.key: "awaiting_ci",
+    }
+
+    # A release robomp has not seen yet can still be the older one.
+    late = db.track_release(repo="octo/widget", tag="v0", version="0", sha="v0", started_at="2025-01-01T00:00:00Z")
+    assert late.state == "superseded"
+    assert {row.key: row.state for row in db.list_releases()} == states | {late.key: "superseded"}
+
+
+_OLD_RELEASES = """
+CREATE TABLE releases (
+  key TEXT PRIMARY KEY, repo TEXT NOT NULL, tag TEXT NOT NULL, version TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('awaiting_ci','fixing',{states}'green','failed','superseded')),
+  current_sha TEXT NOT NULL, last_failed_sha TEXT, rounds INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT, session_dir TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL{columns}
+);
+CREATE INDEX releases_repo ON releases(repo, updated_at);
+"""
+
+
+@pytest.mark.parametrize("approval", [False, True])
+def test_migration_keeps_releases_an_agent_used_to_repair(tmp_path: Path, approval: bool) -> None:
+    path = tmp_path / "old.db"
+    columns = (
+        ", proposed_sha TEXT, approval_delivery_id TEXT, proposal_summary TEXT, proposal_commits TEXT, "
+        "proposal_diff_cut INTEGER NOT NULL DEFAULT 0, proposal_diff TEXT"
     )
-    assert first.state == "awaiting_ci"
-    assert db.get_active_release("octo/widget") == first
+    rows = [("v1", "green", None), ("v2", "failed", "boom"), ("v3", "superseded", None), ("v4", "fixing", None)]
+    if approval:
+        rows.append(("v5", "awaiting_approval", None))
+    with closing(sqlite3.connect(path)) as old:
+        old.executescript(
+            _OLD_RELEASES.format(states="'awaiting_approval'," if approval else "", columns=columns if approval else "")
+        )
+        old.executemany(
+            "INSERT INTO releases (key, repo, tag, version, state, current_sha, last_failed_sha, rounds, last_error, "
+            "session_dir, created_at, updated_at) VALUES (?, 'octo/widget', ?, ?, ?, ?, 'x', 2, ?, '/s', ?, ?)",
+            [
+                (f"octo/widget#{tag}", tag, tag[1:], state, f"sha-{tag}", error, f"2026-01-0{tag[1:]}", "2026-02-01")
+                for tag, state, error in rows
+            ],
+        )
+        old.commit()
 
-    fixing = db.bump_release_round(first.key, failed_sha="sha-1")
-    assert fixing.rounds == 1
-    assert fixing.state == "fixing"
-    assert fixing.last_failed_sha == "sha-1"
-
-    db.set_release_sha(first.key, "sha-2")
-    db.set_release_state(first.key, "awaiting_ci")
-    updated = db.get_release(first.key)
-    assert updated is not None
-    assert updated.current_sha == "sha-2"
-    assert updated.last_error is None
-
-    second = db.upsert_release(
-        repo="octo/widget",
-        tag="v1.2.4",
-        version="1.2.4",
-        current_sha="sha-3",
-        session_dir="/sessions/v1.2.4",
-    )
-    assert db.get_active_release("octo/widget") == second
-    db.set_release_state(second.key, "superseded")
-    active = db.get_active_release("octo/widget")
-    assert active is not None and active.key == first.key
-    db.set_release_state(first.key, "green")
-    assert db.get_active_release("octo/widget") is None
-    assert {row.state for row in db.list_releases()} == {"green", "superseded"}
+    # Twice: a migrated database must open unchanged.
+    for _ in range(2):
+        with closing(Database(path)) as db:
+            expected = {"v1": "green", "v2": "failed", "v3": "superseded", "v4": "awaiting_ci"}
+            assert _release_states(db) == expected | ({"v5": "awaiting_ci"} if approval else {})
+            failed = next(row for row in db.list_releases() if row.tag == "v2")
+            assert (failed.current_sha, failed.last_error, failed.created_at) == ("sha-v2", "boom", "2026-01-02")
 
 
 def test_claim_next_event_excludes_repos_case_insensitively(db: Database) -> None:
@@ -876,6 +913,19 @@ def test_housekeeping_overtakes_other_issues_but_not_its_own(db: Database) -> No
     db.mark_event("triage-1", "done")
     close = db.claim_next_event(pool="housekeeping")
     assert close is not None and close.delivery_id == "close-1"
+
+
+def test_release_verdicts_need_no_slot(db: Database) -> None:
+    db.record_event(
+        delivery_id="verdict",
+        event_type="workflow_run",
+        repo="octo/widget",
+        issue_key="octo/widget#release",
+        payload={"action": "completed"},
+    )
+    assert db.claim_next_event(pool="work") is None
+    verdict = db.claim_next_event(pool="housekeeping")
+    assert verdict is not None and verdict.delivery_id == "verdict"
 
 
 def test_claim_next_event_excludes_keys_without_touching_them(db: Database) -> None:

@@ -102,7 +102,7 @@ _GENERIC_PROFILE = """\
 # [[profiles.generic.gates]]
 # name = "test"
 # command = ["make", "test"]
-# on = ["open_pr"]          # any of "push", "open_pr", "retag"
+# on = ["open_pr"]          # "push", "open_pr" or both
 # when_files = ["Makefile"]
 """
 
@@ -111,21 +111,21 @@ _PRESET_SUMMARIES: dict[str, str] = {
     "python-uv": """\
 # uv (installed by `robomp provision`), a `uv sync --frozen` bootstrap, `.venv`
 # reclaim, a shared UV_CACHE_DIR, and the `ruff format` (amended into HEAD) /
-# `ruff check` (every push / PR / retag) / `pytest` (opening a PR) gates.""",
+# `ruff check` (every push / PR) / `pytest` (opening a PR) gates.""",
     "rust-cargo": """\
 # the rustup launcher (the toolchain is fetched on first use, honouring
 # rust-toolchain.toml), cargo registry / target / rustup caches shared across
 # agent slots, and the `cargo fmt` (amended into HEAD) / `cargo clippy`
-# (every push / PR / retag) / `cargo test` (opening a PR) gates.""",
+# (every push / PR) / `cargo test` (opening a PR) gates.""",
     "node-bun": """\
 # Bun (with a `node` fallback shim), a copyfile `.bunfig.toml` for agent slots,
 # `bun install --frozen-lockfile --ignore-scripts`, `node_modules` reclaim, a
 # workspace-private Bun cache, and the `bun run fix` (amended into HEAD) /
-# `check` (every push / PR / retag) / `test` (opening a PR) gates, each only
+# `check` (every push / PR) / `test` (opening a PR) gates, each only
 # when package.json defines the script.""",
     "go": """\
 # Go (installed by `robomp provision`), shared GOMODCACHE / GOCACHE, and the
-# `gofmt -w` (amended into HEAD) / `go vet` (every push / PR / retag) /
+# `gofmt -w` (amended into HEAD) / `go vet` (every push / PR) /
 # `go test` (opening a PR) gates.""",
 }
 

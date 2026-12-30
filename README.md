@@ -4,12 +4,12 @@
 
 <h1 align="center">roboomp</h1>
 
-Self-hosted GitHub / Forgejo bot that triages issues, fixes bugs, reviews pull requests and babysits releases by driving [`omp --mode rpc`](https://github.com/can1357/oh-my-pi) as a subprocess.
+Self-hosted GitHub / Forgejo bot that triages issues, fixes bugs, reviews pull requests and tracks release CI by driving [`omp --mode rpc`](https://github.com/can1357/oh-my-pi) as a subprocess.
 
 - **Issues** — classify, label, then: reproduce → fix → PR (`bug` / `documentation`), answer (`question`), comment (`enhancement` / `proposal` / `invalid`), or comment-and-close (`duplicate`). Opt-in per repo: listing `enhancement` / `proposal` in `[repos."owner/repo".triage] auto_pr_types` makes them implement → PR instead.
 - **Follow-ups** — comments and PR review comments resume the same omp session, so the agent keeps its prior reasoning; a restart resumes via `omp --continue`.
 - **PR review** — ranks and labels incoming PRs (`[pr_review]`).
-- **Release sentinel** (opt-in, `[release] enabled = true`) — watches CI for release commits/tags, repairs failures and retags.
+- **Release sentinel** (opt-in, `[release] enabled = true`) — follows CI on the commits your release tags point to and lists each release as waiting, green or failed, with the failing runs. It only watches: it starts no agent and pushes nothing.
 - **Intake** (opt-in, `[intake] enabled = true`) — pulls crash backtraces and Chrome performance profiles from an operator-configured intake base URL (`ROBOMP_INTAKE_URL` + `ROBOMP_INTAKE_TOKEN`) and opens fix/optimization PRs (see [`docs/rfcs/001-intake-protocol.md`](docs/rfcs/001-intake-protocol.md)). Applications that profile themselves can also push a digest to `POST /intake/<owner>/<repo>` once `ROBOMP_INTAKE_PUSH_TOKEN` is set (see [`docs/rfcs/002-push-intake.md`](docs/rfcs/002-push-intake.md)).
 
 Flow: webhook (HMAC-verified) → durable SQLite queue → async dispatcher → per-issue git checkout → `omp` RPC subprocess + audited host tools (the only surface allowed to mutate the forge).
@@ -84,7 +84,7 @@ Point a repository webhook at `https://<host>/webhook/github` (content type JSON
 The shipped `docker-compose.yml` runs two hardened containers:
 
 - **`robomp`** — orchestrator + agents. Holds no forge token: every API call and git push goes through the proxy, signed with `ROBOMP_GH_PROXY_HMAC_KEY`.
-- **`gh-proxy`** — the only container with the PAT (`python -m robomp.proxy`); exposed only on the internal network. It pushes only to `<branch_prefix>/…` branches (`[pr_template]`, default `farm`), and to the release branch and tag only when `[release] enabled = true`.
+- **`gh-proxy`** — the only container with the PAT (`python -m robomp.proxy`); exposed only on the internal network. It pushes only to `<branch_prefix>/…` branches (`[pr_template]`, default `farm`), so never to a default branch or a tag.
 
 Each concurrent task runs under its own Linux UID slot (`[sandbox] group`, `uid_base`, `isolation`), so agents cannot read each other's workspaces or the orchestrator's state. Every checkout is a repository of its own on top of a shared clone that agents can only read; a push copies its commits into that clone, which is where the proxy pushes from. Agents can use the internet, but not roboomp's own port or any private address except a model gateway roboomp does not relay (`[gateway]` without `token_env`, or the `baseUrl`s in your own `models.yml`): the entrypoint's firewall rejects those for the slot users, which needs `cap_add: [NET_ADMIN]` (dropped before roboomp starts). The container does not start without it. DNS has to be Docker's own resolver, as on any compose network, or a public one.
 
@@ -186,7 +186,7 @@ best_effort = true                       # failure does not abort the task
 [[profiles.py.gates]]                    # pre-publish checks
 name = "format"
 command = ["uv", "run", "ruff", "format", "."]
-on = ["push", "open_pr", "retag"]        # stages
+on = ["push", "open_pr"]                 # stages
 mutates = true                           # output is amended into HEAD
 when_files = ["pyproject.toml"]          # also: when_package_json_script
 timeout = 600
@@ -388,7 +388,6 @@ Standard fragment slots:
 | `merit_gate.md` | whether a request/PR merits work |
 | `triage_rules.md` | issue triage |
 | `pr_review_rubric.md` | PR review ranking |
-| `release_notes.md` | release sentinel |
 
 Agent-level context goes in `/config/agent/.agent/AGENTS.md` and `/config/agent/.agent/rules/`.
 
@@ -401,7 +400,7 @@ Taxonomy:
 - `[triage]` — `primary_types`, `auto_pr_types`, `priority_required_types`, `priority_labels`, `area_labels`, `platform_labels`, `custom_dimensions.<name> = { prefix, parent_label, description }`, `triaged_label`, `needs_info_label`, `duplicate_label` (`""` disables a label).
 - `[pr_review]` — `enabled`, `skip_bots`, `rank_labels`, `type_labels`, `area_labels`, `triaged_label`, `custom_dimensions`.
 - `[pr_template]` — `required_sections` (fix PRs), `feature_sections` (PRs on `enhancement` / `proposal` issues; unset = `required_sections`), `require_closing_keyword`, `branch_prefix`.
-- `[release]` — `enabled`, `commit_prefix`, `tag_prefix`, `max_rounds`, `task_timeout_seconds`, `models`.
+- `[release]` — `enabled`, `commit_prefix`, `tag_prefix`: a default-branch commit whose message is `<commit_prefix><version>` is a release, tagged `<tag_prefix><version>`.
 
 ## Reference profiles
 

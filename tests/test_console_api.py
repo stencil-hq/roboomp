@@ -225,7 +225,7 @@ def test_repo_endpoints_summarize_and_list_items(settings: Settings) -> None:
         db.upsert_issue(key=issue_key(REPO, 1), repo=REPO, number=1, state="opened", pr_number=2)
         add_event(db, "triage-1", number=1)
         finish(db, "triage-1")
-        db.upsert_release(repo=REPO, tag="v1.0.0", version="1.0.0", current_sha="a" * 40, session_dir=None)
+        db.track_release(repo=REPO, tag="v1.0.0", version="1.0.0", sha="a" * 40)
 
         repos = client.get("/api/repos").json()
         detail = client.get(f"/api/repos/{REPO}").json()
@@ -363,7 +363,7 @@ def test_mixed_case_repo_names_keep_their_state(settings: Settings) -> None:
         db.upsert_issue(key=f"{cased}#7", repo=cased, number=7, state="fixing")
         add_event(db, "cased", number=7, repo=cased)
         finish(db, "cased")
-        db.upsert_release(repo=cased, tag="v1.0.0", version="1.0.0", current_sha="a" * 40, session_dir=None)
+        db.track_release(repo=cased, tag="v1.0.0", version="1.0.0", sha="a" * 40)
         items = client.get(f"/api/repos/{REPO}/items").json()
         repo = client.get(f"/api/repos/{REPO}").json()
         releases = client.get(f"/api/repos/{REPO}/releases").json()

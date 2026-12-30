@@ -201,7 +201,6 @@ export function QueueTab(props: { repo: string }) {
 
 const RELEASE_TONE: Record<string, Tone> = {
   awaiting_ci: "purple",
-  fixing: "purple",
   green: "blue",
   failed: "red",
   superseded: "neutral",
@@ -233,7 +232,7 @@ function ReleasesDisabled(props: { repo: string; manifest: string | null }) {
     <Pane code="REL" title="Releases">
       <EmptyState icon="tag" title="The release sentinel is off for this repository">
         <p class="re-empty-p">
-          When enabled, roboomp watches CI on version-bump commits, fixes red runs and retags until the release is green. Turn it on in{" "}
+          When enabled, roboomp follows CI on version-bump commits and shows here whether the release is green. Turn it on in{" "}
           <span class="mono">{props.manifest ?? "the repository's manifest"}</span> (or under <span class="mono">[repos."{props.repo}".release]</span> for this
           repository only), run <span class="mono">robomp config check</span>, then restart roboomp:
         </p>
@@ -248,7 +247,7 @@ function ReleasesDisabled(props: { repo: string; manifest: string | null }) {
 function ReleasesTable(props: { repo: string; now: number }) {
   const releases = createPoll((signal) => api.releases(props.repo, { signal, silent: true }), 15000, { key: () => props.repo, name: "Releases" });
   return (
-    <Pane code="REL" title="Releases" bleed foot="Tags the release sentinel is shepherding · newest first">
+    <Pane code="REL" title="Releases" bleed foot="Release tags and what CI says about them · newest first">
       <Show
         when={releases.data()?.releases.length}
         fallback={
@@ -265,7 +264,6 @@ function ReleasesTable(props: { repo: string; now: number }) {
               <Th>Tag</Th>
               <Th>State</Th>
               <Th>Commit</Th>
-              <Th num>Rounds</Th>
               <Th>Last error</Th>
               <Th num>Created</Th>
               <Th num>Updated</Th>
@@ -286,7 +284,6 @@ function ReleasesTable(props: { repo: string; now: number }) {
                   <Td mono class="console-quiet" title={release().current_sha ?? undefined}>
                     {release().current_sha?.slice(0, 10) ?? "—"}
                   </Td>
-                  <Td num>{release().rounds}</Td>
                   <Td class="console-cell-title">
                     <Show when={release().last_error} fallback={<span class="console-quiet">—</span>}>
                       <span class="console-fault" title={release().last_error!}>

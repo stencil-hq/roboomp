@@ -64,7 +64,6 @@ from robomp.redaction import Redactor
 from robomp.repo_config import RepoProfile
 from robomp.routing import RetryRefused, UnknownDelivery, retry_event
 from robomp.setup_wizard import webhook_url
-from robomp.tasks import release_tag
 from robomp.trace import (
     SessionFile,
     TracePosition,
@@ -777,7 +776,7 @@ class _RunSources:
     """Where a run's host-tool audit rows and omp session live."""
 
     audit_key: str | None
-    """`tool_calls.issue_key`: the issue key, or `<repo>#<tag>` for release-CI runs."""
+    """`tool_calls.issue_key`."""
     session_dir: str | None
     """As stored; vetted by `files()` before anything is read."""
 
@@ -792,20 +791,6 @@ class _RunSources:
 
 
 def _run_sources(db: Database, console: Console, record: RunRecord) -> _RunSources:
-    if record.event_type == "workflow_run" and record.repo:
-        payload = {
-            "workflow_run": {"head_commit": {"message": record.release_message or ""}},
-            "repository": {"full_name": record.repo},
-        }
-        try:
-            tag = release_tag(console.settings, payload)
-        except Exception:
-            tag = None
-        if tag is None:
-            return _RunSources(None, None)
-        key = f"{record.repo}#{tag}"
-        release = db.get_release(key)
-        return _RunSources(key, release.session_dir if release is not None else None)
     if record.issue_key is None:
         return _RunSources(None, None)
     issue = db.issues_by_keys([record.issue_key]).get(record.issue_key.lower())
@@ -1311,7 +1296,6 @@ async def api_repo_releases(request: Request, owner: str, name: str) -> dict[str
                 "version": row.version,
                 "state": row.state,
                 "current_sha": row.current_sha,
-                "rounds": row.rounds,
                 "last_error": row.last_error,
                 "created_at": row.created_at,
                 "updated_at": row.updated_at,

@@ -9,10 +9,10 @@
 Webhook → durable queue → async dispatcher → per-issue git checkout → omp RPC subprocess + host tools.
 
 1. `POST /webhook/github` — HMAC-SHA256 verified against `GITHUB_WEBHOOK_SECRET` (`server.py` + `github_events.verify_signature`). Bad signature returns `401`.
-2. `github_events.route()` decides one of `triage_issue` / `handle_comment` / `handle_pr_conversation` / `handle_review` / `handle_release_ci` / `cleanup_workspace` / `skip`. Bot-authored issue/PR events (`*[bot]`, `user.type == "Bot"`, configured `bot_login`) are dropped; `workflow_run` release verdicts are routed before that guard because repair pushes use the bot account.
+2. `github_events.route()` decides one of `triage_issue` / `handle_comment` / `handle_pr_conversation` / `handle_review` / `handle_release_ci` / `cleanup_workspace` / `skip`. Bot-authored issue/PR events (`*[bot]`, `user.type == "Bot"`, configured `bot_login`) are dropped; `workflow_run` release verdicts are routed before that guard because the bot account may push release commits.
 3. `db.record_event()` inserts the event with `INSERT OR IGNORE` on `X-GitHub-Delivery` (dedup). Endpoint returns `202`.
 4. `queue.WorkerPool._dispatch_loop` atomically claims `state='queued'` rows under `BEGIN IMMEDIATE`, guarded by an in-process `_inflight` set keyed by `issue_key`. Issue work serializes per issue; release work serializes per repo under `<repo>#release`. Cap: `ROBOMP_MAX_CONCURRENCY` (default 8).
-5. `sandbox.SandboxManager.ensure_workspace()` produces issue checkouts at `/data/workspaces/<owner>__<repo>__<n>/repo` on deterministic `farm/<8hex>/<slug>` branches. `ensure_release_workspace()` reuses `<owner>__<repo>__release/repo` on the default branch with a per-tag session.
+5. `sandbox.SandboxManager.ensure_workspace()` produces issue checkouts at `/data/workspaces/<owner>__<repo>__<n>/repo` on deterministic `farm/<8hex>/<slug>` branches.
 6. `tasks.*` dispatchers build `TaskInputs` and call `worker.run_task()` which spawns `omp --mode rpc` with `cwd=worktree` (a contributor's PR head: from an empty root-owned directory with `--cwd=worktree --untrusted-project`, see `agent_launch.py`), persistent `session_dir`, and a randomly-picked task-appropriate model pool. Existing `<session_dir>/*.jsonl` resumes with `--continue`.
 7. Inside the subprocess the agent uses **built-in omp tools** (read/edit/write/bash/lsp; on a contributor's PR head only `todo`, with `read_file`/`search_files`/`list_files`/`run_code` as host tools instead) and **host tools** from `host_tools.py` (the only surface allowed to mutate GitHub or write audit rows).
 8. Success → event `state='done'`. Exception → `state='failed'` with a credential-redacted traceback in `events.last_error`. The `_inflight` slot is released either way.
@@ -84,12 +84,12 @@ HTTP inspection: `curl http://localhost:8080/{healthz,readyz,events,issues,relea
 - **Async style**: FastAPI handlers and `queue.WorkerPool` are async. `worker.run_task` is **synchronous** and runs in a worker thread because `omp-rpc` is blocking — keep it that way; don't try to async it. CLI commands wrap with `asyncio.run`.
 - **Config**: `pydantic-settings` `Settings` in `config.py` with `ROBOMP_*` env prefix (e.g. `ROBOMP_MAX_CONCURRENCY`, `ROBOMP_REPO_ALLOWLIST`). Access only via `get_settings()` (`@cache` singleton). Tests must call `reset_settings_cache()` after mutating env.
 - **Dependency injection**: pass `Settings`, `Database`, `GitHubClient`, `SandboxManager` explicitly into `create_app()`, `WorkerPool`, and `ToolBindings`. No module-level globals other than the singleton accessors (`get_settings`, `get_database`).
-- **State**: SQLite (`db.Database`) is the source of truth for `events`, `issues`, `releases`, and `tool_calls`. Release rows transition through `awaiting_ci` / `fixing` / `green` / `failed` / `superseded`. Thread-safe via an internal `_lock`; `BEGIN IMMEDIATE` for claim contention. In-memory state is only the `_inflight` set in `WorkerPool`.
+- **State**: SQLite (`db.Database`) is the source of truth for `events`, `issues`, `releases`, and `tool_calls`. Release rows are `awaiting_ci` / `green` / `failed` / `superseded`; every CI verdict on the tag's commit sets the state again, only `superseded` is final. Thread-safe via an internal `_lock`; `BEGIN IMMEDIATE` for claim contention. In-memory state is only the `_inflight` set in `WorkerPool`.
 - **Error handling**: custom exception types (`GitHubError` with `retry_after`, `GitCommandError`, `InvalidIssueRef`, `RpcCommandError`). `sandbox.redact_credentials()` strips `user:pass@` from any URL before it lands in logs, audit rows, or exception messages. `redaction.Redactor` replaces the secrets robomp holds: `Database` applies it to `last_error` and `tool_calls` when storing them, the console to traces and logs when reading them. Redact before cutting text, never after. **Never** include credentialed URLs in error strings.
 - **Logging**: structured JSON via `logging_config.JsonFormatter`. Use `logger.info("event", extra={...})`; do not collide with `_RESERVED` keys. Configure once via `configure_logging()`.
 - **Host tools** (`host_tools.py`): every tool is built from a per-task `ToolBindings` closure and audits through `_audit()` into `tool_calls`. Audit only ever sees agent-supplied args, never internal credentials. New tools follow the same pattern: validate args → call `GitHubClient` / `SandboxManager` → return structured dict → audit.
 - **Naming**: snake_case for everything Python; module names singular nouns; test files `test_<module>.py`; test functions `test_<action>_<condition>`.
-- **Prompt slots**: standard fragments `philosophy` (injected into BOTH `system_append.md` and `system_append_pr_review.md`), `merit_gate`, `triage_rules`, `pr_review_rubric`, `release_notes`; exposed as `{{custom.<name>}}`. `persona.validate_prompts(profile)` checks them.
+- **Prompt slots**: standard fragments `philosophy` (injected into BOTH `system_append.md` and `system_append_pr_review.md`), `merit_gate`, `triage_rules`, `pr_review_rubric`; exposed as `{{custom.<name>}}`. `persona.validate_prompts(profile)` checks them.
 - **Prompts**: bundled templates in `src/robomp/prompts/`. `persona.py` resolves `<name>` from the first operator prompt dir (repo → profile → global) else the bundle, appends every `<stem>.append.md`, deep-merges `host_tools.toml`, replaces task kinds from `todo_phases.toml`, and exposes `fragments/<name>.md` as `{{custom.<name>}}`. Repo policy (`gates`, `triage`, `pr_review`, `pr_template`) is in scope for every template.
 - **Repo policy**: never hardcode repo-specific commands, labels or toolchains; add a field to `repo_config.py` and read it from the resolved `RepoProfile`. Policy comes only from operator-owned `robomp.toml`, never from the target repo.
 
@@ -97,7 +97,7 @@ HTTP inspection: `curl http://localhost:8080/{healthz,readyz,events,issues,relea
 
 - `src/robomp/server.py` — FastAPI app, `/webhook/github`, `/healthz`, `/readyz`, `/events`, `/issues`, `/releases`, manual triage/replay endpoints, dashboard at `/`.
 - `src/robomp/queue.py` — `WorkerPool` dispatcher and `_inflight` serialization.
-- `src/robomp/tasks.py` — issue/PR handlers plus `handle_release_ci`.
+- `src/robomp/tasks.py` — issue/PR handlers plus `handle_release_ci`, which only records CI verdicts (no agent, no workspace).
 - `src/robomp/worker.py` — synchronous omp RPC driver, prompt assembly via `persona`.
 - `src/robomp/persona.py` — layered template loader/renderer (overrides, `.append.md`, TOML merges, fragments).
 - `src/robomp/repo_config.py` — `robomp.toml` schema: global sections, `[profiles.*]`, `[repos.*]`, resolved `RepoProfile` (workspace, gates, artifact caches, triage, pr_review, pr_template, release, prompts).
@@ -110,7 +110,7 @@ HTTP inspection: `curl http://localhost:8080/{healthz,readyz,events,issues,relea
 - `src/robomp/gateway_relay.py` — loopback relay (`GatewayRelay`) to a `[gateway]` with a `token_env`: agents get a per-run token from `agent_access()`, never the gateway's. Whatever launches omp wraps it in `agent_access()`.
 - `src/robomp/doctor.py` — `robomp doctor [--online]` diagnostics (config, toolchains, prompts, caches; forge + gateway when online).
 - `src/robomp/labels_sync.py` — `robomp labels sync [--dry-run]`: ensures taxonomy labels via `GitHubBackend.ensure_repo_label`.
-- `src/robomp/host_tools.py` — audited forge/git tools, gate execution (`skip_gates`), release tools.
+- `src/robomp/host_tools.py` — audited forge/git tools, gate execution (`skip_gates`).
 - `src/robomp/sandbox.py` / `slot_pool.py` — worktree lifecycle, caches, bootstrap, UID slot isolation, credential redaction.
 - `src/robomp/github_backend.py` / `github_client.py` / `proxy_client.py` / `proxy_hmac.py` — forge access (direct or via gh-proxy).
 - Image publishing — `gh_open_pr` / `gh_post_comment` upload worktree images referenced in the body via `GitHubBackend.upload_image` (proxy `POST /gh/v1/upload_image`) as GitHub user attachments (`uploads.github.com/user-attachments/assets`) and rewrite the links.

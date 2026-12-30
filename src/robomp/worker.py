@@ -49,7 +49,6 @@ from robomp.github_client import CommentInfo, IssueInfo, PullRequestInfo, RepoIn
 from robomp.host_tools import (
     AbortController,
     IntakeToolContext,
-    ReleaseToolContext,
     ToolBindings,
     _git_identity_env,
 )
@@ -68,20 +67,6 @@ from robomp.sandbox import (
 from robomp.steering import Speaker
 
 log = logging.getLogger(__name__)
-
-
-@dataclass(slots=True, frozen=True)
-class ReleaseTaskContext:
-    """Release verdict and failure context supplied to an agent round."""
-
-    tag: str
-    version: str
-    round: int
-    max_rounds: int
-    head_sha: str
-    default_branch: str
-    failures_text: str
-    run_urls: tuple[str, ...]
 
 
 @dataclass(slots=True)
@@ -123,7 +108,6 @@ class TaskInputs:
     slot_uid: int | None = None
     artifact_cache: ArtifactCache | None = None
     issue: IssueInfo | None = None
-    release: ReleaseTaskContext | None = None
     intake: IntakeTaskContext | None = None
     light: bool = False
     """Runs in a light slot: native builds are blocked, and needing one raises `WorkSlotNeeded`."""
@@ -319,14 +303,11 @@ def _build_extra_env(settings: Settings) -> dict[str, str]:
 
 _TERMINAL_TRIAGE_TOOLS: frozenset[str] = frozenset({"gh_open_pr", "mark_unable_to_reproduce", "abort_task"})
 _TERMINAL_REVIEW_TOOLS: frozenset[str] = frozenset({"submit_pr_review", "abort_task"})
-_TERMINAL_RELEASE_TOOLS: frozenset[str] = frozenset({"release_retag", "abort_task"})
 _TERMINAL_INTAKE_TOOLS: frozenset[str] = frozenset({"gh_open_pr", "dismiss_diagnostic", "abort_task"})
 
 
 def _task_timeout(settings: Settings, repo_profile: RepoProfile, task_kind: str) -> float:
     """Return the turn timeout for a task kind."""
-    if task_kind == "handle_release_ci":
-        return repo_profile.release.task_timeout_seconds
     if task_kind == "handle_intake" and repo_profile.intake.task_timeout_seconds is not None:
         return repo_profile.intake.task_timeout_seconds
     return settings.task_timeout_seconds
@@ -356,8 +337,6 @@ def _needs_completion_reminder(
         return False
     if task_kind == "review_pr":
         return not (tools_called & _TERMINAL_REVIEW_TOOLS)
-    if task_kind == "handle_release_ci":
-        return not (tools_called & _TERMINAL_RELEASE_TOOLS)
     if task_kind == "handle_intake":
         return not (tools_called & _TERMINAL_INTAKE_TOOLS)
     if task_kind != "triage_issue":
@@ -444,15 +423,7 @@ def _drive_turn(
                     "max": max_reminders,
                 },
             )
-            if task_kind == "handle_release_ci":
-                assert inputs.release is not None
-                reminder = persona.followup_release(
-                    repo=inputs.repo,
-                    release=inputs.release,
-                    workspace=inputs.workspace,
-                    profile=bindings.repo_profile,
-                )
-            elif task_kind == "review_pr":
+            if task_kind == "review_pr":
                 assert inputs.issue is not None
                 reminder = persona.review_completion_reminder(
                     repo=inputs.repo,
@@ -481,23 +452,14 @@ def _drive_turn(
                     "unpushed": dirty.unpushed,
                 },
             )
-            if task_kind == "handle_release_ci":
-                assert inputs.release is not None
-                reminder = persona.followup_release(
-                    repo=inputs.repo,
-                    release=inputs.release,
-                    workspace=inputs.workspace,
-                    profile=bindings.repo_profile,
-                )
-            else:
-                assert inputs.issue is not None
-                reminder = persona.dirty_state_reminder(
-                    repo=inputs.repo,
-                    issue=inputs.issue,
-                    workspace=inputs.workspace,
-                    dirty=dirty,
-                    profile=bindings.repo_profile,
-                )
+            assert inputs.issue is not None
+            reminder = persona.dirty_state_reminder(
+                repo=inputs.repo,
+                issue=inputs.issue,
+                workspace=inputs.workspace,
+                dirty=dirty,
+                profile=bindings.repo_profile,
+            )
         next_turn = _run(reminder)
         if next_turn is None:
             return None
@@ -559,10 +521,6 @@ def _build_prompt(
     resuming: bool = False,
     repo_notes: str = "",
 ) -> str:
-    if task_kind == "handle_release_ci":
-        assert inputs.release is not None
-        renderer = persona.followup_release if resuming else persona.kickoff_release
-        return renderer(repo=inputs.repo, release=inputs.release, workspace=inputs.workspace, profile=profile)
     if task_kind == "handle_intake":
         assert inputs.intake is not None
         kickoffs = {"performance": persona.kickoff_performance, DIGEST_KIND: persona.kickoff_digest}
@@ -828,14 +786,9 @@ def _run_rpc_blocking(
     model_override, thinking_override = _resolve_pragma_overrides(
         directive, settings, model_pool=settings.model_pool_for_repo(repo_full)
     )
-    is_release = task_kind == "handle_release_ci"
     is_intake = task_kind == "handle_intake"
-    release_models = repo_profile.release.models
     intake_models = repo_profile.intake.models
-    if is_release:
-        model_pool = release_models or settings.release_model_pool
-        picked_model = random.choice(release_models) if release_models else settings.pick_release_model()
-    elif is_intake and intake_models:
+    if is_intake and intake_models:
         model_pool = intake_models
         picked_model = random.choice(intake_models)
     else:
@@ -858,16 +811,7 @@ def _run_rpc_blocking(
         },
     )
     inputs.db.set_event_model(inputs.delivery_id, chosen_model)
-    if is_release:
-        assert inputs.release is not None
-        append_system_prompt = persona.system_append_release(
-            repo=inputs.repo,
-            release=inputs.release,
-            workspace=inputs.workspace,
-            release_commit_prefix=repo_profile.release.commit_prefix,
-            profile=repo_profile,
-        )
-    elif is_intake:
+    if is_intake:
         append_system_prompt = persona.system_append_intake(
             repo=inputs.repo,
             workspace=inputs.workspace,
@@ -1071,20 +1015,6 @@ async def run_task(
                 update={"prompt_fragments": {**fragments, **repo_profile.prompt_fragments}}
             )
     loop = asyncio.get_running_loop()
-    release_binding: ReleaseToolContext | None = None
-    if inputs.release is not None:
-        release_key = f"{inputs.repo.full_name}#{inputs.release.tag}"
-        release_row = inputs.db.get_release(release_key)
-        if release_row is None:
-            raise RuntimeError(f"release state missing for {release_key}")
-        release_binding = ReleaseToolContext(
-            repo=inputs.repo.full_name,
-            tag=inputs.release.tag,
-            version=inputs.release.version,
-            key=release_key,
-            expected_sha=release_row.current_sha,
-            default_branch=inputs.release.default_branch,
-        )
     intake_binding: IntakeToolContext | None = None
     if inputs.intake is not None:
         intake_binding = IntakeToolContext(
@@ -1113,7 +1043,6 @@ async def run_task(
         slot_uid=inputs.slot_uid,
         light=inputs.light,
         abort=AbortController(),
-        release=release_binding,
         intake=intake_binding,
         repo_profile=repo_profile,
         artifact_cache=inputs.artifact_cache,
@@ -1290,7 +1219,6 @@ def _capture_artifact_caches(inputs: TaskInputs) -> None:
 
 __all__ = [
     "DirectiveInfo",
-    "ReleaseTaskContext",
     "TaskInputs",
     "IntakeTaskContext",
     "ThreadMessage",

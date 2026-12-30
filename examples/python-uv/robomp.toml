@@ -5,7 +5,7 @@
 # `builtin:python-uv` supplies everything stack-specific: uv (installed by
 # `robomp provision`), a `uv sync --frozen` bootstrap, `.venv` reclaim, a shared
 # UV_CACHE_DIR with copy link mode, and the `ruff format` (amended into HEAD) /
-# `ruff check` (every push / PR / retag) / `pytest` (opening a PR) gates.
+# `ruff check` (every push / PR) / `pytest` (opening a PR) gates.
 # Priority, PR review rank/type labels and the PR template use roboomp's defaults.
 
 # Model gateway the agents talk to, rendered into omp's models.yml at boot:

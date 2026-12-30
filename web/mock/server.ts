@@ -274,7 +274,7 @@ function profile(repo: string): Record<string, unknown> {
   const omp = repo === OMP;
   const step = (name: string, command: string[], extra: Record<string, unknown> = {}) => ({ name, command, recipe: null, when_files: [], ...extra });
   const gate = (name: string, command: string[], extra: Record<string, unknown> = {}) =>
-    step(name, command, { on: ["push", "open_pr", "retag"], mutates: false, when_package_json_script: null, timeout: 600, ...extra });
+    step(name, command, { on: ["push", "open_pr"], mutates: false, when_package_json_script: null, timeout: 600, ...extra });
   return {
     enabled: true,
     toolchains: {
@@ -331,7 +331,7 @@ function profile(repo: string): Record<string, unknown> {
       require_closing_keyword: true,
       branch_prefix: "farm",
     },
-    release: { enabled: omp, commit_prefix: "chore: bump version to ", tag_prefix: "v", max_rounds: 5, task_timeout_seconds: 3600, models: omp ? [MODELS[1]] : [] },
+    release: { enabled: omp, commit_prefix: "chore: bump version to ", tag_prefix: "v" },
     media: { max_image_bytes: 8 * 1024 ** 2 },
     notes: { enabled: true, retro_enabled: omp },
   };

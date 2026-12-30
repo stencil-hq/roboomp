@@ -25,7 +25,7 @@ from robomp.doctor import run_doctor
 from robomp.follow import follow_repo
 from robomp.git_ops import drop_secret_env
 from robomp.github_backend import GitHubBackend
-from robomp.host_tools import ReleaseToolContext, ToolBindings
+from robomp.host_tools import ToolBindings
 from robomp.init_cmd import DEFAULT_MODEL, STACK_PRESETS, ProjectSpec, scaffold_project
 from robomp.labels_sync import sync_repo_labels
 from robomp.logging_config import configure_logging
@@ -317,10 +317,7 @@ def status() -> None:
         click.echo("Releases:")
     for row in release_rows:
         error = f" error={row.last_error}" if row.last_error else ""
-        click.echo(
-            f"{row.key:<40} state={row.state:<12} rounds={row.rounds:<2} "
-            f"sha={row.current_sha[:12]} updated={row.updated_at}{error}"
-        )
+        click.echo(f"{row.key:<40} state={row.state:<12} sha={row.current_sha[:12]} updated={row.updated_at}{error}")
 
 
 @main.command()
@@ -470,6 +467,9 @@ def _has_buildable_caches(profile: RepoProfile) -> bool:
     return any(spec.from_repo or spec.build_command for spec in profile.artifact_caches)
 
 
+_WARM_WORKSPACE = "cache-warm"
+
+
 async def _warm_repo(
     cfg: Settings,
     *,
@@ -480,21 +480,24 @@ async def _warm_repo(
     cache: ArtifactCache,
     db: Database,
 ) -> list[dict[str, Any]]:
-    """Check out `origin/<default>` in the repo's release checkout, bootstrap it, build missing caches.
+    """Check out `origin/<default>` in a workspace of its own, bootstrap it, build missing caches, delete it.
 
     Works as an idle slot: installs and builds run the repository's code.
     """
     repo_info = await github.get_repo(repo)
     profile = await resolve_repo_build(github, repo, cfg.for_repo(repo))
     slot_uid = idle_slot_uid(cfg)
+    # What an interrupted run left would be resumed at its old commit.
+    await asyncio.to_thread(sandbox.remove_workspace, repo=repo, number=_WARM_WORKSPACE)
     try:
         workspace = await asyncio.to_thread(
-            sandbox.ensure_release_workspace,
+            sandbox.ensure_workspace,
             profile=profile,
             repo=repo,
+            number=_WARM_WORKSPACE,
+            title=_WARM_WORKSPACE,
             clone_url=repo_info.clone_url,
             default_branch=repo_info.default_branch,
-            tag="_cache-warm",
             author_name=cfg.resolved_author_name,
             author_email=cfg.git_author_email,
             slot_uid=slot_uid,
@@ -512,14 +515,7 @@ async def _warm_repo(
             settings=cfg,
             repo_profile=profile,
             slot_uid=slot_uid,
-            release=ReleaseToolContext(
-                repo=repo,
-                tag="_cache-warm",
-                version="",
-                key=f"{repo}#cache-warm",
-                expected_sha="",
-                default_branch=repo_info.default_branch,
-            ),
+            audit_key=f"{repo}#{_WARM_WORKSPACE}",
         )
         await asyncio.to_thread(host_tools.bootstrap_workspace, bindings)
         return await asyncio.to_thread(
@@ -531,6 +527,7 @@ async def _warm_repo(
         finally:
             if slot_uid is not None:
                 sandbox.close_workspaces(slot_uid)
+        await asyncio.to_thread(sandbox.remove_workspace, repo=repo, number=_WARM_WORKSPACE)
 
 
 @cache_group.command("warm")
@@ -764,7 +761,7 @@ def _check_profile(repo: str, profile: RepoProfile, warnings: list[str], errors:
         "enabled": True,
         "prompts_dirs": [str(p) for p in profile.prompts_dirs],
         "bootstrap": [step.name for step in profile.workspace.bootstrap],
-        "gates": {stage: [g.name for g in profile.gates_for_stage(stage)] for stage in ("push", "open_pr", "retag")},
+        "gates": {stage: [g.name for g in profile.gates_for_stage(stage)] for stage in ("push", "open_pr")},
         "artifact_caches": [cache.name for cache in profile.artifact_caches],
         "pr_review_enabled": profile.pr_review.enabled,
         "release_enabled": profile.release.enabled,

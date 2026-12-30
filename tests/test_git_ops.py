@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 from robomp import git_ops
-from robomp.git_ops import _TOKEN_SAFE_CONFIG, GitCommandError, _token_url_safe_config, push_release
+from robomp.git_ops import _TOKEN_SAFE_CONFIG, GitCommandError, _token_url_safe_config
 
 _AUTH_URL = "https://github.com/octo/widget.git"
 
@@ -130,21 +130,21 @@ def _git(repo: Path, *args: str, check: bool = True) -> str:
         text=True,
         env=os.environ
         | {
-            "GIT_AUTHOR_NAME": "release-test",
-            "GIT_AUTHOR_EMAIL": "release-test@example.invalid",
-            "GIT_COMMITTER_NAME": "release-test",
-            "GIT_COMMITTER_EMAIL": "release-test@example.invalid",
+            "GIT_AUTHOR_NAME": "git-test",
+            "GIT_AUTHOR_EMAIL": "git-test@example.invalid",
+            "GIT_COMMITTER_NAME": "git-test",
+            "GIT_COMMITTER_EMAIL": "git-test@example.invalid",
         },
     )
     return proc.stdout.strip()
 
 
-def _release_repos(tmp_path: Path) -> tuple[Path, Path, str]:
+def _origin_and_work(tmp_path: Path) -> tuple[Path, Path, str]:
     origin = tmp_path / "origin.git"
     work = tmp_path / "work"
     _git(tmp_path, "init", "--bare", "--initial-branch=main", str(origin))
     _git(tmp_path, "init", "--initial-branch=main", str(work))
-    (work / "README.md").write_text("release\n", encoding="utf-8")
+    (work / "README.md").write_text("hello\n", encoding="utf-8")
     _git(work, "add", "README.md")
     _git(work, "commit", "-m", "initial")
     _git(work, "remote", "add", "origin", str(origin))
@@ -152,48 +152,8 @@ def _release_repos(tmp_path: Path) -> tuple[Path, Path, str]:
     return origin, work, _git(work, "rev-parse", "HEAD")
 
 
-def _commit(work: Path, name: str, content: str) -> str:
-    (work / name).write_text(content, encoding="utf-8")
-    _git(work, "add", name)
-    _git(work, "commit", "-m", f"chore: bump version to {content.strip()}")
-    return _git(work, "rev-parse", "HEAD")
-
-
-def test_push_release_lands_branch_and_tag_atomically(tmp_path: Path) -> None:
-    origin, work, _ = _release_repos(tmp_path)
-    head = _commit(work, "fix.txt", "1.2.3\n")
-    result = push_release(work, pool_dir=work, branch="main", tag="v1.2.3", expected_head=head, token=None)
-    assert result.head == head
-    assert _git(tmp_path, "--git-dir", str(origin), "rev-parse", "refs/heads/main") == head
-    assert _git(tmp_path, "--git-dir", str(origin), "rev-parse", "refs/tags/v1.2.3") == head
-
-
-def test_push_release_forces_existing_tag_to_new_head(tmp_path: Path) -> None:
-    origin, work, old_head = _release_repos(tmp_path)
-    _git(work, "push", "origin", f"{old_head}:refs/tags/v1.2.3")
-    head = _commit(work, "fix.txt", "1.2.3\n")
-    push_release(work, pool_dir=work, branch="main", tag="v1.2.3", expected_head=head, token=None)
-    assert _git(tmp_path, "--git-dir", str(origin), "rev-parse", "refs/tags/v1.2.3") == head
-
-
-def test_push_release_rejects_non_fast_forward_without_moving_tag(tmp_path: Path) -> None:
-    origin, work, old_head = _release_repos(tmp_path)
-    _git(work, "push", "origin", f"{old_head}:refs/tags/v1.2.3")
-    local_head = _commit(work, "local.txt", "1.2.3\n")
-
-    other = tmp_path / "other"
-    _git(tmp_path, "clone", str(origin), str(other))
-    remote_head = _commit(other, "remote.txt", "1.2.4\n")
-    _git(other, "push", "origin", "main")
-
-    with pytest.raises(GitCommandError):
-        push_release(work, pool_dir=work, branch="main", tag="v1.2.3", expected_head=local_head, token=None)
-    assert _git(tmp_path, "--git-dir", str(origin), "rev-parse", "refs/heads/main") == remote_head
-    assert _git(tmp_path, "--git-dir", str(origin), "rev-parse", "refs/tags/v1.2.3") == old_head
-
-
 def test_fetch_pr_head_recovers_missing_pull_ref_in_real_repo(tmp_path: Path) -> None:
-    _, work, head = _release_repos(tmp_path)
+    _, work, head = _origin_and_work(tmp_path)
     # The upstream advertises only main, not refs/pull/7/head.
     git_ops.fetch_pr_head(work, 7, token=None, head_ref="main", head_sha=head, same_repo=True)
     assert _git(work, "rev-parse", "FETCH_HEAD") == head

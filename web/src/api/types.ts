@@ -294,7 +294,6 @@ export interface ReleaseRow {
   version: string;
   state: string;
   current_sha: string | null;
-  rounds: number;
   last_error: string | null;
   created_at: string;
   updated_at: string;

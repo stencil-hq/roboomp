@@ -75,10 +75,7 @@ def _release_payload(row: ReleaseRow) -> dict[str, Any]:
         "version": row.version,
         "state": row.state,
         "current_sha": row.current_sha,
-        "last_failed_sha": row.last_failed_sha,
-        "rounds": row.rounds,
         "last_error": row.last_error,
-        "session_dir": row.session_dir,
         "created_at": row.created_at,
         "updated_at": row.updated_at,
     }
