@@ -496,7 +496,10 @@ class WorkerPool:
                 "recovered": row.attempts >= 2,
             },
         )
-        if event == "issues" and action in ("opened", "reopened"):
+        # The intake handler checks this itself, because it has to hand the item back.
+        if event != "intake" and row.repo is not None and not self.settings.allows(row.repo):
+            log.info("skip: repo no longer served", extra={"delivery": row.delivery_id, "repo": row.repo})
+        elif event == "issues" and action in ("opened", "reopened"):
             await tasks.triage_issue(
                 settings=self.settings,
                 db=self.db,

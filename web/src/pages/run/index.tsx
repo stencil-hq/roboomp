@@ -190,7 +190,7 @@ export default function RunPage() {
                           {d().run.state === "running" ? "Cancel run" : "Drop from queue"}
                         </Button>
                       </Show>
-                      <Show when={!isActive(d().run.state)}>
+                      <Show when={d().run.retryable}>
                         <Button variant="primary" busy={busy() === "retry"} icon="refresh" onClick={() => void retry()}>
                           Retry
                         </Button>

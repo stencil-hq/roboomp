@@ -20,7 +20,7 @@ from robomp import host_tools, persona
 from robomp.artifact_cache import ArtifactCache
 from robomp.backlog import BacklogItem, sweep_backlog
 from robomp.config import Settings, load_settings
-from robomp.db import INACTIVE_EVENT_STATES, Database, get_database
+from robomp.db import Database, get_database
 from robomp.doctor import run_doctor
 from robomp.follow import follow_repo
 from robomp.git_ops import drop_secret_env
@@ -48,6 +48,7 @@ from robomp.repo_config import (
     load_manifests,
 )
 from robomp.retro import idle_slot_uid
+from robomp.routing import RetryRefused, UnknownDelivery, retry_event
 from robomp.sandbox import GitTransport, SandboxManager, _reap_slot
 from robomp.server import _build_github_and_transport, create_app
 from robomp.setup_wizard import run_setup
@@ -257,20 +258,18 @@ def backlog(repo: str, dry_run: bool, as_json: bool) -> None:
     help="Seconds to wait for a terminal state before returning non-zero (default: task timeout + hard grace + 30).",
 )
 def replay(delivery_id: str, wait_timeout: float | None) -> None:
-    """Re-enqueue a stored event so the running `serve` pool can pick it up."""
+    """Re-enqueue a stored event so the running `serve` pool can pick it up.
+
+    Refused for an event roboomp skipped, or would skip under its current config.
+    """
     cfg = _settings_or_die()
     configure_logging(cfg.log_dir)
     cfg.ensure_paths()
     db = get_database(cfg.sqlite_path)
-    row = db.get_event(delivery_id)
-    if row is None:
-        click.echo(f"unknown delivery: {delivery_id}", err=True)
-        sys.exit(2)
-    if not db.requeue_event(delivery_id, from_states=INACTIVE_EVENT_STATES):
-        click.echo(
-            f"delivery {delivery_id} is {row.state}; only inactive events can be replayed",
-            err=True,
-        )
+    try:
+        retry_event(delivery_id, settings=cfg, db=db)
+    except (UnknownDelivery, RetryRefused) as exc:
+        click.echo(str(exc), err=True)
         sys.exit(2)
 
     async def _wait() -> None:

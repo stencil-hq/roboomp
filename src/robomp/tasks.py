@@ -1308,8 +1308,29 @@ async def handle_intake(
         log.info("skip: intake item already finished", extra={"key": item_row.key, "state": item_row.state})
         return
 
-    db.set_intake_running(item_row.key)
     repo_full = item_row.repo
+    runtime_cfg = resolve_intake_runtime(settings, db, repo_full)
+    # Pushed digests have a switch of their own: the token applications push them with.
+    switched_on = (
+        settings.intake_push_token_for_repo(repo_full) is not None
+        if item_row.kind == DIGEST_KIND
+        else runtime_cfg.enabled
+    )
+    if not switched_on or not settings.allows(repo_full):
+        log.info("skip: intake switched off", extra={"repo": repo_full, "key": item_row.key})
+        # An earlier attempt may have left a workspace.
+        await _run_workspace_op(sandbox.remove_workspace, repo=repo_full, number=item_row.workspace_id)
+        cleanup_intake_staging(settings.workspace_root, item_row.workspace_id)
+        pending = db.mark_intake_pending_ack(
+            item_row.key,
+            ack_status="release",
+            ack_note="intake was switched off",
+        )
+        if pending is not None:
+            await try_ack_intake_item(settings=settings, db=db, item=pending)
+        return
+
+    db.set_intake_running(item_row.key)
     diagnostic_raw = payload.get("diagnostic")
     if not isinstance(diagnostic_raw, Mapping):
         diagnostic_raw = {}
@@ -1373,7 +1394,6 @@ async def handle_intake(
             }
         )
 
-    runtime_cfg = resolve_intake_runtime(settings, db, repo_full)
     intake_ctx = IntakeTaskContext(
         key=item_row.key,
         kind=item_row.kind,

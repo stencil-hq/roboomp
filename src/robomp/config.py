@@ -421,6 +421,16 @@ class Settings(BaseSettings):
         """The model gateway's own token. Only `robomp.gateway_relay` sends it; agents get a token per run."""
         return self._gateway_token
 
+    def secret_values(self) -> dict[str, str]:
+        """Every secret that is set, by the name of the setting or environment variable it came from."""
+        secrets: dict[str, object] = {
+            field.alias or name: getattr(self, name) for name, field in type(self).model_fields.items()
+        }
+        if self.gateway is not None and self.gateway.token_env is not None:
+            secrets[self.gateway.token_env] = self._gateway_token
+        secrets |= self._intake_urls | self._intake_tokens
+        return {name: value.get_secret_value() for name, value in secrets.items() if isinstance(value, SecretStr)}
+
     def _capture_intake_env(self) -> None:
         """Capture intake base URLs, pull tokens and push tokens from process env into private SecretStr maps.
 

@@ -12,11 +12,12 @@ from fastapi.testclient import TestClient
 from robomp import persona, tasks
 from robomp.config import Settings, load_settings, reset_settings_cache
 from robomp.console import Console
-from robomp.db import Database
+from robomp.db import Database, IntakeItemRow
 from robomp.git_ops import is_secret_env_key
 from robomp.github_client import RepoInfo
 from robomp.intake import IntakePoller, try_ack_intake_item
 from robomp.push_intake import MAX_REPORT_BYTES, ProfileDigest, digest_prompt_fields, queue_digest
+from robomp.redaction import Redactor
 from robomp.repo_config import RepoProfile
 from robomp.sandbox import LocalGitTransport, SandboxManager, Workspace
 from robomp.server import create_app
@@ -54,7 +55,7 @@ def cfg(env: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
 @pytest.fixture
 def client(cfg: Settings, db: Database) -> TestClient:
     app = create_app(cfg)
-    app.state.bag = {"settings": cfg, "db": db, "console": Console(cfg)}
+    app.state.bag = {"settings": cfg, "db": db, "console": Console(cfg, Redactor())}
     return TestClient(app)
 
 
@@ -208,6 +209,52 @@ async def test_a_digest_run_gets_the_report_and_finishes_locally(
     )
     [item] = db.list_intake_items()
     assert (item.state, item.pr_number, item.ack_note) == ("done", 7, "perf(grid): cached column widths")
+
+
+@pytest.mark.parametrize("switched_off", ["pushed digests", "pulled items", "the whole repo"])
+async def test_an_item_queued_before_intake_was_switched_off_is_handed_back(
+    cfg: Settings, db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, switched_off: str
+) -> None:
+    async def run(**_kwargs: Any) -> None:
+        raise AssertionError("must not start an agent")
+
+    handed_back: list[tuple[str, str | None]] = []
+
+    async def acknowledge(*, item: IntakeItemRow, **_kwargs: Any) -> bool:
+        handed_back.append((item.key, item.ack_status))
+        return True
+
+    monkeypatch.setattr(tasks, "run_task", run)
+    monkeypatch.setattr(tasks, "try_ack_intake_item", acknowledge)
+    if switched_off == "pulled items":  # `[intake] enabled` defaults to false
+        item = db.upsert_intake_item(
+            key=f"{REPO}#intake:crash:1",
+            repo=REPO,
+            kind="crash",
+            item_key="ab" * 16,
+            claim_id="cd" * 16,
+            lease_until=0,
+            delivery_id="crash-1",
+            workspace_id="diag-1",
+        )
+    else:
+        queue_digest(db, REPO, ProfileDigest.model_validate(_digest()))
+        [item] = db.list_intake_items()
+        if switched_off == "pushed digests":
+            cfg._intake_tokens = {}
+        else:
+            monkeypatch.setattr(Settings, "allows", lambda _self, _repo: False)
+    transport = LocalGitTransport(token="")
+    await tasks.handle_intake(
+        settings=cfg,
+        db=db,
+        github=object(),  # type: ignore[arg-type]
+        sandbox=SandboxManager(tmp_path / "workspaces", transport=transport),
+        git_transport=transport,
+        payload={"intake_key": item.key},
+        delivery_id=item.delivery_id,
+    )
+    assert handed_back == [(item.key, "release")]
 
 
 def test_prompt_lists_what_earlier_digests_led_to(cfg: Settings, db: Database) -> None:

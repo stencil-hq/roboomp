@@ -32,6 +32,7 @@ import type {
 import {
   buildItems,
   buildRuns,
+  CANCELLED,
   INSTANCE,
   iso,
   LANE_DEFS,
@@ -46,6 +47,7 @@ import {
   RELEASES,
   repoOfflineChecks,
   repoOnlineChecks,
+  retryable,
   TERN,
   toolCallsFor,
   traceFor,
@@ -181,7 +183,7 @@ const summary = (run: MockRun): RunSummary => {
   const { last_error: _e, payload: _p, skip_reason: _s, ...rest } = run;
   const duration =
     run.state === "running" && run.started_at ? (Date.now() - Date.parse(run.started_at)) / 1000 : run.duration_seconds;
-  return { ...rest, duration_seconds: duration };
+  return { ...rest, retryable: retryable(run), duration_seconds: duration };
 };
 
 const byId = (id: string) => runs.find((run) => run.delivery_id === id);
@@ -616,13 +618,14 @@ async function handle(request: Request): Promise<Response> {
     }
     if (method === "POST" && rest === "retry") {
       if (run.state === "queued" || run.state === "running") return fail(409, "run is active");
+      if (!retryable(run)) return fail(409, `delivery ${run.delivery_id} was skipped and never ran: ${run.skip_reason}`);
       Object.assign(run, { state: "queued", finished_at: null, started_at: null, duration_seconds: null, error_summary: null });
       return json({ delivery_id: run.delivery_id, state: "queued" });
     }
     if (method === "POST" && rest === "cancel") {
       if (run.state !== "queued" && run.state !== "running") return fail(409, "run is not active");
       run.state = "skipped";
-      run.skip_reason = "cancelled by operator";
+      run.skip_reason = CANCELLED;
       run.finished_at = iso(Date.now());
       return json({ delivery_id: run.delivery_id, state: run.state });
     }

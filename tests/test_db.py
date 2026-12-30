@@ -10,7 +10,8 @@ from pathlib import Path
 import pytest
 
 from robomp.config import Settings
-from robomp.db import Database, iso_seconds_ago, issue_key
+from robomp.db import Database, EventState, iso_seconds_ago, issue_key
+from robomp.redaction import Redactor
 
 
 def test_record_event_dedupes_by_delivery(db: Database) -> None:
@@ -121,29 +122,44 @@ def test_claim_next_event_skips_blocked_issue_without_stalling_others(db: Databa
     assert db.get_event("blocked").state == "queued"
 
 
-def test_requeue_event_can_be_restricted_by_source_state(db: Database) -> None:
-    db.record_event(
-        delivery_id="done-event",
-        event_type="issues",
-        repo="octo/widget",
-        issue_key=issue_key("octo/widget", 1),
-        payload={},
-        state="done",
-    )
-    db.record_event(
-        delivery_id="running-event",
-        event_type="issues",
-        repo="octo/widget",
-        issue_key=issue_key("octo/widget", 2),
-        payload={},
-        state="running",
-    )
+@pytest.mark.parametrize(
+    ("state", "requeued"), [("done", True), ("failed", True), ("running", False), ("queued", False), ("skipped", False)]
+)
+def test_requeue_event_takes_only_events_that_ran(db: Database, state: EventState, requeued: bool) -> None:
+    db.record_event(delivery_id="d1", event_type="issues", repo=None, issue_key=None, payload={}, state=state)
+    assert db.requeue_event("d1") is requeued
+    assert db.get_event("d1").state == ("queued" if requeued else state)
 
-    assert db.requeue_event("done-event", from_states=("done", "failed", "skipped"))
-    assert db.get_event("done-event").state == "queued"
 
-    assert not db.requeue_event("running-event", from_states=("done", "failed", "skipped"))
-    assert db.get_event("running-event").state == "running"
+def test_requeue_event_takes_an_event_dropped_from_the_queue(db: Database) -> None:
+    db.record_event(delivery_id="d1", event_type="issues", repo=None, issue_key=None, payload={})
+    assert db.cancel_queued_event("d1", reason="not now")
+    assert db.get_event("d1").cancelled
+    assert db.requeue_event("d1")
+    requeued = db.get_event("d1")
+    assert (requeued.state, requeued.cancelled) == ("queued", False)
+
+
+def test_migration_tells_cancelled_events_from_refused_ones(tmp_path: Path) -> None:
+    path = tmp_path / "old.db"
+    with closing(Database(path)) as db:
+        for delivery, reason in (("cancelled", "cancelled by operator"), ("refused", "release sentinel disabled")):
+            db.record_event(
+                delivery_id=delivery,
+                event_type="workflow_run",
+                repo=None,
+                issue_key=None,
+                payload={},
+                state="skipped",
+                last_error=reason,
+            )
+    with closing(sqlite3.connect(path)) as raw:
+        raw.execute("ALTER TABLE events DROP COLUMN cancelled")
+        raw.commit()
+
+    with closing(Database(path)) as migrated:
+        assert migrated.requeue_event("cancelled")
+        assert not migrated.requeue_event("refused")
 
 
 def test_latest_issue_events_ignore_skipped_noise(db: Database) -> None:
@@ -222,7 +238,7 @@ def test_abrupt_recovery_backs_off_and_exhausts_only_the_crash_budget(
     # Collision claims also increment attempts without running a handler.
     for _ in range(3):
         assert db.claim_next_event() is not None
-        assert db.requeue_event("d1", from_states=("running",))
+        assert db.schedule_retry("d1", delay_seconds=0)
     row = db.claim_next_event()
     assert row is not None and row.attempts == 4
     # Capture `started_at` set by the claim so we can prove the recovery flip preserves it.
@@ -392,6 +408,71 @@ def test_log_tool_call(db: Database) -> None:
         result={"comment_id": 9},
     )
     assert row_id > 0
+
+
+def test_stored_errors_and_tool_calls_hold_no_secrets(db: Database) -> None:
+    secret = "hook-secret-0123"
+    db.use_redactor(Redactor({"GITHUB_WEBHOOK_SECRET": secret}))
+    marker = "<redacted:GITHUB_WEBHOOK_SECRET>"
+
+    db.record_event(
+        delivery_id="skipped",
+        event_type="issues",
+        repo=None,
+        issue_key=None,
+        payload={},
+        state="skipped",
+        last_error=f"skip {secret}",
+    )
+    for delivery in ("failed", "retried"):
+        db.record_event(delivery_id=delivery, event_type="issues", repo=None, issue_key=None, payload={})
+        assert db.claim_next_event() is not None
+    db.mark_event("failed", "failed", error=f"boom {secret}")
+    db.schedule_retry("retried", delay_seconds=0, error=f"again {secret}")
+    db.log_tool_call(
+        issue_key="o/r#1",
+        tool="gh_post_comment",
+        args={"body": [secret, 5], secret: None, "path": Path(f"/tmp/{secret}")},
+        result={"nested": {"output": f"x{secret}y", "ok": True}},
+        error=f"failed: {secret}",
+    )
+
+    assert db.get_event("skipped").last_error == f"skip {marker}"
+    assert db.get_event("failed").last_error == f"boom {marker}"
+    assert db.get_event("retried").last_error == f"again {marker}"
+    [call] = db.tool_calls_between("o/r#1", "0", "9")
+    assert call.args == {"body": [marker, 5], marker: None, "path": f"/tmp/{marker}"}
+    assert call.result == {"nested": {"output": f"x{marker}y", "ok": True}}
+    assert call.error == f"failed: {marker}"
+
+
+def test_intake_secrets_entered_in_the_console_are_redacted_at_once_and_after_a_restart(db: Database) -> None:
+    def save(token: str) -> None:
+        db.upsert_intake_config(
+            repo="octo/widget",
+            enabled=True,
+            base_url="https://intake.example.test/v1/widget",
+            token=token,
+            kinds=("crash",),
+            poll_interval_seconds=60,
+            heartbeat_interval_seconds=60,
+            lease_seconds=600,
+            max_inflight=1,
+            draft_pr=False,
+        )
+
+    redactor = Redactor()
+    db.use_redactor(redactor)
+    save("first-intake-token")
+    save("second-intake-token")
+    text = "POST https://intake.example.test/v1/widget/claim first-intake-token second-intake-token"
+    # What a replaced token was shown in is still there, so it stays secret.
+    assert redactor.text(text) == "POST <redacted:intake URL>/claim <redacted:intake token> <redacted:intake token>"
+
+    with closing(Database(db.path)) as restarted:
+        fresh = Redactor()
+        restarted.use_redactor(fresh)
+        assert fresh.text("second-intake-token") == "<redacted:intake token>"
 
 
 def test_pr_review_comment_staging_round_trip(db: Database) -> None:

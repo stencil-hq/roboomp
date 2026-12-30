@@ -60,7 +60,9 @@ from robomp.manual_triage import (
     enqueue_manual_triage,
     parse_issue_ref,
 )
+from robomp.redaction import Redactor
 from robomp.repo_config import RepoProfile
+from robomp.routing import RetryRefused, UnknownDelivery, retry_event
 from robomp.setup_wizard import webhook_url
 from robomp.tasks import release_tag
 from robomp.trace import (
@@ -252,8 +254,9 @@ def _unique_name(taken: set[str]) -> str:
 class Console:
     """Settings-derived lookups the handlers share (lanes, profiles); built once per app."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, redactor: Redactor) -> None:
         self.settings = settings
+        self.redactor = redactor
         self.repos: tuple[str, ...] = tuple(sorted(settings.repo_allowlist))
         lanes: list[LaneDef] = []
         manifests = settings.manifests
@@ -348,6 +351,7 @@ class Console:
             "event_type": record.event_type,
             "action": record.action,
             "state": record.state,
+            "retryable": record.state in ("done", "failed") or record.cancelled,
             "attempts": record.attempts,
             "model": record.model,
             "lane": lane.name if lane is not None else None,
@@ -777,11 +781,14 @@ class _RunSources:
     session_dir: str | None
     """As stored; vetted by `files()` before anything is read."""
 
-    def files(self, workspace_root: Path) -> list[SessionFile]:
+    def files(self, console: Console) -> list[SessionFile]:
         if self.session_dir is None:
             return []
-        directory = safe_session_dir(Path(self.session_dir), workspace_root)
-        return session_files([directory]) if directory is not None else []
+        directory = safe_session_dir(Path(self.session_dir), console.settings.workspace_root)
+        if directory is None:
+            return []
+        # Agents can name these files, and the name is part of every entry id, which must stay as it is.
+        return [file for file in session_files([directory]) if console.redactor.text(file.name) == file.name]
 
 
 def _run_sources(db: Database, console: Console, record: RunRecord) -> _RunSources:
@@ -837,7 +844,7 @@ async def api_run(request: Request, delivery_id: str) -> dict[str, Any]:
                 }
             positions = db.run_positions(states=_RUN_LIST_STATES, issue_key=record.issue_key, limit=RELATED_LIMIT + 1)
             related = [r for r in db.run_records([rowid for _, rowid in positions]) if r.rowid != record.rowid]
-        files = _run_sources(db, console, record).files(console.settings.workspace_root) if record.started_at else []
+        files = _run_sources(db, console, record).files(console) if record.started_at else []
         return {
             "run": console.summary(record, _now()),
             "last_error": db.event_last_error(delivery_id),
@@ -909,9 +916,9 @@ def _read_run_trace(
     window = _run_window(record)
     if window is None:
         return []
-    files = _run_sources(db, console, record).files(console.settings.workspace_root)
+    files = _run_sources(db, console, record).files(console)
     try:
-        return read_trace(files, window, after=after, limit=limit, tail=tail)
+        return read_trace(files, window, console.redactor, after=after, limit=limit, tail=tail)
     except UnknownCursor as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -1007,8 +1014,7 @@ async def api_run_trace_entry(request: Request, delivery_id: str, entry_id: str)
         window = _run_window(record)
         if window is None:
             return None
-        files = _run_sources(db, console, record).files(console.settings.workspace_root)
-        return read_entry(files, window, entry_id)
+        return read_entry(_run_sources(db, console, record).files(console), window, entry_id, console.redactor)
 
     entry = await asyncio.to_thread(collect)
     if entry is None:
@@ -1024,12 +1030,12 @@ async def api_run_trace_entry(request: Request, delivery_id: str, entry_id: str)
 @router.post("/runs/{delivery_id}/retry")
 async def api_run_retry(request: Request, delivery_id: str) -> dict[str, Any]:
     bag = _bag(request)
-    db: Database = bag["db"]
-    event = await asyncio.to_thread(db.run_state, delivery_id)
-    if event is None:
-        raise HTTPException(404, f"unknown delivery {delivery_id}")
-    if not await asyncio.to_thread(db.requeue_event, delivery_id, from_states=INACTIVE_EVENT_STATES):
-        raise HTTPException(409, f"delivery {delivery_id} is {event[0]}; only inactive runs can be retried")
+    try:
+        await asyncio.to_thread(retry_event, delivery_id, settings=bag["settings"], db=bag["db"])
+    except UnknownDelivery as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except RetryRefused as exc:
+        raise HTTPException(409, str(exc)) from exc
     bag["pool"].wake()
     log.info("console retry", extra={"delivery": delivery_id})
     return {"delivery_id": delivery_id, "state": "queued"}
@@ -1382,8 +1388,9 @@ async def api_logs(
             parse_cursor(cursor)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+    console: Console = _bag(request)["console"]
     entries, next_cursor = await asyncio.to_thread(
-        read_page, cfg.log_dir, filt, cursor=cursor, limit=_clamp(limit, 1, 1000)
+        read_page, cfg.log_dir, filt, console.redactor, cursor=cursor, limit=_clamp(limit, 1, 1000)
     )
     return {"entries": entries, "next_cursor": next_cursor}
 
@@ -1408,7 +1415,8 @@ async def api_logs_stream(
             parse_cursor(resume)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-    tail = await asyncio.to_thread(LogTail, cfg.log_dir, filt, cursor=resume)
+    console: Console = _bag(request)["console"]
+    tail = await asyncio.to_thread(LogTail, cfg.log_dir, filt, console.redactor, cursor=resume)
 
     def poll_sync() -> _Poll:
         entries, more = tail.poll(LOG_STREAM_BATCH_BYTES)

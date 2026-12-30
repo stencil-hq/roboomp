@@ -426,7 +426,7 @@ Copy the example into `./config/` (or its `[profiles.*]` block into your `robomp
 | `robomp cache follow owner/repo` | Keep a compile cache filled from the default branch (`[workspace.follow]`) |
 | `robomp serve` | Run the webhook server and worker pool |
 | `robomp triage owner/repo#N` | Enqueue a manual triage |
-| `robomp replay <delivery_id>` | Re-run a recorded webhook delivery |
+| `robomp replay <delivery_id>` | Re-run a recorded webhook delivery, if roboomp would still act on it |
 | `robomp status` | Queue / issue summary |
 | `robomp cleanup owner/repo#N` | Drop a workspace |
 
@@ -457,7 +457,7 @@ JSON API under `/api` (snake_case keys, timestamps as stored ISO-8601 UTC, error
 | `GET /api/runs/{delivery}/trace` | The run's omp session entries (`cursor` = last seen entry id, `tail=N` for the newest N); long text is truncated |
 | `GET /api/runs/{delivery}/trace/stream` | Server-sent events: `entry` (replay, then live), `state`, `end` |
 | `GET /api/runs/{delivery}/trace/{entry}` | One trace entry, untruncated |
-| `POST /api/runs/{delivery}/retry` · `/cancel` · `/promote` | Requeue an inactive run · skip a queued run or stop a running one · move a queued run to the front of its lane |
+| `POST /api/runs/{delivery}/retry` · `/cancel` · `/promote` | Requeue a finished or cancelled run (`409` with the reason when roboomp skipped the event, or would under today's config) · skip a queued run or stop a running one · move a queued run to the front of its lane |
 | `POST /api/triage` | Queue an issue (`{"issue": "owner/repo#N"}` or its URL) as if just opened |
 | `GET /api/queue` | Per lane: running runs and the queue in claim order |
 | `GET /api/repos`, `GET /api/repos/{owner}/{name}` | Repository summaries; one repo's summary and resolved profile |
@@ -475,7 +475,7 @@ Queued runs are claimed by priority (raised by promote), then age, within each l
 - Webhooks are HMAC-verified; bot-authored events are ignored.
 - In proxy mode the PAT never enters the agent container.
 - Agents run in per-task UID slots and per-issue checkouts; only audited host tools touch the forge.
-- Credentials are redacted from logs, audit rows and errors.
+- The console shows run traces, tool calls, errors and logs with every secret roboomp holds replaced by `<redacted:SETTING>`, and forge tokens it does not hold by `<redacted:forge token>`. Provider keys that agents hold themselves, such as `ANTHROPIC_API_KEY`, are not covered.
 - Per-author rate limits (`[rate_limit]`); maintainers (`[bot] maintainers`) may authorize implementations.
 - Once the bot has a PR open, only maintainers, reviewer bots and the issue's author can send it back to work on it, the author `pr_requests` times. A maintainer's word wins.
 

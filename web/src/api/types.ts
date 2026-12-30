@@ -30,6 +30,8 @@ export interface RunSummary {
   event_type: string;
   action: string | null;
   state: RunState;
+  /** It ran, or an operator cancelled it while queued. False for events the bot chose to skip. */
+  retryable: boolean;
   attempts: number;
   model: string | null;
   lane: string | null;

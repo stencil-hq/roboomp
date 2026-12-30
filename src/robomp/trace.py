@@ -14,7 +14,8 @@ merged order.
 
 Session lines can be hundreds of KB, so text is cut to `TEXT_LIMIT`
 characters and tool-argument strings to `ARG_LIMIT` unless the full entry is
-requested. Files are indexed incrementally (line offsets plus each line's
+requested. omp writes these files, so secrets in them are redacted here, before
+that cut. Files are indexed incrementally (line offsets plus each line's
 timestamp, found without parsing the JSON) so a tailing reader only reads
 what was appended.
 """
@@ -33,6 +34,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from robomp.redaction import Redactor
 
 TEXT_LIMIT = 4096
 ARG_LIMIT = 2048
@@ -326,27 +329,32 @@ def _capped_note(file: SessionFile, index: _FileIndex, window: TraceWindow) -> d
 # ---------------------------------------------------------------------------
 
 
-def _text_fields(text: str, *, full: bool) -> dict[str, Any]:
-    if full or len(text) <= TEXT_LIMIT:
-        return {"text": text}
-    return {"text": text[:TEXT_LIMIT], "truncated": True, "full_length": len(text)}
+def _shortened(entry: dict[str, Any]) -> dict[str, Any]:
+    """`entry` with its text cut to `TEXT_LIMIT` and its tool arguments to `ARG_LIMIT`, marked when cut."""
+    text = entry.get("text")
+    if text is not None and len(text) > TEXT_LIMIT:
+        return {**entry, "text": text[:TEXT_LIMIT], "truncated": True, "full_length": len(text)}
+    tool = entry.get("tool")
+    if tool is not None:
+        args, cut = _clip_args(tool["args"])
+        if cut:
+            return {**entry, "tool": {**tool, "args": args}, "truncated": True}
+    return entry
 
 
-def _clip_args(value: Any, *, full: bool) -> tuple[Any, bool]:
+def _clip_args(value: Any) -> tuple[Any, bool]:
     """`value` with every string leaf cut to `ARG_LIMIT` characters; also whether anything was cut."""
-    if full:
-        return value, False
     if isinstance(value, str):
         return (value[:ARG_LIMIT], True) if len(value) > ARG_LIMIT else (value, False)
     if isinstance(value, dict):
         out: dict[str, Any] = {}
         cut = False
         for key, item in value.items():
-            out[key], item_cut = _clip_args(item, full=False)
+            out[key], item_cut = _clip_args(item)
             cut = cut or item_cut
         return out, cut
     if isinstance(value, list):
-        items = [_clip_args(item, full=False) for item in value]
+        items = [_clip_args(item) for item in value]
         return [item for item, _ in items], any(item_cut for _, item_cut in items)
     return value, False
 
@@ -392,7 +400,7 @@ def _tool_args(raw: Any) -> Any:
     return raw
 
 
-def normalize_record(record: dict[str, Any], *, full: bool = False) -> list[dict[str, Any]]:
+def normalize_record(record: dict[str, Any]) -> list[dict[str, Any]]:
     """The trace entries (without `id`) one session record yields, in order."""
     ts = record.get("timestamp")
     if not isinstance(ts, str):
@@ -408,28 +416,27 @@ def normalize_record(record: dict[str, Any], *, full: bool = False) -> list[dict
     elif kind == "thinking_level_change" and record.get("thinkingLevel"):
         add("note", text=f"thinking level: {record['thinkingLevel']}")
     elif kind == "compaction":
-        add("note", **_text_fields(f"context compacted\n\n{record.get('summary') or ''}".rstrip(), full=full))
+        add("note", text=f"context compacted\n\n{record.get('summary') or ''}".rstrip())
     elif kind == "custom_message" and record.get("display"):
-        add("note", **_text_fields(_content_text(record.get("content")), full=full))
+        add("note", text=_content_text(record.get("content")))
     elif kind == "message" and isinstance(record.get("message"), dict):
-        _normalize_message(record["message"], add, full=full)
+        _normalize_message(record["message"], add)
     return out
 
 
-def _normalize_message(message: dict[str, Any], add: Any, *, full: bool) -> None:
+def _normalize_message(message: dict[str, Any], add: Any) -> None:
     role = message.get("role")
     if role == "user":
-        add("prompt", **_text_fields(_content_text(message.get("content")), full=full))
+        add("prompt", text=_content_text(message.get("content")))
     elif role in ("developer", "custom"):
         if role == "developer" or message.get("display"):
-            add("note", **_text_fields(_content_text(message.get("content")), full=full))
+            add("note", text=_content_text(message.get("content")))
     elif role == "bashExecution":
-        text = f"$ {message.get('command') or ''}\n{message.get('output') or ''}".rstrip()
-        add("note", **_text_fields(text, full=full))
+        add("note", text=f"$ {message.get('command') or ''}\n{message.get('output') or ''}".rstrip())
     elif role == "toolResult":
         add(
             "tool_result",
-            **_text_fields(_content_text(message.get("content")), full=full),
+            text=_content_text(message.get("content")),
             result={"call_id": str(message.get("toolCallId") or ""), "is_error": bool(message.get("isError"))},
         )
     elif role == "assistant":
@@ -439,20 +446,19 @@ def _normalize_message(message: dict[str, Any], add: Any, *, full: bool) -> None
                 continue
             part_type = part.get("type")
             if part_type == "thinking" and isinstance(part.get("thinking"), str) and part["thinking"]:
-                entries.append(("thinking", _text_fields(part["thinking"], full=full)))
+                entries.append(("thinking", {"text": part["thinking"]}))
             elif part_type == "text" and isinstance(part.get("text"), str) and part["text"]:
-                entries.append(("assistant", _text_fields(part["text"], full=full)))
+                entries.append(("assistant", {"text": part["text"]}))
             elif part_type == "toolCall":
-                args, cut = _clip_args(_tool_args(part.get("arguments")), full=full)
-                fields: dict[str, Any] = {
-                    "tool": {"name": str(part.get("name") or ""), "call_id": str(part.get("id") or ""), "args": args}
+                tool = {
+                    "name": str(part.get("name") or ""),
+                    "call_id": str(part.get("id") or ""),
+                    "args": _tool_args(part.get("arguments")),
                 }
-                if cut:
-                    fields["truncated"] = True
-                entries.append(("tool_call", fields))
+                entries.append(("tool_call", {"tool": tool}))
         error = message.get("errorMessage")
         if message.get("stopReason") in ("error", "aborted") and isinstance(error, str) and error:
-            entries.append(("error", _text_fields(error, full=full)))
+            entries.append(("error", {"text": error}))
         if not entries:
             return
         usage = _usage(message)
@@ -467,14 +473,16 @@ def _normalize_message(message: dict[str, Any], add: Any, *, full: bool) -> None
             add(entry_kind, **fields)
 
 
-def _line_entries(stem: str, line: int, raw: bytes, *, full: bool) -> list[dict[str, Any]]:
+def _line_entries(stem: str, line: int, raw: bytes, redactor: Redactor, *, full: bool) -> list[dict[str, Any]]:
     try:
         record = json.loads(raw)
     except ValueError:
         return []
     if not isinstance(record, dict):
         return []
-    entries = normalize_record(record, full=full)
+    entries = [redactor.value(entry) for entry in normalize_record(record)]
+    if not full:
+        entries = [_shortened(entry) for entry in entries]
     return [{"id": TracePosition(stem, line, part).id, **entry} for part, entry in enumerate(entries)]
 
 
@@ -533,16 +541,24 @@ def _cursor_key(
 
 
 def _entries_at(
-    reader: _LineReader, file: SessionFile, index: _FileIndex, line: int, window: TraceWindow, *, full: bool
+    reader: _LineReader,
+    file: SessionFile,
+    index: _FileIndex,
+    line: int,
+    window: TraceWindow,
+    redactor: Redactor,
+    *,
+    full: bool,
 ) -> list[dict[str, Any]]:
     if line == 0:
         return [_capped_note(file, index, window)] if index.capped else []
-    return _line_entries(file.stem, line, reader.line(file, index, line), full=full)
+    return _line_entries(file.stem, line, reader.line(file, index, line), redactor, full=full)
 
 
 def read_trace(
     files: Sequence[SessionFile],
     window: TraceWindow,
+    redactor: Redactor,
     *,
     after: TracePosition | None = None,
     limit: int = 200,
@@ -571,7 +587,7 @@ def read_trace(
                 if tail:
                     break
                 continue
-            entries = _entries_at(reader, file, index, line, window, full=False)
+            entries = _entries_at(reader, file, index, line, window, redactor, full=False)
             if floor is not None and (stamp, stem, line) == floor[:3]:
                 entries = entries[floor[3] + 1 :]
             if tail:
@@ -585,7 +601,9 @@ def read_trace(
     return collected[-limit:] if tail else collected[:limit]
 
 
-def read_entry(files: Sequence[SessionFile], window: TraceWindow, entry_id: str) -> dict[str, Any] | None:
+def read_entry(
+    files: Sequence[SessionFile], window: TraceWindow, entry_id: str, redactor: Redactor
+) -> dict[str, Any] | None:
     """One entry of the run (its timestamp inside `window`) by id, nothing truncated; None when absent."""
     position = parse_entry_id(entry_id)
     if position is None:
@@ -602,7 +620,7 @@ def read_entry(files: Sequence[SessionFile], window: TraceWindow, entry_id: str)
             stamp = index.stamps[position.line - 1]
             if stamp is None or not window.contains(stamp):
                 return None
-        entries = _entries_at(reader, file, index, position.line, window, full=True)
+        entries = _entries_at(reader, file, index, position.line, window, redactor, full=True)
     except OSError:
         return None
     finally:

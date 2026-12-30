@@ -8,7 +8,7 @@ import re
 import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from typing import Any, Protocol
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
@@ -16,14 +16,13 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 
-from robomp import __version__, console, github_events, issue_index, steering
+from robomp import __version__, console, github_events, issue_index, routing, steering
 from robomp.artifact_cache import ArtifactCache
 from robomp.autoclose import AutocloseScheduler
 from robomp.backlog import recover_missed, resend_failed
 from robomp.config import Settings, get_settings
 from robomp.dashboard import render_index, static_dir
 from robomp.db import (
-    INACTIVE_EVENT_STATES,
     Database,
     ReleaseRow,
     get_database,
@@ -37,6 +36,7 @@ from robomp.issue_index import IssueIndexSync
 from robomp.proxy_client import GitHubProxyClient, ProxyGitTransport
 from robomp.push_intake import MAX_BODY_BYTES, ProfileDigest, queue_digest
 from robomp.queue import WorkerPool
+from robomp.redaction import Redactor
 from robomp.retro import RetroScheduler, RetroService
 from robomp.sandbox import GitTransport, LocalGitTransport, SandboxManager
 from robomp.tasks import pickup_reaction_target
@@ -158,6 +158,8 @@ def _build_worker_pool(
 
 def _build_state(settings: Settings, pool_factory: _PoolFactory) -> dict[str, Any]:
     db = get_database(settings.sqlite_path)
+    redactor = Redactor(settings.secret_values())
+    db.use_redactor(redactor)
     github, git_transport = _build_github_and_transport(settings)
     cache_specs = settings.all_artifact_cache_specs()
     artifact_cache: ArtifactCache | None = ArtifactCache(settings.artifact_cache_root) if cache_specs else None
@@ -209,7 +211,7 @@ def _build_state(settings: Settings, pool_factory: _PoolFactory) -> dict[str, An
         "sandbox": sandbox,
         "artifact_cache": artifact_cache,
         "pool": pool,
-        "console": console.Console(settings),
+        "console": console.Console(settings, redactor),
         "autoclose": autoclose,
         "issue_index_sync": index_sync,
         "retro": retro,
@@ -326,11 +328,7 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
                 except Exception:
                     log.exception("issue index webhook ingest failed", extra={"repo": repo_full})
 
-        def _resolve(repo_full: str, pr_number: int) -> str | None:
-            row = db.find_issue_by_pr(repo_full, pr_number)
-            return row.key if row else None
-
-        decision = github_events.route_with_policy(x_github_event, payload, cfg, resolve_issue_from_pr=_resolve)
+        decision, followup = routing.route_event(x_github_event, payload, settings=cfg, db=db)
 
         # Auto-close cancellation hooks. A pending question-issue closure is
         # cancelled synchronously the moment any human signal arrives:
@@ -369,11 +367,6 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
                 "pragmas": [list(item) for item in decision.directive_pragmas],
                 "authorizes_impl": decision.directive_authorizes_impl,
             }
-
-        followup = steering.follow_up(decision, payload, db, cfg)
-        if followup is not None and followup.refused:
-            reason = f"@{decision.submitter} is neither a maintainer nor the author of the issue behind this PR"
-            decision = replace(decision, decision="skip", reason=reason)
 
         if not decision.should_queue:
             log.info("skip", extra={"event": x_github_event, "reason": decision.reason})
@@ -476,12 +469,12 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
     @app.post("/replay", dependencies=[Depends(console.require_console)])
     async def replay(request: Request, delivery_id: str = "") -> JSONResponse:
         bag = request.app.state.bag
-        db: Database = bag["db"]
-        row = db.get_event(delivery_id)
-        if row is None:
-            raise HTTPException(404, "unknown delivery")
-        if not db.requeue_event(delivery_id, from_states=INACTIVE_EVENT_STATES):
-            raise HTTPException(409, f"delivery {delivery_id} is {row.state}; only inactive events can be replayed")
+        try:
+            routing.retry_event(delivery_id, settings=bag["settings"], db=bag["db"])
+        except routing.UnknownDelivery as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except routing.RetryRefused as exc:
+            raise HTTPException(409, str(exc)) from exc
         bag["pool"].wake()
         return JSONResponse({"delivery": delivery_id, "state": "queued"})
 

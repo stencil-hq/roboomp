@@ -7,13 +7,16 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
 from robomp.config import Settings
 from robomp.db import close_database
 from robomp.log_reader import LOG_NAME, LogFilter, LogTail
-from tests.console_support import AUTH, make_app
+from robomp.redaction import Redactor
+from tests.console_support import AUTH, make_app, open_or_locked
 
 
 def _line(msg: str, level: str = "INFO", logger: str = "robomp.queue", **fields: Any) -> str:
@@ -82,12 +85,47 @@ def test_logs_filters(settings: Settings) -> None:
     assert bad_level.status_code == 400
 
 
+@pytest.mark.parametrize("is_open", [False, True], ids=["token", "open"])
+def test_logs_hide_secrets_and_cannot_be_searched_for_them(settings: Settings, is_open: bool) -> None:
+    secret = "hook-secret-0123"
+    settings.github_webhook_secret = SecretStr(secret)
+    settings.log_dir.mkdir(parents=True, exist_ok=True)
+    log = settings.log_dir / LOG_NAME
+    log.write_text(
+        _line("start")
+        + _line(f"sent {secret}", repo="octo/widget", nested={"values": [secret]})
+        + f"not json {secret}\n",
+        encoding="utf-8",
+    )
+    app, headers = open_or_locked(settings, is_open=is_open)
+    with TestClient(app, headers=headers) as client:
+        page = client.get("/api/logs")
+        found = client.get("/api/logs?q=sent").json()
+        guessed = client.get("/api/logs?q=hook-secret-0").json()
+    close_database()
+
+    marker = "<redacted:GITHUB_WEBHOOK_SECRET>"
+    assert secret not in page.text
+    assert _msgs(page.json()) == ["start", f"sent {marker}", f"not json {marker}"]
+    assert page.json()["entries"][1]["fields"] == {"repo": "octo/widget", "nested": {"values": [marker]}}
+    assert _msgs(found) == [f"sent {marker}"]
+    assert guessed["entries"] == []
+
+    tail = LogTail(
+        settings.log_dir,
+        LogFilter(),
+        Redactor(settings.secret_values()),
+        cursor=f"{log.stat().st_ino}:0",
+    )
+    assert [entry["msg"] for entry in tail.poll()[0]] == [f"sent {marker}", f"not json {marker}"]
+
+
 def test_log_tail_follows_appends_rotation_and_truncation(tmp_path: Path) -> None:
     log_dir = tmp_path / "logs"
     log_dir.mkdir()
     live = log_dir / LOG_NAME
     live.write_text(_line("before the tail"), encoding="utf-8")
-    tail = LogTail(log_dir, LogFilter())
+    tail = LogTail(log_dir, LogFilter(), Redactor())
     assert tail.poll() == ([], False)
 
     split = _line("split line")
@@ -111,7 +149,7 @@ def test_log_tail_resumes_strictly_after_a_cursor(tmp_path: Path) -> None:
     log_dir.mkdir()
     (log_dir / LOG_NAME).write_text(_line("one") + _line("two") + _line("three"), encoding="utf-8")
     inode = (log_dir / LOG_NAME).stat().st_ino
-    tail = LogTail(log_dir, LogFilter(), cursor=f"{inode}:0")
+    tail = LogTail(log_dir, LogFilter(), Redactor(), cursor=f"{inode}:0")
     assert [entry["msg"] for entry in tail.poll()[0]] == ["two", "three"]
 
 
@@ -170,7 +208,7 @@ def test_log_tail_drains_every_rotated_file_in_order(tmp_path: Path) -> None:
     log_dir.mkdir()
     live = log_dir / LOG_NAME
     live.write_text(_line("seen"), encoding="utf-8")
-    tail = LogTail(log_dir, LogFilter())
+    tail = LogTail(log_dir, LogFilter(), Redactor())
     with live.open("a", encoding="utf-8") as fh:
         fh.write("".join(_line(f"first-{n}") for n in range(5)))
     live.rename(log_dir / f"{LOG_NAME}.1")
@@ -197,5 +235,5 @@ def test_log_cursors_cannot_address_other_files(settings: Settings) -> None:
         page = client.get(f"/api/logs?cursor={foreign}").json()
     close_database()
     assert page == {"entries": [], "next_cursor": None}
-    tail = LogTail(settings.log_dir, LogFilter(), cursor=f"{other.stat().st_ino}:0")
+    tail = LogTail(settings.log_dir, LogFilter(), Redactor(), cursor=f"{other.stat().st_ino}:0")
     assert tail.poll()[0] == []

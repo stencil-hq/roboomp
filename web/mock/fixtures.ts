@@ -106,13 +106,14 @@ const ERRORS = [
   "GateFailed: `bun test` exited 1 (canvas/paste.test.ts: 2 failed)",
 ];
 
+export const CANCELLED = "cancelled by operator";
 const SKIP_REASONS = [
   "bot-authored event",
   "repo not in allowlist",
   "event action not routed (labeled)",
   "duplicate delivery",
   "issue_comment without mention",
-  "cancelled by operator",
+  CANCELLED,
 ];
 
 interface KindSpec {
@@ -136,10 +137,15 @@ const KINDS: KindSpec[] = [
   { kind: "other", event_type: "push", action: null, pr: false },
 ];
 
-export interface MockRun extends RunSummary {
+export interface MockRun extends Omit<RunSummary, "retryable"> {
   last_error: string | null;
   payload: Record<string, unknown>;
   skip_reason: string | null;
+}
+
+/** Like the server: runs that were skipped rather than cancelled cannot be retried. */
+export function retryable(run: MockRun): boolean {
+  return run.state === "skipped" ? run.skip_reason === CANCELLED : run.state === "done" || run.state === "failed";
 }
 
 let issueSeq = { [OMP]: 1180, [TERN]: 402 } as Record<string, number>;
@@ -262,7 +268,7 @@ export function buildItems(repo: string, runs: MockRun[]): RepoItem[] {
             branch: r() < 0.4 ? `farm/${Math.floor(r() * 0xffffffff).toString(16).padStart(8, "0")}/fix-${number}` : null,
           }
         : null,
-      latest_run: latest,
+      latest_run: latest && { ...latest, retryable: retryable(latest) },
     });
   }
   return out;
@@ -357,7 +363,7 @@ export const NOTES: Record<string, RepoNote[]> = {
 
 // ─── Trace script ───
 
-const TOOL_STEPS: { name: string; args: (run: RunSummary) => unknown; result: string; error?: boolean }[] = [
+const TOOL_STEPS: { name: string; args: (run: MockRun) => unknown; result: string; error?: boolean }[] = [
   { name: "read", args: () => ({ path: "packages/coding-agent/src/session/compaction.ts", limit: 200 }), result: "export async function compactSession(session: Session, opts: CompactOptions) {\n  const keep = selectKeptMessages(session.messages, opts.budget);\n  …" },
   { name: "grep", args: () => ({ pattern: "toolResult", path: "packages/coding-agent/src" }), result: "src/session/compaction.ts:88:    if (m.role === 'toolResult') continue;\nsrc/session/serialize.ts:41:  toolResult: ToolResultMessage" },
   { name: "bash", args: () => ({ command: "bun test packages/coding-agent/test/compaction.test.ts" }), result: "✗ keeps tool results paired with their calls\n  expected 4 messages, received 3\n\n 11 pass\n 1 fail", error: true },

@@ -155,7 +155,7 @@ async def test_stop_preserves_immediate_resume_after_crash_budget_is_exhausted(
     )
     assert db.claim_next_event() is not None
     assert db.reset_stuck_running(max_retries=0, retry_delay_seconds=settings.retry_delay_seconds) == 1
-    assert db.requeue_event("d-shutdown", from_states=("failed",))
+    assert db.requeue_event("d-shutdown")
     row = db.claim_next_event()
     assert row is not None
 

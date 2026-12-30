@@ -26,6 +26,7 @@ from robomp.config import Settings, load_settings
 from robomp.gateway_relay import RUN_TOKEN_PATTERN
 from robomp.git_ops import DirtyState
 from robomp.github_client import PullRequestInfo
+from robomp.redaction import Redactor
 from robomp.repo_config import ArtifactCacheSpec, PrivateCacheSpec, RepoProfile, TriageConfig, WorkspaceConfig
 from robomp.sandbox import _resolve_cache_gid
 
@@ -1239,6 +1240,7 @@ async def test_run_rpc_review_pr_stops_after_eval_bridged_submit(
 class _LedgerDb:
     def __init__(self) -> None:
         self.rows: list[dict[str, Any]] = []
+        self.redactor = Redactor({"ROBOMP_REPLAY_TOKEN": "replay-token-0123456789"})
 
     def log_tool_call(self, **row: Any) -> int:
         self.rows.append(row)
@@ -1271,6 +1273,23 @@ def _run_review_with_ledger(
 
 
 _REJECTION = {"content": [{"type": "text", "text": "Validation failed for tool submit_pr_review: event"}]}
+
+
+@pytest.mark.asyncio
+async def test_long_rejected_arguments_are_redacted_before_they_are_cut(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The cut falls into the middle of the token.
+    body = "x" * (worker._AUDIT_ARGS_MAX_CHARS - 20) + "replay-token-0123456789" + "y" * 100
+
+    def _on_prompt(client: _FakeRpcClient, _bindings: SimpleNamespace) -> None:
+        client.emit_tool_start("submit_pr_review", args={"body": body})
+        client.emit_tool_end("submit_pr_review", result=_REJECTION, is_error=True)
+
+    ledger, _ = _run_review_with_ledger(tmp_path, settings, monkeypatch, _on_prompt)
+    cut = ledger.rows[0]["args"]["truncated"]
+    assert len(cut) == worker._AUDIT_ARGS_MAX_CHARS
+    assert "replay" not in cut
 
 
 @pytest.mark.asyncio

@@ -737,7 +737,8 @@ def _run_rpc_blocking(
             bindings.db.log_tool_call(
                 issue_key=bindings.issue_key,
                 tool=tool_name,
-                args=_audit_args(args),
+                # Before the cut, which could leave half a secret nobody recognizes.
+                args=_audit_args(bindings.db.redactor.value(args)),
                 error=_tool_result_text(event.result) or "rejected before execute",
             )
         # `tool_name` is transport-normalized by omp_rpc for top-level calls and

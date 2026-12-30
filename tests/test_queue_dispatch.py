@@ -294,6 +294,35 @@ async def test_dispatch_routes_completed_workflow_to_release_handler(
     assert seen == [("completed", 2)]
 
 
+@pytest.mark.asyncio
+async def test_events_of_a_repo_taken_off_the_allowlist_do_not_run(
+    settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ran: list[str] = []
+
+    async def triage_issue(*, delivery_id: str, **_kwargs: object) -> None:
+        ran.append(delivery_id)
+
+    monkeypatch.setattr(tasks, "triage_issue", triage_issue)
+    pool = _make_pool(settings, db)
+    for delivery, allowed in (("served", "octo/widget"), ("dropped", "octo/other")):
+        settings.repo_allowlist_raw = allowed
+        await pool._dispatch(  # noqa: SLF001
+            EventRow(
+                delivery_id=delivery,
+                event_type="issues",
+                repo="octo/widget",
+                issue_key="octo/widget#1",
+                payload={"action": "opened"},
+                received_at="2026-01-01T00:00:00Z",
+                state="running",
+                attempts=1,
+                last_error=None,
+            )
+        )
+    assert ran == ["served"]
+
+
 def _lanes_setup(settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch) -> WorkerPool:
     from robomp.repo_config import Lane
 
@@ -433,6 +462,7 @@ async def test_triage_runs_beside_a_full_lane_and_moves_to_it_for_a_pr(
     settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     settings.light_concurrency = 1
+    settings.repo_allowlist_raw = "stencil-hq/tern"
     pool = _lanes_setup(settings, db, monkeypatch)
     pool._slot_pool = SlotPool([2001])
     pool._light_slots = SlotPool([2002])
@@ -470,6 +500,7 @@ async def test_triage_runs_beside_a_full_lane_and_moves_to_it_for_a_pr(
 
 @pytest.mark.asyncio
 async def test_cancelled_triage_is_not_moved(settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings.repo_allowlist_raw = "stencil-hq/tern"
     pool = _make_pool(settings, db)
     delivery = _open_issue(db, 1)
     row = await pool._claim_next_unique()

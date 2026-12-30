@@ -51,6 +51,12 @@ def make_app(settings: Settings, *, auth: bool = True) -> FastAPI:
     return create_app(settings, pool_factory=PausedPoolFactory())
 
 
+def open_or_locked(settings: Settings, *, is_open: bool) -> tuple[FastAPI, dict[str, str]]:
+    """The app and the headers a script sends: with the console open to everyone, or locked by the token."""
+    settings.agent_firewall = is_open
+    return make_app(settings, auth=not is_open), {"X-Robomp-Console": "1"} if is_open else AUTH
+
+
 def pool_of(app: FastAPI) -> PausedPool:
     return app.state.bag["pool"]
 

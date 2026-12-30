@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from robomp.github_client import IssueIndexEntry
+from robomp.redaction import Redactor
 
 EventState = Literal["queued", "running", "done", "failed", "skipped"]
 INACTIVE_EVENT_STATES: tuple[EventState, ...] = ("done", "failed", "skipped")
@@ -94,7 +95,9 @@ CREATE TABLE IF NOT EXISTS events (
   finished_at   TEXT,
   model         TEXT,
   crash_count   INTEGER NOT NULL DEFAULT 0,
-  resume_on_start INTEGER NOT NULL DEFAULT 0
+  resume_on_start INTEGER NOT NULL DEFAULT 0,
+  -- Skipped by an operator while queued, unlike events routing never queued.
+  cancelled     INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS events_state_received
@@ -371,6 +374,8 @@ class EventRow:
     state: EventState
     attempts: int
     last_error: str | None
+    cancelled: bool = False
+    """An operator dropped it from the queue; other `skipped` events never got into it."""
 
 
 @dataclass(slots=True, frozen=True)
@@ -389,6 +394,7 @@ class RunRecord:
     started_at: str | None
     finished_at: str | None
     model: str | None
+    cancelled: bool
     priority: int
     pool: EventPool
     error_head: str | None
@@ -464,7 +470,7 @@ _RUN_META_PATHS = (
 )
 _RUN_SELECT = f"""
     SELECT e.rowid AS rid, e.delivery_id, e.event_type, e.repo, e.issue_key, e.received_at, e.state,
-           e.attempts, e.started_at, e.finished_at, e.model, e.priority, e.pool,
+           e.attempts, e.started_at, e.finished_at, e.model, e.cancelled, e.priority, e.pool,
            substr(e.last_error, 1, {_ERROR_HEAD_CHARS}) AS error_head,
            json_extract(e.payload_json, {", ".join(f"'{path}'" for path in _RUN_META_PATHS)}) AS meta,
            json_type(e.payload_json, '$.issue.pull_request') IS NOT NULL AS on_pr,
@@ -506,6 +512,7 @@ def _run_record(row: sqlite3.Row) -> RunRecord:
         started_at=row["started_at"],
         finished_at=row["finished_at"],
         model=row["model"],
+        cancelled=bool(row["cancelled"]),
         priority=int(row["priority"]),
         pool=row["pool"],
         error_head=row["error_head"],
@@ -710,6 +717,12 @@ class IntakeConfigRow:
     updated_at: str
 
 
+def _intake_secrets(config: IntakeConfigRow) -> dict[str, str]:
+    """The intake URL and token an operator entered in the console, named for a redaction marker."""
+    secrets = {"intake URL": config.base_url, "intake token": config.token}
+    return {name: value for name, value in secrets.items() if value}
+
+
 def _intake_config_from_row(row: sqlite3.Row) -> IntakeConfigRow:
     try:
         parsed_kinds = json.loads(row["kinds_json"] or "[]")
@@ -769,6 +782,7 @@ class Database:
 
     def __init__(self, path: Path) -> None:
         self.path = path
+        self.redactor = Redactor()
         path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
@@ -778,6 +792,15 @@ class Database:
         with self._txn():
             self._migrate()
         self._restrict_file_permissions()
+
+    def use_redactor(self, redactor: Redactor) -> None:
+        """Redact stored errors and tool calls with `redactor`, and teach it the intake secrets kept here."""
+        for config in self.list_intake_configs():
+            redactor.add(_intake_secrets(config))
+        self.redactor = redactor
+
+    def _redacted(self, error: str | None) -> str | None:
+        return None if error is None else self.redactor.text(error)
 
     def _restrict_file_permissions(self) -> None:
         """Keep the sqlite database private to the orchestrator UID (never readable by agent slots)."""
@@ -814,6 +837,12 @@ class Database:
             # Older versions could leave either kind of interruption running.
             # Give those deliveries one immediate resume to preserve upgrades.
             self._conn.execute("UPDATE events SET resume_on_start=1 WHERE state='running'")
+        if "cancelled" not in event_cols:
+            self._conn.execute("ALTER TABLE events ADD COLUMN cancelled INTEGER NOT NULL DEFAULT 0")
+            # Until now only the reason told them apart.
+            self._conn.execute(
+                "UPDATE events SET cancelled=1 WHERE state='skipped' AND last_error='cancelled by operator'"
+            )
         if "priority" not in event_cols:
             self._conn.execute("ALTER TABLE events ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
         if "pool" not in event_cols:
@@ -917,7 +946,7 @@ class Database:
                     json.dumps(payload, separators=(",", ":")),
                     now,
                     state,
-                    last_error,
+                    self._redacted(last_error),
                     event_pool(event_type, payload),
                 ),
             )
@@ -1007,7 +1036,7 @@ class Database:
         with self._lock:
             self._conn.execute(
                 "UPDATE events SET state=?, last_error=?, finished_at=? WHERE delivery_id=?",
-                (state, error, _utcnow(), delivery_id),
+                (state, self._redacted(error), _utcnow(), delivery_id),
             )
 
     def set_event_model(self, delivery_id: str, model: str) -> None:
@@ -1172,7 +1201,7 @@ class Database:
             row = self._conn.execute(
                 """
                 SELECT delivery_id, event_type, repo, issue_key, payload_json, received_at,
-                       state, attempts, last_error
+                       state, attempts, last_error, cancelled
                 FROM events WHERE delivery_id = ?
                 """,
                 (delivery_id,),
@@ -1189,6 +1218,7 @@ class Database:
             state=row["state"],
             attempts=int(row["attempts"]),
             last_error=row["last_error"],
+            cancelled=bool(row["cancelled"]),
         )
 
     def has_authorized_impl_event(self, issue_key: str) -> bool:
@@ -1211,37 +1241,19 @@ class Database:
                 return True
         return False
 
-    def requeue_event(
-        self,
-        delivery_id: str,
-        *,
-        from_states: tuple[EventState, ...] | None = None,
-    ) -> bool:
-        """Move an event back to queued without clobbering last_error.
+    def requeue_event(self, delivery_id: str) -> bool:
+        """Queue an event that ran, or that an operator cancelled, again; False for any other.
 
-        The previous attempt's `started_at` / `finished_at` are cleared: a
-        queued event has no attempt window until it is claimed again.
-
-        Returns True only when a row was actually transitioned. `from_states`
-        restricts which current states may be requeued; callers use this to
-        keep public retries from mutating queued/running rows.
+        Keeps `last_error`. The previous attempt's `started_at` / `finished_at`
+        are cleared: a queued event has no attempt window until it is claimed
+        again. Whether it may still run is `routing.retry_event`'s decision.
         """
         with self._lock:
-            if from_states is None:
-                cur = self._conn.execute(
-                    "UPDATE events SET state='queued', available_at=NULL, started_at=NULL, finished_at=NULL "
-                    "WHERE delivery_id=?",
-                    (delivery_id,),
-                )
-            elif not from_states:
-                return False
-            else:
-                placeholders = ",".join("?" for _ in from_states)
-                cur = self._conn.execute(
-                    "UPDATE events SET state='queued', available_at=NULL, started_at=NULL, finished_at=NULL "
-                    f"WHERE delivery_id=? AND state IN ({placeholders})",
-                    (delivery_id, *from_states),
-                )
+            cur = self._conn.execute(
+                "UPDATE events SET state='queued', cancelled=0, available_at=NULL, started_at=NULL, finished_at=NULL "
+                "WHERE delivery_id=? AND (state IN ('done','failed') OR (state='skipped' AND cancelled=1))",
+                (delivery_id,),
+            )
             return cur.rowcount > 0
 
     def schedule_retry(self, delivery_id: str, *, delay_seconds: float, error: str | None = None) -> bool:
@@ -1258,7 +1270,7 @@ class Database:
             cur = self._conn.execute(
                 "UPDATE events SET state='queued', last_error=?, available_at=?, finished_at=NULL "
                 "WHERE delivery_id=? AND state IN ('running','failed')",
-                (error, _utc_after(delay_seconds), delivery_id),
+                (self._redacted(error), _utc_after(delay_seconds), delivery_id),
             )
             return cur.rowcount > 0
 
@@ -1620,7 +1632,7 @@ class Database:
         """Move a queued event to `skipped` with `reason`; False when it is no longer queued."""
         with self._lock:
             cur = self._conn.execute(
-                "UPDATE events SET state = 'skipped', last_error = ?, finished_at = ? "
+                "UPDATE events SET state = 'skipped', cancelled = 1, last_error = ?, finished_at = ? "
                 "WHERE delivery_id = ? AND state = 'queued'",
                 (reason, _utcnow(), delivery_id),
             )
@@ -2018,9 +2030,9 @@ class Database:
                 (
                     issue_key,
                     tool,
-                    json.dumps(args, separators=(",", ":"), default=str),
-                    json.dumps(result, separators=(",", ":"), default=str) if result is not None else None,
-                    error,
+                    json.dumps(self.redactor.value(args), separators=(",", ":")),
+                    json.dumps(self.redactor.value(result), separators=(",", ":")) if result is not None else None,
+                    self._redacted(error),
                     _utcnow(),
                 ),
             )
@@ -3278,7 +3290,9 @@ class Database:
             row = conn.execute("SELECT * FROM intake_configs WHERE repo = ?", (repo_norm,)).fetchone()
         self._restrict_file_permissions()
         assert row is not None
-        return _intake_config_from_row(row)
+        config = _intake_config_from_row(row)
+        self.redactor.add(_intake_secrets(config))
+        return config
 
     def delete_intake_config(self, repo: str) -> bool:
         with self._txn() as conn:

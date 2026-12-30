@@ -31,6 +31,7 @@ from robomp.intake import (
     resolve_intake_runtime,
     try_ack_intake_item,
 )
+from robomp.redaction import Redactor
 from robomp.repo_config import IntakeConfig, RepoProfile
 from robomp.sandbox import LocalGitTransport, SandboxManager, Workspace
 from robomp.server import create_app
@@ -519,7 +520,7 @@ async def test_intake_probe_and_console_setup_and_progress_endpoints(
         "settings": cfg,
         "db": db,
         "github": _StubGitHub(),
-        "console": Console(cfg),
+        "console": Console(cfg, Redactor()),
         "intake_poller": IntakePoller(settings=cfg, db=db),
     }
     client = TestClient(app)

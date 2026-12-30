@@ -113,6 +113,7 @@ def test_manual_requeue_clears_retry_backoff(db: Database) -> None:
     db.claim_next_event()
     db.schedule_retry("d1", delay_seconds=3600, error="boom")
     assert db.claim_next_event() is None  # still backed off
+    db.mark_event("d1", "failed", error="boom")
 
     assert db.requeue_event("d1")  # operator override
     assert db.claim_next_event() is not None  # available_at cleared -> claimable

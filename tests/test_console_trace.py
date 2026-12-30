@@ -8,12 +8,14 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
-from robomp.config import Settings
+from robomp.config import Settings, load_settings, reset_settings_cache
 from robomp.db import Database, close_database, issue_key
 from robomp.trace import ARG_LIMIT, TEXT_LIMIT, parse_iso
-from tests.console_support import AUTH, REPO, add_event, db_of, make_app
+from tests.console_support import AUTH, REPO, add_event, db_of, make_app, open_or_locked
 
 STEM_A = "2026-01-01T00-00-00-000Z_a"
 STEM_B = "2026-01-02T00-00-00-000Z_b"
@@ -92,6 +94,109 @@ def _write_sessions(session_dir: Path, started: datetime, finished: datetime) ->
             ),
         ],
     )
+
+
+@pytest.mark.parametrize("is_open", [False, True], ids=["token", "open"])
+def test_traces_hide_secrets_before_anything_is_cut(settings: Settings, is_open: bool) -> None:
+    secret = 'hook-"secret"/0123'
+    settings.github_webhook_secret = SecretStr(secret)
+    run_token = "rrt_" + "0a" * 32
+    session_dir = settings.workspace_root / "octo__widget__1" / ".omp-session"
+    session_dir.mkdir(parents=True)
+    app, headers = open_or_locked(settings, is_open=is_open)
+    with TestClient(app, headers=headers) as client:
+        started, _ = _finished_run(db_of(app), session_dir)
+        call = {
+            "type": "toolCall",
+            "id": "call-1",
+            "name": "write",
+            # As a model sends them: JSON text, here with a JSON document in it.
+            "arguments": json.dumps(
+                {
+                    "content": json.dumps({"token": secret}),
+                    "long": "y" * (ARG_LIMIT - 6) + secret,
+                    secret: [run_token],
+                }
+            ),
+        }
+        _write(
+            session_dir / f"{STEM_A}.jsonl",
+            [
+                _message(started, {"role": "user", "content": "z" * (TEXT_LIMIT - 6) + secret + "tail"}),
+                _message(started, {"role": "assistant", "model": secret, "content": [call]}),
+                _message(started, {"role": "bashExecution", "command": "env", "output": f"TOKEN={run_token}"}),
+            ],
+        )
+        # An agent can write session files too, and name them.
+        _write(
+            session_dir / f"{run_token}.jsonl",
+            [_message(started, {"role": "user", "content": "named after a secret"})],
+        )
+        listed = client.get("/api/runs/run/trace")
+        with client.stream("GET", "/api/runs/run/trace/stream") as resp:
+            streamed = "".join(resp.iter_text())
+        full = [client.get(f"/api/runs/run/trace/{STEM_A}:{line}") for line in (1, 2, 3)]
+    close_database()
+
+    for text in (listed.text, streamed, *(resp.text for resp in full)):
+        assert "secret" not in text.replace("GITHUB_WEBHOOK_SECRET", "")
+        assert "hook-" not in text
+        assert run_token not in text
+    marker = "<redacted:GITHUB_WEBHOOK_SECRET>"
+    prompt, call_entry, note = listed.json()["entries"]
+    assert prompt["text"] == "z" * (TEXT_LIMIT - 6) + marker[:6]
+    assert full[0].json()["text"] == "z" * (TEXT_LIMIT - 6) + marker + "tail"
+    assert prompt["full_length"] == len(full[0].json()["text"])
+    assert call_entry["model"] == marker
+    assert json.loads(call_entry["tool"]["args"]["content"]) == {"token": marker}
+    assert call_entry["tool"]["args"]["long"] == "y" * (ARG_LIMIT - 6) + marker[:6]
+    assert call_entry["tool"]["args"][marker] == ["<redacted:run token>"]
+    assert note["text"] == "$ env\nTOKEN=<redacted:run token>"
+    assert streamed.count("event: entry") == 3
+
+
+@pytest.mark.parametrize("is_open", [False, True], ids=["token", "open"])
+def test_a_tool_result_reveals_no_secret_on_any_endpoint(
+    env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, is_open: bool
+) -> None:
+    gateway_token, run_token, quoted = "gateway-token-value", "rrt_" + "0b" * 32, 'web"hook\\value'
+    manifest = tmp_path / "robomp.toml"
+    manifest.write_text(
+        '[gateway]\ntype = "openai-compat"\nurl = "http://gateway.test:4000"\ntoken_env = "MY_GATEWAY_TOKEN"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MY_GATEWAY_TOKEN", gateway_token)
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", quoted)
+    reset_settings_cache()
+    settings = load_settings(manifest)
+    settings.ensure_paths()
+    output = f"MY_GATEWAY_TOKEN={gateway_token}\nrun={run_token}\n" + json.dumps({"hook": quoted})
+    clean = (
+        "MY_GATEWAY_TOKEN=<redacted:MY_GATEWAY_TOKEN>\nrun=<redacted:run token>\n"
+        '{"hook": "<redacted:GITHUB_WEBHOOK_SECRET>"}'
+    )
+    session_dir = settings.workspace_root / "octo__widget__1" / ".omp-session"
+    session_dir.mkdir(parents=True)
+    app, headers = open_or_locked(settings, is_open=is_open)
+    with TestClient(app, headers=headers) as client:
+        db = db_of(app)
+        started, _ = _finished_run(db, session_dir)
+        content = [{"type": "text", "text": output}]
+        _write(
+            session_dir / f"{STEM_A}.jsonl",
+            [_message(started, {"role": "toolResult", "toolCallId": "c", "content": content})],
+        )
+        db.log_tool_call(issue_key=f"{REPO}#1", tool="t", args={"a": output}, result={"r": output}, error=output)
+        listed = client.get("/api/runs/run/trace").json()["entries"]
+        single = client.get(f"/api/runs/run/trace/{STEM_A}:1").json()
+        with client.stream("GET", "/api/runs/run/trace/stream") as resp:
+            frames = "".join(resp.iter_text())
+        [stored] = db.tool_calls_between(f"{REPO}#1", "0", "9")
+    close_database()
+
+    streamed = json.loads(frames.split("data: ", 1)[1].split("\n", 1)[0])
+    assert [entry["text"] for entry in (*listed, single, streamed)] == [clean] * 3
+    assert (stored.args, stored.result, stored.error) == ({"a": clean}, {"r": clean}, clean)
 
 
 def test_trace_windows_across_session_files_and_truncates(settings: Settings, tmp_path: Path) -> None:

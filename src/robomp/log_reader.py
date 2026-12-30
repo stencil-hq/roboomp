@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from robomp.redaction import Redactor
+
 LOG_NAME = "robomp.log.jsonl"
 _MAX_ROTATIONS = 20
 _CHUNK = 64 * 1024
@@ -107,6 +109,22 @@ def parse_entry(inode: int, offset: int, raw: bytes) -> dict[str, Any]:
     return entry
 
 
+def _visible_entry(inode: int, offset: int, raw: bytes, filt: LogFilter, redactor: Redactor) -> dict[str, Any] | None:
+    """The redacted entry of one raw line, or None when `filt` leaves it out."""
+    if not raw.strip() or not filt.matches_raw(raw):
+        return None
+    entry = parse_entry(inode, offset, raw)
+    if not filt.matches(entry):
+        return None
+    text = raw.decode("utf-8", errors="replace")
+    redacted = redactor.text(text)
+    if redacted == text:
+        return entry
+    # Searching must not find what is hidden, or a secret could be guessed piece by piece.
+    entry = redactor.value(entry)
+    return entry if filt.matches_raw(redacted.encode("utf-8")) and filt.matches(entry) else None
+
+
 def parse_cursor(value: str) -> tuple[int, int]:
     """`(inode, offset)` of an entry id; ValueError when malformed."""
     inode, sep, offset = value.partition(":")
@@ -171,7 +189,7 @@ def _lines_backward(fh: Any, end: int) -> Iterator[tuple[int, bytes]]:
 
 
 def read_page(
-    log_dir: Path, filt: LogFilter, *, cursor: str | None, limit: int
+    log_dir: Path, filt: LogFilter, redactor: Redactor, *, cursor: str | None, limit: int
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Up to `limit` matching entries before `cursor` (default: the end), newest last, plus the older-page cursor."""
     files = log_files(log_dir)
@@ -195,12 +213,11 @@ def read_page(
             file_end = min(end, size) if index == start_index and end is not None else size
             for offset, raw in _lines_backward(fh, file_end):
                 scanned += len(raw) + 1
-                if raw.strip() and filt.matches_raw(raw):
-                    entry = parse_entry(inode, offset, raw)
-                    if filt.matches(entry):
-                        collected.append(entry)
-                        if len(collected) >= limit:
-                            return collected[::-1], entry["id"]
+                entry = _visible_entry(inode, offset, raw, filt, redactor)
+                if entry is not None:
+                    collected.append(entry)
+                    if len(collected) >= limit:
+                        return collected[::-1], entry["id"]
                 if scanned >= PAGE_SCAN_BYTES:
                     return collected[::-1], f"{inode}:{offset}"
     return collected[::-1], None
@@ -209,9 +226,10 @@ def read_page(
 class LogTail:
     """Follows the live log across rotation (inode change) and truncation (size shrink)."""
 
-    def __init__(self, log_dir: Path, filt: LogFilter, *, cursor: str | None = None) -> None:
+    def __init__(self, log_dir: Path, filt: LogFilter, redactor: Redactor, *, cursor: str | None = None) -> None:
         self._dir = log_dir
         self._filter = filt
+        self._redactor = redactor
         self._inode: int | None = None
         self._offset = 0
         if cursor is not None:
@@ -274,10 +292,9 @@ class LogTail:
         for raw in data[:end].split(b"\n"):
             if offset >= self._offset + end:
                 break
-            if raw.strip() and self._filter.matches_raw(raw):
-                entry = parse_entry(inode, offset, raw)
-                if self._filter.matches(entry):
-                    out.append(entry)
+            entry = _visible_entry(inode, offset, raw, self._filter, self._redactor)
+            if entry is not None:
+                out.append(entry)
             offset += len(raw) + 1
         self._offset += end
         return out, end

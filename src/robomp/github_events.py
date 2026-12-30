@@ -244,8 +244,8 @@ def route_with_policy(
 ) -> RouteDecision:
     """`route` under the policy `settings` resolves for the payload's repository.
 
-    The one routing entry for webhook deliveries (`server`) and the deliveries
-    `robomp backlog` synthesizes, so both skip exactly the same things.
+    The one entry for webhook deliveries and retries (`routing`) and for the
+    deliveries `robomp backlog` synthesizes, so all skip exactly the same things.
     """
     repo = _repo_full_name(payload)
     profile = settings.for_repo(repo) if repo else RepoProfile()
